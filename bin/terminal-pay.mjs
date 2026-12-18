@@ -1,0 +1,1166 @@
+export const SATS_PER_BTC = 100_000_000;
+export const MAX_BTC_SATS = 2_100_000_000_000_000;
+export const HIGH_VALUE_THRESHOLD_SATS = 100_000;
+
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32_CONST = 1;
+const BECH32M_CONST = 0x2bc830a3;
+const BECH32_GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+
+function bech32Polymod(values) {
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i++) {
+      if ((top >>> i) & 1) chk ^= BECH32_GEN[i];
+    }
+  }
+  return chk;
+}
+
+function hrpExpand(hrp) {
+  const ret = [];
+  for (let i = 0; i < hrp.length; i++) ret.push(hrp.charCodeAt(i) >>> 5);
+  ret.push(0);
+  for (let i = 0; i < hrp.length; i++) ret.push(hrp.charCodeAt(i) & 31);
+  return ret;
+}
+
+function convertBits(data, fromBits, toBits, pad) {
+  let acc = 0;
+  let bits = 0;
+  const ret = [];
+  const maxv = (1 << toBits) - 1;
+
+  for (const value of data) {
+    if (value < 0 || value >> fromBits !== 0) return null;
+    acc = (acc << fromBits) | value;
+    bits += fromBits;
+    while (bits >= toBits) {
+      bits -= toBits;
+      ret.push((acc >>> bits) & maxv);
+    }
+  }
+
+  if (pad) {
+    if (bits > 0) ret.push((acc << (toBits - bits)) & maxv);
+  } else if (bits >= fromBits || ((acc << (toBits - bits)) & maxv) !== 0) {
+    return null;
+  }
+
+  return ret;
+}
+
+/**
+ * Validate a Bitcoin mainnet Bech32 (BIP-173) or Bech32m (BIP-350) address.
+ * Rejects testnet (`tb1`), regtest (`bcrt1`), legacy (`1...`/`3...`), mixed case,
+ * and any checksum or witness-program length error.
+ */
+export function validateBtcAddress(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return { valid: false, reason: "Bitcoin address is required" };
+  }
+  if (trimmed.length < 14 || trimmed.length > 90) {
+    return { valid: false, reason: "Invalid Bitcoin address length" };
+  }
+
+  const hasLower = /[a-z]/.test(trimmed);
+  const hasUpper = /[A-Z]/.test(trimmed);
+  if (hasLower && hasUpper) {
+    return { valid: false, reason: "Mixed case is invalid in Bech32 addresses" };
+  }
+
+  const lower = trimmed.toLowerCase();
+
+  if (lower.startsWith("tb1") || lower.startsWith("bcrt1")) {
+    return {
+      valid: false,
+      reason: "Testnet/regtest addresses are blocked — mainnet bc1 addresses only",
+    };
+  }
+  if (/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(trimmed)) {
+    return {
+      valid: false,
+      reason: "Legacy 1.../3... addresses are not supported — use bc1q (SegWit) or bc1p (Taproot)",
+    };
+  }
+
+  const pos = lower.lastIndexOf("1");
+  if (pos < 1 || pos + 7 > lower.length) {
+    return { valid: false, reason: "Malformed Bech32 address (missing separator or checksum)" };
+  }
+
+  const hrp = lower.slice(0, pos);
+  if (hrp !== "bc") {
+    return { valid: false, reason: "Only Bitcoin mainnet (bc1...) addresses are accepted" };
+  }
+
+  const dataPart = lower.slice(pos + 1);
+  const data = [];
+  for (let i = 0; i < dataPart.length; i++) {
+    const idx = BECH32_CHARSET.indexOf(dataPart[i]);
+    if (idx === -1) {
+      return { valid: false, reason: `Invalid Bech32 character '${dataPart[i]}'` };
+    }
+    data.push(idx);
+  }
+
+  const mod = bech32Polymod([...hrpExpand(hrp), ...data]);
+  if (mod !== BECH32_CONST && mod !== BECH32M_CONST) {
+    return { valid: false, reason: "Invalid Bech32/Bech32m checksum — check for typos" };
+  }
+
+  const payloadWords = data.slice(0, -6);
+  if (payloadWords.length === 0) {
+    return { valid: false, reason: "Empty witness program" };
+  }
+
+  const version = payloadWords[0];
+  if (version === 0 && mod !== BECH32_CONST) {
+    return { valid: false, reason: "Witness v0 (bc1q) must use Bech32 checksum" };
+  }
+  if (version >= 1 && mod !== BECH32M_CONST) {
+    return { valid: false, reason: "Witness v1+ (bc1p) must use Bech32m checksum" };
+  }
+  if (version !== 0 && version !== 1) {
+    return { valid: false, reason: `Unsupported witness version v${version}` };
+  }
+
+  const program = convertBits(payloadWords.slice(1), 5, 8, false);
+  if (!program || program.length < 2 || program.length > 40) {
+    return { valid: false, reason: "Invalid witness program encoding" };
+  }
+
+  if (version === 0) {
+    if (program.length === 20) {
+      return { valid: true, address: lower, hrp: "bc", version: 0, type: "P2WPKH" };
+    }
+    if (program.length === 32) {
+      return { valid: true, address: lower, hrp: "bc", version: 0, type: "P2WSH" };
+    }
+    return { valid: false, reason: "Invalid witness v0 program length" };
+  }
+
+  if (program.length !== 32) {
+    return { valid: false, reason: "Taproot (bc1p) witness program must be 32 bytes" };
+  }
+  return { valid: true, address: lower, hrp: "bc", version: 1, type: "P2TR" };
+}
+
+function expandScientificDecimal(raw) {
+  const m = /^(\d*)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(raw.trim());
+  if (!m) return null;
+  const intPart = m[1] || "0";
+  const fracPart = m[2] ?? "";
+  if (!m[1] && !m[2]) return null;
+  const exp = Number(m[3]);
+  if (!Number.isInteger(exp) || exp < -20 || exp > 20) return null;
+
+  const digits = intPart + fracPart;
+  const decimalPos = intPart.length + exp;
+
+  if (decimalPos <= 0) {
+    return `0.${"0".repeat(-decimalPos)}${digits}`;
+  }
+  if (decimalPos >= digits.length) {
+    return `${digits}${"0".repeat(decimalPos - digits.length)}`;
+  }
+  return `${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+}
+
+export function btcToSats(input) {
+  let str;
+  if (typeof input === "number") {
+    if (!Number.isFinite(input) || input <= 0) return null;
+    const rawStr = input.toString();
+    str = /[eE]/.test(rawStr) ? (expandScientificDecimal(rawStr) ?? "") : rawStr;
+  } else {
+    str = String(input ?? "").trim();
+    if (/[eE]/.test(str)) {
+      str = expandScientificDecimal(str) ?? "";
+    }
+  }
+
+  const m = /^(\d*)(?:\.(\d+))?$/.exec(str);
+  if (!m) return null;
+
+  const whole = m[1] || "0";
+  const frac = m[2] ?? "";
+  if (!m[1] && !m[2]) return null;
+  if (frac.length > 8) return null;
+
+  const fracPadded = frac.padEnd(8, "0");
+  const total = BigInt(whole) * BigInt(SATS_PER_BTC) + BigInt(fracPadded);
+  if (total <= 0n || total > BigInt(MAX_BTC_SATS)) return null;
+
+  return Number(total);
+}
+
+export function parseSatsInput(input) {
+  if (typeof input === "number") {
+    if (!Number.isSafeInteger(input) || input <= 0 || input > MAX_BTC_SATS) return null;
+    return input;
+  }
+  const trimmed = String(input ?? "")
+    .trim()
+    .replace(/,/g, "");
+  if (!/^\d+$/.test(trimmed)) return null;
+  const bi = BigInt(trimmed);
+  if (bi <= 0n || bi > BigInt(MAX_BTC_SATS)) return null;
+  return Number(bi);
+}
+
+export function satsToBtc(sats, trimTrailingZeros = true) {
+  if (!Number.isSafeInteger(sats) || sats < 0 || sats > MAX_BTC_SATS) {
+    throw new Error("Invalid satoshi amount");
+  }
+  const whole = Math.floor(sats / SATS_PER_BTC);
+  const rem = sats % SATS_PER_BTC;
+  const frac = String(rem).padStart(8, "0");
+  if (!trimTrailingZeros) {
+    return `${whole}.${frac}`;
+  }
+  const trimmedFrac = frac.replace(/0+$/, "");
+  return trimmedFrac.length > 0 ? `${whole}.${trimmedFrac}` : String(whole);
+}
+
+export function formatSats(sats) {
+  if (!Number.isFinite(sats)) return "0 sats";
+  return `${new Intl.NumberFormat("en-US").format(Math.round(sats))} sats`;
+}
+
+export function formatBtc(sats) {
+  return `${satsToBtc(sats)} BTC`;
+}
+
+export function formatFiatEstimate(sats, btcUsd) {
+  if (typeof btcUsd !== "number" || !Number.isFinite(btcUsd) || btcUsd <= 0) return null;
+  const usd = (sats / SATS_PER_BTC) * btcUsd;
+  if (usd < 0.01 && usd > 0) return "≈ <$0.01";
+  return `≈ ${new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(usd)}`;
+}
+
+export function splitAddressEdges(address) {
+  const clean = String(address ?? "").trim();
+  if (clean.length <= 16) {
+    return { prefix: clean, middle: "", suffix: "" };
+  }
+  return {
+    prefix: clean.slice(0, 8),
+    middle: clean.slice(8, -6),
+    suffix: clean.slice(-6),
+  };
+}
+
+export function shortBtcAddress(address) {
+  const { prefix, middle, suffix } = splitAddressEdges(address);
+  return middle ? `${prefix}…${suffix}` : prefix;
+}
+
+export function formatAddressEdgesAnsi(address, colors) {
+  const { prefix, middle, suffix } = splitAddressEdges(address);
+  if (!middle) return `${colors.green}${colors.bold}${prefix}${colors.reset}`;
+  return `${colors.green}${colors.bold}${prefix}${colors.reset}${colors.dim}${middle}${colors.reset}${colors.green}${colors.bold}${suffix}${colors.reset}`;
+}
+
+export function buildBip21Uri({ address, sats, label, message }) {
+  const check = validateBtcAddress(address);
+  if (!check.valid) {
+    throw new Error(check.reason);
+  }
+  const query = new URLSearchParams();
+  if (sats !== undefined) {
+    if (!Number.isSafeInteger(sats) || sats <= 0 || sats > MAX_BTC_SATS) {
+      throw new Error("Invalid satoshi amount for BIP-21 URI");
+    }
+    query.set("amount", satsToBtc(sats));
+  }
+  if (label?.trim()) {
+    query.set("label", label.trim().slice(0, 64));
+  }
+  if (message?.trim()) {
+    query.set("message", message.trim().slice(0, 120));
+  }
+  const qs = query.toString().replace(/\+/g, "%20");
+  return qs ? `bitcoin:${check.address}?${qs}` : `bitcoin:${check.address}`;
+}
+
+export function parseLightningInvoice(raw) {
+  let trimmed = String(raw ?? "").trim();
+  if (/^lightning:/i.test(trimmed)) {
+    trimmed = trimmed.slice("lightning:".length).trim();
+  }
+  if (!trimmed) {
+    return { valid: false, reason: "Lightning invoice is required" };
+  }
+
+  const hasLower = /[a-z]/.test(trimmed);
+  const hasUpper = /[A-Z]/.test(trimmed);
+  if (hasLower && hasUpper) {
+    return { valid: false, reason: "Mixed case is invalid in BOLT-11 Lightning invoices" };
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("lntb") || lower.startsWith("lnbcrt") || lower.startsWith("lnsb")) {
+    return {
+      valid: false,
+      reason: "Testnet/regtest Lightning invoices are blocked — mainnet lnbc only",
+    };
+  }
+  if (!lower.startsWith("lnbc")) {
+    return { valid: false, reason: "Lightning invoice must start with lnbc (mainnet)" };
+  }
+
+  const pos = lower.lastIndexOf("1");
+  if (pos < 4 || pos + 7 > lower.length) {
+    return { valid: false, reason: "Malformed BOLT-11 invoice" };
+  }
+
+  const hrp = lower.slice(0, pos);
+  const dataPart = lower.slice(pos + 1);
+  if (dataPart.length < 7) {
+    return { valid: false, reason: "BOLT-11 invoice payload is too short" };
+  }
+
+  const data = [];
+  for (let i = 0; i < dataPart.length; i++) {
+    const idx = BECH32_CHARSET.indexOf(dataPart[i]);
+    if (idx === -1) {
+      return { valid: false, reason: `Invalid Bech32 character '${dataPart[i]}'` };
+    }
+    data.push(idx);
+  }
+
+  const mod = bech32Polymod([...hrpExpand(hrp), ...data]);
+  if (mod !== BECH32_CONST) {
+    return { valid: false, reason: "Invalid BOLT-11 checksum" };
+  }
+
+  const amtStr = hrp.slice(4);
+  if (!amtStr) {
+    return { valid: true, invoice: lower, network: "mainnet", sats: null };
+  }
+
+  const amtMatch = /^(\d+)([munp])?$/.exec(amtStr);
+  if (!amtMatch) {
+    return { valid: false, reason: "Invalid BOLT-11 amount specification" };
+  }
+
+  const num = BigInt(amtMatch[1]);
+  if (num <= 0n) {
+    return { valid: false, reason: "Invalid zero BOLT-11 amount" };
+  }
+
+  const mult = amtMatch[2];
+  let satsBig;
+  if (!mult) {
+    satsBig = num * 100_000_000n;
+  } else if (mult === "m") {
+    satsBig = num * 100_000n;
+  } else if (mult === "u") {
+    satsBig = num * 100n;
+  } else if (mult === "n") {
+    if (num % 10n !== 0n) {
+      return { valid: false, reason: "Sub-satoshi Lightning invoice amount is not supported" };
+    }
+    satsBig = num / 10n;
+  } else {
+    if (num % 10_000n !== 0n) {
+      return { valid: false, reason: "Sub-satoshi Lightning invoice amount is not supported" };
+    }
+    satsBig = num / 10_000n;
+  }
+
+  if (satsBig <= 0n || satsBig > BigInt(MAX_BTC_SATS)) {
+    return { valid: false, reason: "Lightning invoice amount exceeds Bitcoin supply" };
+  }
+
+  return { valid: true, invoice: lower, network: "mainnet", sats: Number(satsBig) };
+}
+
+export function buildLightningUri(invoice) {
+  const check = parseLightningInvoice(invoice);
+  if (!check.valid) {
+    throw new Error(check.reason);
+  }
+  return `lightning:${check.invoice}`;
+}
+
+export function isValidTxId(txid) {
+  return /^[0-9a-f]{64}$/i.test(String(txid ?? "").trim());
+}
+
+export function parseBtcUnitAmount(rawAmount, rawUnit) {
+  const unit = String(rawUnit ?? "").toUpperCase();
+  if (unit !== "BTC" && unit !== "SATS" && unit !== "SAT") {
+    return { error: "BTC only — enter amount in sats or BTC" };
+  }
+  const sats = unit === "BTC" ? btcToSats(rawAmount) : parseSatsInput(rawAmount);
+  if (sats === null) {
+    return {
+      error:
+        unit === "BTC"
+          ? "Invalid BTC amount (max 8 decimals, up to 21M BTC)"
+          : "Invalid satoshi amount (whole positive integers only)",
+    };
+  }
+  return { sats };
+}
+
+/**
+ * Parse flexible interactive amount inputs:
+ * - "10000" -> 10,000 sats
+ * - "10k" -> 10,000 sats
+ * - "10000 sats" / "10000 sat" -> 10,000 sats
+ * - "0.0001" or "0.0001 btc" -> 10,000 sats
+ * Rejects non-BTC tickers (ETH, SOL, USD, etc.).
+ */
+export function parseInteractiveAmount(rawInput) {
+  const trimmed = String(rawInput ?? "").trim();
+  if (!trimmed) return { error: "Amount is required" };
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 2) {
+    const unitLower = tokens[1].toLowerCase();
+    const kUnitMatch = /^(\d[\d,]*)k$/i.exec(tokens[0]);
+    if (kUnitMatch && (unitLower === "sats" || unitLower === "sat")) {
+      const digits = kUnitMatch[1].replace(/,/g, "");
+      if (!/^\d+$/.test(digits)) {
+        return { error: "Invalid satoshi amount (whole positive integers only)" };
+      }
+      const sats = parseSatsInput(String(BigInt(digits) * 1000n));
+      return sats !== null
+        ? { sats }
+        : { error: "Invalid satoshi amount (exceeds 21M BTC supply)" };
+    }
+    return parseBtcUnitAmount(tokens[0], tokens[1]);
+  }
+  if (tokens.length > 2) {
+    return { error: "Enter amount like 10000 sats, 0.0001 btc, or 10k" };
+  }
+
+  const single = tokens[0];
+  const kMatch = /^(\d[\d,]*)k$/i.exec(single);
+  if (kMatch) {
+    const digits = kMatch[1].replace(/,/g, "");
+    if (!/^\d+$/.test(digits)) {
+      return { error: "Invalid satoshi amount (whole positive integers only)" };
+    }
+    const sats = parseSatsInput(String(BigInt(digits) * 1000n));
+    return sats !== null ? { sats } : { error: "Invalid satoshi amount (exceeds 21M BTC supply)" };
+  }
+
+  const inlineUnit = /^([0-9,]+(?:\.[0-9]+)?|\.[0-9]+)(sats?|btc)$/i.exec(single);
+  if (inlineUnit) {
+    return parseBtcUnitAmount(inlineUnit[1], inlineUnit[2]);
+  }
+
+  if (/[a-zA-Z]/.test(single) && !/^[0-9.]+[eE][+-]?\d+$/.test(single)) {
+    return { error: "BTC only — enter amount in sats or BTC" };
+  }
+
+  if (single.includes(".") || /[eE]/.test(single)) {
+    const sats = btcToSats(single);
+    return sats !== null
+      ? { sats }
+      : { error: "Invalid BTC amount (max 8 decimals, up to 21M BTC)" };
+  }
+
+  const sats = parseSatsInput(single);
+  return sats !== null
+    ? { sats }
+    : { error: "Invalid satoshi amount (whole positive integers only)" };
+}
+
+function looksLikeAddressOrInvoice(token) {
+  const lower = String(token ?? "").toLowerCase();
+  return (
+    lower.startsWith("bc1") ||
+    lower.startsWith("tb1") ||
+    lower.startsWith("bcrt1") ||
+    lower.startsWith("lnbc") ||
+    lower.startsWith("lntb") ||
+    lower.startsWith("lnsb") ||
+    lower.startsWith("lightning:") ||
+    /^[13][a-km-zA-HJ-NP-Z1-9]{20,}$/.test(token)
+  );
+}
+
+export function createTerminalLedgerState() {
+  return {
+    aliasOwner: new Map(),
+    peers: new Map(),
+    wallets: new Map(),
+    payBlocks: new Map(),
+    payOrder: [],
+    settlements: new Map(),
+    usedTxIds: new Set(),
+    txIdFirstClaim: new Map(),
+    conflictHeights: new Set(),
+  };
+}
+
+export function resolveWalletForAlias(state, rawTo) {
+  if (!rawTo || !rawTo.startsWith("@")) return undefined;
+  const target = rawTo.slice(1).toLowerCase();
+  const matches = [];
+  for (const [pubFp, w] of state.wallets.entries()) {
+    if (w.alias.toLowerCase() === target) matches.push({ pubFp, ...w });
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function hasAliasConflict(state, alias) {
+  const lower = String(alias ?? "").toLowerCase();
+  const fps = new Set();
+  for (const peer of state.peers.values()) {
+    if (peer.alias.toLowerCase() === lower) fps.add(peer.pubFp);
+  }
+  return fps.size > 1;
+}
+
+export function resolveTargetAddressForBlock(state, block) {
+  const rawAddress = typeof block.meta?.address === "string" ? block.meta.address : "";
+  if (rawAddress) {
+    const check = validateBtcAddress(rawAddress);
+    return check.valid
+      ? { address: check.address, type: check.type, rawAddressInvalid: false, invalidReason: null }
+      : { address: undefined, type: null, rawAddressInvalid: true, invalidReason: check.reason };
+  }
+  if (block.kind === "split") {
+    const w = block.pubFp ? state.wallets.get(block.pubFp) : undefined;
+    return {
+      address: w?.address,
+      type: w?.type ?? null,
+      rawAddressInvalid: false,
+      invalidReason: null,
+    };
+  }
+  const toPubFp = typeof block.meta?.toPubFp === "string" ? block.meta.toPubFp : "";
+  if (toPubFp) {
+    const w = state.wallets.get(toPubFp);
+    return {
+      address: w?.address,
+      type: w?.type ?? null,
+      rawAddressInvalid: false,
+      invalidReason: null,
+    };
+  }
+  const toLabel = String(block.meta?.to ?? "");
+  const w = resolveWalletForAlias(state, toLabel);
+  return {
+    address: w?.address,
+    type: w?.type ?? null,
+    rawAddressInvalid: false,
+    invalidReason: null,
+  };
+}
+
+export function validateLightningBlockAmount(block) {
+  if (!block || block.meta?.rail !== "lightning") {
+    return { valid: true, invoice: null, invoiceSats: null };
+  }
+  const rawInvoice = typeof block.meta?.invoice === "string" ? block.meta.invoice : "";
+  if (!rawInvoice) {
+    return { valid: false, reason: "Missing BOLT-11 invoice", invoice: null, invoiceSats: null };
+  }
+  const ln = parseLightningInvoice(rawInvoice);
+  if (!ln.valid) {
+    return { valid: false, reason: ln.reason, invoice: null, invoiceSats: null };
+  }
+  const rawSats = block.meta?.sats;
+  if (
+    ln.sats !== null &&
+    typeof rawSats === "number" &&
+    Number.isSafeInteger(rawSats) &&
+    ln.sats !== rawSats
+  ) {
+    return {
+      valid: false,
+      reason: `Invoice amount (${formatSats(ln.sats)}) mismatches block amount (${formatSats(rawSats)})`,
+      invoice: ln.invoice,
+      invoiceSats: ln.sats,
+    };
+  }
+  return { valid: true, invoice: ln.invoice, invoiceSats: ln.sats };
+}
+
+export function getBlockExpectedSats(state, block) {
+  const rawSats = block.meta?.sats;
+  if (
+    typeof rawSats !== "number" ||
+    !Number.isSafeInteger(rawSats) ||
+    rawSats <= 0 ||
+    rawSats > MAX_BTC_SATS
+  ) {
+    return null;
+  }
+  if (block.meta?.rail === "lightning") {
+    const lnCheck = validateLightningBlockAmount(block);
+    if (!lnCheck.valid) return null;
+  }
+  if (block.kind === "split") {
+    const splitAmong = Math.max(state.peers.size, 2);
+    return Math.ceil(rawSats / splitAmong);
+  }
+  return rawSats;
+}
+
+export function getBlockWalletUri(state, block) {
+  if (!block || block.keyCompromised) return null;
+  const sats = getBlockExpectedSats(state, block);
+  if (sats === null) return null;
+  const rail = block.meta?.rail === "lightning" ? "lightning" : "onchain";
+  const invoice = typeof block.meta?.invoice === "string" ? block.meta.invoice : "";
+  try {
+    if (rail === "lightning" && invoice) {
+      return buildLightningUri(invoice);
+    }
+    const { address } = resolveTargetAddressForBlock(state, block);
+    if (address) {
+      const msg =
+        block.kind === "split"
+          ? block.text
+          : typeof block.meta?.note === "string"
+            ? block.meta.note
+            : undefined;
+      return buildBip21Uri({
+        address,
+        sats,
+        ...(msg ? { message: msg } : {}),
+      });
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Update terminal ledger state with a decoded block (anti-address-swap, wallet binding,
+ * pay/split indexing, and txid replay protection matching src/lib/aggregator.ts).
+ */
+export function resolvePeerByAlias(state, rawTo) {
+  if (!state || !rawTo) return undefined;
+  const target = (rawTo.startsWith("@") ? rawTo.slice(1) : rawTo).trim().toLowerCase();
+  if (!target) return undefined;
+  const matches = [];
+  for (const peer of state.peers.values()) {
+    if (peer.alias.toLowerCase() === target) matches.push(peer);
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function applyBlockToLedgerState(state, block) {
+  if (block.height > 0 && block.pubFp && !block.shredded) {
+    state.peers.set(block.pubFp, {
+      alias: block.alias,
+      pubFp: block.pubFp,
+      at: block.createdAt,
+    });
+    const aliasKey = block.alias.toLowerCase();
+    const prevOwner = state.aliasOwner.get(aliasKey);
+    if (!prevOwner) {
+      state.aliasOwner.set(aliasKey, block.pubFp);
+    } else if (prevOwner !== block.pubFp) {
+      state.conflictHeights.add(block.height);
+    }
+  }
+
+  const aliasConflict = state.conflictHeights.has(block.height);
+  const keyCompromised = block.sigValid === false || aliasConflict;
+  const actor = block.pubFp ?? block.alias;
+
+  if (block.kind === "wallet" && !block.shredded) {
+    const rawAddr = typeof block.meta?.address === "string" ? block.meta.address : block.text;
+    const addrCheck = validateBtcAddress(rawAddr);
+    if (addrCheck.valid && !keyCompromised && block.pubFp) {
+      state.wallets.set(block.pubFp, {
+        alias: block.alias,
+        address: addrCheck.address,
+        type: addrCheck.type,
+        at: block.createdAt,
+      });
+    }
+    return { aliasConflict, keyCompromised, addrCheck };
+  }
+
+  if ((block.kind === "pay" || block.kind === "split") && !block.shredded) {
+    const entry = {
+      ...block,
+      aliasConflict,
+      keyCompromised,
+    };
+    state.payBlocks.set(block.height, entry);
+    if (!state.payOrder.includes(block.height)) {
+      state.payOrder.push(block.height);
+    }
+    return { aliasConflict, keyCompromised };
+  }
+
+  if (block.kind === "settle" && !block.shredded) {
+    if (block.sigValid === false) {
+      return { aliasConflict, keyCompromised, ignoredForged: true };
+    }
+    const target = typeof block.meta?.target === "number" ? block.meta.target : null;
+    if (target === null) {
+      return { aliasConflict, keyCompromised };
+    }
+    const map = state.settlements.get(target) ?? new Map();
+    const rawTxId = typeof block.meta?.txid === "string" ? block.meta.txid.trim() : "";
+    const txid = isValidTxId(rawTxId) ? rawTxId.toLowerCase() : undefined;
+
+    let replayBlocked = false;
+    if (txid) {
+      const firstClaim = state.txIdFirstClaim.get(txid);
+      if (firstClaim && (firstClaim.target !== target || firstClaim.actor !== actor)) {
+        replayBlocked = true;
+      } else if (!firstClaim) {
+        state.txIdFirstClaim.set(txid, { target, actor });
+      }
+      state.usedTxIds.add(txid);
+    }
+
+    const verifiedOnChain = !replayBlocked && Boolean(block.meta?.verifiedOnChain);
+    const paidSats = typeof block.meta?.paidSats === "number" ? block.meta.paidSats : undefined;
+    const confirmations =
+      typeof block.meta?.confirmations === "number" ? block.meta.confirmations : undefined;
+    const settledVia =
+      typeof block.meta?.settledVia === "string" ? block.meta.settledVia : undefined;
+    const preimageHash =
+      typeof block.meta?.preimageHash === "string" && isValidTxId(block.meta.preimageHash)
+        ? block.meta.preimageHash.toLowerCase()
+        : undefined;
+
+    const settlement = {
+      alias: block.alias,
+      at: block.createdAt,
+      ...(txid ? { txid } : {}),
+      ...(verifiedOnChain ? { verifiedOnChain } : {}),
+      ...(paidSats !== undefined ? { paidSats } : {}),
+      ...(confirmations !== undefined ? { confirmations } : {}),
+      ...(settledVia ? { settledVia } : {}),
+      ...(preimageHash ? { preimageHash } : {}),
+      ...(replayBlocked ? { replayBlocked } : {}),
+    };
+    map.set(actor, settlement);
+    state.settlements.set(target, map);
+    return { aliasConflict, keyCompromised, target, settlement };
+  }
+
+  return { aliasConflict, keyCompromised };
+}
+
+/**
+ * Parse terminal BTC slash commands: /pay, /split, /wallet, /qr, /verifytx, /settle.
+ * Returns null if the input is not one of these commands.
+ */
+export function parseTerminalCryptoCommand(rawLine, state) {
+  const input = String(rawLine ?? "").trim();
+  if (!input.startsWith("/")) return null;
+
+  const spaceIdx = input.search(/\s/);
+  const head = (spaceIdx === -1 ? input : input.slice(0, spaceIdx)).toLowerCase();
+  const rest = spaceIdx === -1 ? "" : input.slice(spaceIdx + 1).trim();
+
+  if (head === "/pay") {
+    if (!rest) {
+      return { type: "open_pay_ui", initialTab: "send" };
+    }
+    if (/^#\d+$/.test(rest)) {
+      return { type: "pay_nwc", height: Number(rest.slice(1)) };
+    }
+    const tokens = rest.split(/\s+/).filter(Boolean);
+    const firstLower = tokens[0].toLowerCase();
+
+    if (
+      firstLower.startsWith("lnbc") ||
+      firstLower.startsWith("lntb") ||
+      firstLower.startsWith("lnsb") ||
+      firstLower.startsWith("lightning:")
+    ) {
+      const ln = parseLightningInvoice(tokens[0]);
+      if (!ln.valid) return { type: "error", message: ln.reason };
+      if (ln.sats === null) {
+        return {
+          type: "error",
+          message:
+            "Zero-amount Lightning invoice — use /pay <amt> sats <lnbc...> or run /pay for interactive mode",
+        };
+      }
+      const note = tokens.slice(1).join(" ");
+      const btc = satsToBtc(ln.sats);
+      return {
+        type: "commit",
+        kind: "pay",
+        text: `${formatSats(ln.sats)} (${btc} BTC) → lightning`,
+        meta: {
+          sats: ln.sats,
+          btc,
+          asset: "BTC",
+          rail: "lightning",
+          invoice: ln.invoice,
+          to: "lightning",
+          ...(note ? { note } : {}),
+        },
+      };
+    }
+
+    if (tokens.length < 3) {
+      if (tokens.length >= 2) {
+        const unitCheck = parseBtcUnitAmount(tokens[0], tokens[1]);
+        if ("error" in unitCheck) {
+          return { type: "error", message: unitCheck.error };
+        }
+      }
+      return {
+        type: "error",
+        message: "usage: /pay <amount> <sats|btc> <bc1...|lnbc...|@alias> [note] (or just /pay)",
+      };
+    }
+
+    const amtParsed = parseBtcUnitAmount(tokens[0], tokens[1]);
+    if ("error" in amtParsed) return { type: "error", message: amtParsed.error };
+    const { sats } = amtParsed;
+    const target = tokens[2];
+    const note = tokens.slice(3).join(" ");
+    const btc = satsToBtc(sats);
+
+    if (target.startsWith("@")) {
+      const aliasTarget = target.slice(1).trim();
+      if (!aliasTarget) return { type: "error", message: "Specify a valid @alias" };
+      if (state && hasAliasConflict(state, aliasTarget)) {
+        return {
+          type: "error",
+          message: `Alias @${aliasTarget} has multiple keys in this room — run /pay to pick the verified key`,
+        };
+      }
+      const matchedWallet = state ? resolveWalletForAlias(state, `@${aliasTarget}`) : undefined;
+      const matchedPeer =
+        !matchedWallet && state ? resolvePeerByAlias(state, `@${aliasTarget}`) : undefined;
+      const resolvedPubFp = matchedWallet?.pubFp ?? matchedPeer?.pubFp;
+      return {
+        type: "commit",
+        kind: "pay",
+        text: `${formatSats(sats)} (${btc} BTC) → @${aliasTarget}`,
+        meta: {
+          sats,
+          btc,
+          asset: "BTC",
+          rail: "onchain",
+          to: `@${aliasTarget}`,
+          ...(resolvedPubFp ? { toPubFp: resolvedPubFp } : {}),
+          ...(matchedWallet
+            ? {
+                address: matchedWallet.address,
+                addressType: matchedWallet.type,
+              }
+            : {}),
+          ...(note ? { note } : {}),
+        },
+      };
+    }
+
+    const targetLower = target.toLowerCase();
+    if (
+      targetLower.startsWith("lnbc") ||
+      targetLower.startsWith("lntb") ||
+      targetLower.startsWith("lnsb") ||
+      targetLower.startsWith("lightning:")
+    ) {
+      const ln = parseLightningInvoice(target);
+      if (!ln.valid) return { type: "error", message: ln.reason };
+      if (ln.sats !== null && ln.sats !== sats) {
+        return {
+          type: "error",
+          message: `Invoice amount (${formatSats(ln.sats)}) does not match ${formatSats(sats)}`,
+        };
+      }
+      return {
+        type: "commit",
+        kind: "pay",
+        text: `${formatSats(sats)} (${btc} BTC) → lightning`,
+        meta: {
+          sats,
+          btc,
+          asset: "BTC",
+          rail: "lightning",
+          invoice: ln.invoice,
+          to: "lightning",
+          ...(note ? { note } : {}),
+        },
+      };
+    }
+
+    const addrCheck = validateBtcAddress(target);
+    if (!addrCheck.valid) {
+      return {
+        type: "error",
+        message: looksLikeAddressOrInvoice(target)
+          ? addrCheck.reason
+          : "Target must be @alias, mainnet bc1... address, or lnbc... invoice",
+      };
+    }
+
+    return {
+      type: "commit",
+      kind: "pay",
+      text: `${formatSats(sats)} (${btc} BTC) → ${shortBtcAddress(addrCheck.address)}`,
+      meta: {
+        sats,
+        btc,
+        asset: "BTC",
+        rail: "onchain",
+        address: addrCheck.address,
+        addressType: addrCheck.type,
+        to: shortBtcAddress(addrCheck.address),
+        ...(note ? { note } : {}),
+      },
+    };
+  }
+
+  if (head === "/split") {
+    if (!rest) {
+      return { type: "open_pay_ui", initialTab: "split" };
+    }
+    const tokens = rest.split(/\s+/).filter(Boolean);
+    if (tokens.length < 2) {
+      return { type: "error", message: "usage: /split <amount> <sats|btc> [bc1...] <note>" };
+    }
+    const amtParsed = parseBtcUnitAmount(tokens[0], tokens[1]);
+    if ("error" in amtParsed) return { type: "error", message: amtParsed.error };
+    const { sats } = amtParsed;
+
+    let address;
+    let noteStart = 2;
+    if (tokens[2] && looksLikeAddressOrInvoice(tokens[2])) {
+      const addrCheck = validateBtcAddress(tokens[2]);
+      if (!addrCheck.valid) return { type: "error", message: addrCheck.reason };
+      address = addrCheck.address;
+      noteStart = 3;
+    }
+
+    const note = tokens.slice(noteStart).join(" ") || "Bitcoin group split";
+    return {
+      type: "commit",
+      kind: "split",
+      text: note,
+      meta: {
+        sats,
+        btc: satsToBtc(sats),
+        asset: "BTC",
+        ...(address ? { address } : {}),
+      },
+    };
+  }
+
+  if (head === "/wallet") {
+    if (!rest) {
+      return { type: "open_pay_ui", initialTab: "wallet" };
+    }
+    const tokens = rest.split(/\s+/).filter(Boolean);
+    const sub = tokens[0]?.toLowerCase() ?? "";
+    if (sub === "connect") {
+      const uri = tokens.slice(1).join(" ").trim();
+      if (!uri) {
+        return { type: "error", message: "usage: /wallet connect <nostr+walletconnect://...>" };
+      }
+      return { type: "nwc_connect", uri };
+    }
+    if (sub === "balance") {
+      return { type: "nwc_balance" };
+    }
+    if (sub === "disconnect") {
+      return { type: "nwc_disconnect" };
+    }
+    const addrCheck = validateBtcAddress(rest);
+    if (!addrCheck.valid) {
+      return {
+        type: "error",
+        message: `Invalid Bitcoin mainnet address: ${addrCheck.reason}`,
+      };
+    }
+    return {
+      type: "commit",
+      kind: "wallet",
+      text: addrCheck.address,
+      meta: {
+        address: addrCheck.address,
+        type: addrCheck.type,
+      },
+    };
+  }
+
+  if (head === "/paynwc") {
+    if (!rest) return { type: "pay_nwc", height: null };
+    const cleaned = rest.replace(/^#/, "");
+    if (!/^\d+$/.test(cleaned)) {
+      return { type: "error", message: "usage: /paynwc [block#] (e.g. /paynwc 5)" };
+    }
+    return { type: "pay_nwc", height: Number(cleaned) };
+  }
+
+  if (head === "/open") {
+    if (!rest) return { type: "open_uri", height: null };
+    const cleaned = rest.replace(/^#/, "");
+    if (!/^\d+$/.test(cleaned)) {
+      return { type: "error", message: "usage: /open [block#] (e.g. /open 5)" };
+    }
+    return { type: "open_uri", height: Number(cleaned) };
+  }
+
+  if (head === "/qr") {
+    if (!rest) return { type: "qr", height: null };
+    const cleaned = rest.replace(/^#/, "");
+    if (!/^\d+$/.test(cleaned)) {
+      return { type: "error", message: "usage: /qr [block#] (e.g. /qr 5)" };
+    }
+    return { type: "qr", height: Number(cleaned) };
+  }
+
+  if (head === "/verifytx") {
+    const tokens = rest.split(/\s+/).filter(Boolean);
+    if (tokens.length === 1 && isValidTxId(tokens[0])) {
+      return { type: "verifytx", height: null, txid: tokens[0].toLowerCase() };
+    }
+    if (tokens.length === 2) {
+      const hStr = tokens[0].replace(/^#/, "");
+      if (!/^\d+$/.test(hStr)) {
+        return { type: "error", message: "usage: /verifytx [block#] <64-char-txid>" };
+      }
+      if (!isValidTxId(tokens[1])) {
+        return { type: "error", message: "Invalid txid — expected 64-character hex Bitcoin txid" };
+      }
+      return { type: "verifytx", height: Number(hStr), txid: tokens[1].toLowerCase() };
+    }
+    return { type: "error", message: "usage: /verifytx [block#] <64-char-txid>" };
+  }
+
+  if (head === "/settle") {
+    if (!rest) return { type: "settle", height: null };
+    const cleaned = rest.replace(/^#/, "");
+    if (!/^\d+$/.test(cleaned)) {
+      return { type: "error", message: "usage: /settle [block#] (e.g. /settle 5)" };
+    }
+    return { type: "settle", height: Number(cleaned) };
+  }
+
+  return null;
+}
+
+let priceCache = null;
+const PRICE_TTL_MS = 60_000;
+
+export async function fetchBtcPriceUsd(fetcher = fetch) {
+  const now = Date.now();
+  if (priceCache && now - priceCache.updatedAt < PRICE_TTL_MS) {
+    return priceCache.usd;
+  }
+  try {
+    const res = await fetcher("https://mempool.space/api/v1/prices", {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return priceCache?.usd ?? null;
+    const data = await res.json();
+    if (typeof data?.USD === "number" && Number.isFinite(data.USD) && data.USD > 0) {
+      priceCache = { usd: data.USD, updatedAt: now };
+      return data.USD;
+    }
+    return priceCache?.usd ?? null;
+  } catch {
+    return priceCache?.usd ?? null;
+  }
+}
+
+export async function verifyTxOnMempool({ txid, address, minSats }, fetcher = fetch) {
+  if (!isValidTxId(txid)) {
+    return { ok: false, error: "Invalid txid — expected 64-character hex transaction ID" };
+  }
+  const addrCheck = validateBtcAddress(address);
+  if (!addrCheck.valid) {
+    return { ok: false, error: `Invalid address: ${addrCheck.reason}` };
+  }
+  if (!Number.isSafeInteger(minSats) || minSats < 1 || minSats > MAX_BTC_SATS) {
+    return { ok: false, error: "Invalid expected satoshi amount" };
+  }
+
+  const normTxId = txid.toLowerCase();
+  try {
+    const [txRes, tipRes] = await Promise.all([
+      fetcher(`https://mempool.space/api/tx/${normTxId}`, {
+        signal: AbortSignal.timeout(7000),
+      }),
+      fetcher("https://mempool.space/api/blocks/tip/height", {
+        signal: AbortSignal.timeout(7000),
+      }).catch(() => null),
+    ]);
+
+    if (txRes.status === 404) {
+      return {
+        ok: false,
+        found: false,
+        txid: normTxId,
+        error: "Transaction not found on Bitcoin mempool or chain",
+      };
+    }
+    if (!txRes.ok) {
+      return { ok: false, error: `Mempool verification failed (HTTP ${txRes.status})` };
+    }
+
+    const txData = await txRes.json();
+    const vout = Array.isArray(txData?.vout) ? txData.vout : [];
+    let paidSats = 0;
+    for (const output of vout) {
+      if (
+        typeof output?.scriptpubkey_address === "string" &&
+        output.scriptpubkey_address.toLowerCase() === addrCheck.address &&
+        typeof output?.value === "number" &&
+        Number.isSafeInteger(output.value) &&
+        output.value > 0 &&
+        output.value <= MAX_BTC_SATS
+      ) {
+        paidSats += output.value;
+      }
+    }
+
+    const confirmed = Boolean(txData?.status?.confirmed);
+    const blockHeight =
+      typeof txData?.status?.block_height === "number" ? txData.status.block_height : null;
+
+    let tipHeight = null;
+    if (tipRes && tipRes.ok) {
+      const tipNum = Number((await tipRes.text()).trim());
+      if (Number.isInteger(tipNum) && tipNum > 0) tipHeight = tipNum;
+    }
+
+    const confirmations =
+      confirmed && blockHeight !== null && tipHeight !== null && tipHeight >= blockHeight
+        ? tipHeight - blockHeight + 1
+        : confirmed
+          ? 1
+          : 0;
+
+    const exactMatch = paidSats >= minSats;
+    return {
+      ok: true,
+      found: true,
+      txid: normTxId,
+      address: addrCheck.address,
+      paidSats,
+      minSats,
+      exactMatch,
+      confirmed,
+      confirmations,
+      blockHeight,
+    };
+  } catch {
+    return { ok: false, error: "Could not reach Bitcoin mempool verification service" };
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "name": "openbit",
+  "version": "2.0.0",
+  "description": "OpenBit — Zero-website terminal CLI, Tor blind relay, and stealth Android E2EE ledger with BTC-only payments",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "openbit": "./bin/openbit.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/openbit.mjs",
+    "cli": "node ./bin/openbit.mjs",
+    "relay": "node ./relay/server.mjs",
+    "lint": "eslint bin relay tests",
+    "format": "prettier --write bin relay tests",
+    "test": "node --test tests/core.test.mjs"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.112.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.32.0",
+    "eslint": "^9.32.0",
+    "eslint-config-prettier": "^10.1.1",
+    "eslint-plugin-prettier": "^5.2.6",
+    "globals": "^15.15.0",
+    "prettier": "^3.7.3"
+  }
+}

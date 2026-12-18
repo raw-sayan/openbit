@@ -1,0 +1,1332 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  computeGateCredentials,
+  computeGateId,
+  createIdentity,
+  decryptLocalSecret,
+  deriveRoomBundle,
+  dialCodeToPhrase,
+  encryptLocalSecret,
+  ephemeralBlockAlias,
+  epochAad,
+  makeAlias,
+  minePow,
+  open,
+  padPlaintext,
+  randomPhrase,
+  ratchetBundle,
+  resolveTarget,
+  seal,
+  signEnvelope,
+  unb64,
+  verifyEnvelope,
+} from "../bin/crypto.mjs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  clearNwcVault,
+  decryptNip04,
+  encryptNip04,
+  getNwcBalance,
+  getPublicKeyHex,
+  loadNwcVault,
+  openDesktopWalletUri,
+  parseNwcUri,
+  payNwcInvoice,
+  saveNwcVault,
+  signNostrEvent,
+  signSchnorr,
+  verifyNostrEvent,
+  verifySchnorr,
+} from "../bin/nwc.mjs";
+import {
+  applyBlockToLedgerState,
+  btcToSats,
+  buildBip21Uri,
+  createTerminalLedgerState,
+  getBlockExpectedSats,
+  getBlockWalletUri,
+  parseInteractiveAmount,
+  parseLightningInvoice,
+  parseSatsInput,
+  parseTerminalCryptoCommand,
+  resolveTargetAddressForBlock,
+  satsToBtc,
+  splitAddressEdges,
+  validateBtcAddress,
+  validateLightningBlockAmount,
+  verifyTxOnMempool,
+} from "../bin/terminal-pay.mjs";
+import { createCliTransport, createSocksFetch, parseProxyUrl } from "../bin/transport.mjs";
+import { createBlindRelay } from "../relay/server.mjs";
+
+function makeBech32String(hrp, dataWords) {
+  const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+  const polymod = (vals) => {
+    let chk = 1;
+    for (const v of vals) {
+      const top = chk >>> 25;
+      chk = ((chk & 0x1ffffff) << 5) ^ v;
+      for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= GEN[i];
+    }
+    return chk;
+  };
+  const hrpExp = [];
+  for (let i = 0; i < hrp.length; i++) hrpExp.push(hrp.charCodeAt(i) >>> 5);
+  hrpExp.push(0);
+  for (let i = 0; i < hrp.length; i++) hrpExp.push(hrp.charCodeAt(i) & 31);
+  const mod = polymod([...hrpExp, ...dataWords, 0, 0, 0, 0, 0, 0]) ^ 1;
+  const checksum = Array.from({ length: 6 }, (_, i) => (mod >>> (5 * (5 - i))) & 31);
+  return `${hrp}1${[...dataWords, ...checksum].map((w) => CHARSET[w]).join("")}`;
+}
+
+test("deriveRoomBundle separates v2 auth fingerprint and PIN isolates keys", async () => {
+  const b1 = await deriveRoomBundle("amber beacon cipher drift");
+  const b2 = await deriveRoomBundle("amber beacon cipher drift");
+  const bPin = await deriveRoomBundle("amber beacon cipher drift", { pin: "9944" });
+  const bV1 = await deriveRoomBundle("amber beacon cipher drift", { version: "v1" });
+
+  assert.equal(b1.fingerprint.length, 64);
+  assert.equal(b1.fingerprint, b2.fingerprint);
+  assert.notEqual(b1.fingerprint, bPin.fingerprint);
+  assert.notEqual(b1.fingerprint, bV1.fingerprint);
+
+  const sealed = await seal(b1.aesKey, { t: "hello" }, b1.fingerprint);
+  assert.deepEqual(await open(b2.aesKey, sealed.ciphertext, sealed.iv, b2.fingerprint), {
+    t: "hello",
+  });
+  assert.equal(await open(b2.aesKey, sealed.ciphertext, sealed.iv, bPin.fingerprint), null);
+  assert.equal(await open(bPin.aesKey, sealed.ciphertext, sealed.iv, b1.fingerprint), null);
+});
+
+test("ECDSA P-256 identity signs, rejects tampering, and PoW mines 00-prefix", async () => {
+  const id = await createIdentity();
+  const seq = "seq001";
+  const pow = await minePow(seq);
+  assert.ok(pow.hash.startsWith("00"));
+
+  const canonical = JSON.stringify(["msg", "kazo42", "on my way", seq, id.pubFp, null]);
+  const sig = await signEnvelope(id.signKey, canonical);
+  assert.equal(await verifyEnvelope(id.pub, sig, canonical), true);
+
+  const tampered = JSON.stringify(["msg", "evil99", "on my way", seq, id.pubFp, null]);
+  assert.equal(await verifyEnvelope(id.pub, sig, tampered), false);
+});
+
+test("dialCodeToPhrase, resolveTarget, and randomPhrase work deterministically", async () => {
+  const r = randomPhrase();
+  assert.equal(r.split(" ").length, 4);
+  assert.match(makeAlias(), /^[a-z]{4,6}\d{2}$/);
+
+  const d1 = await dialCodeToPhrase("4829");
+  const d2 = await dialCodeToPhrase("4829");
+  const dSalted = await dialCodeToPhrase("4829", "secret-salt");
+  assert.equal(d1.phrase, d2.phrase);
+  assert.equal(d1.phrase.split(" ").length, 4);
+  assert.notEqual(d1.phrase, dSalted.phrase);
+
+  const resolved = await resolveTarget("4829");
+  assert.equal(resolved.fromDial, "4829");
+  assert.equal(resolved.label, "dial-4829");
+});
+
+test("fixed-bucket ciphertext padding and unlinkable per-block p_alias preserve PayloadV2", async () => {
+  const bundle = await deriveRoomBundle("amber beacon cipher drift");
+
+  const shortSealed = await seal(bundle.aesKey, { v: 2, t: "hi" }, bundle.fingerprint);
+  const mediumMsgSealed = await seal(
+    bundle.aesKey,
+    { v: 2, t: "x".repeat(600) },
+    bundle.fingerprint,
+  );
+  assert.equal(unb64(shortSealed.ciphertext).length, 1024 + 16);
+  assert.equal(unb64(mediumMsgSealed.ciphertext).length, 1024 + 16);
+  assert.equal(shortSealed.ciphertext.length, mediumMsgSealed.ciphertext.length);
+
+  const midBucket = await seal(bundle.aesKey, { v: 2, t: "x".repeat(1200) }, bundle.fingerprint);
+  assert.equal(unb64(midBucket.ciphertext).length, 4096 + 16);
+
+  const largeBucket = await seal(bundle.aesKey, { v: 2, t: "x".repeat(5000) }, bundle.fingerprint);
+  assert.equal(unb64(largeBucket.ciphertext).length, 14400 + 16);
+  assert.equal(largeBucket.ciphertext.length, 19224);
+
+  const overBucket = await seal(bundle.aesKey, { v: 2, t: "x".repeat(15000) }, bundle.fingerprint);
+  assert.equal(unb64(overBucket.ciphertext).length, 28800 + 16);
+
+  assert.deepEqual(
+    await open(bundle.aesKey, shortSealed.ciphertext, shortSealed.iv, bundle.fingerprint),
+    { v: 2, t: "hi" },
+  );
+  assert.equal(padPlaintext(new Uint8Array(new ArrayBuffer(1024))).length, 1024);
+
+  const aliases = Array.from({ length: 20 }, () => ephemeralBlockAlias());
+  for (const a of aliases) assert.match(a, /^nd_[0-9a-f]{14}$/);
+  assert.equal(new Set(aliases).size, 20);
+});
+
+test("forward-secrecy epoch ratcheting isolates keys across epochs and rejects large jumps", async () => {
+  const e0Bundle = await deriveRoomBundle("amber beacon cipher drift");
+  const e1Bundle = await ratchetBundle(e0Bundle, 1, "deadbeef01020304");
+  assert.equal(e1Bundle.epoch, 1);
+
+  const s0 = await seal(e0Bundle.aesKey, { v: 2, t: "epoch 0" }, epochAad(e0Bundle));
+  const s1 = await seal(e1Bundle.aesKey, { v: 2, t: "epoch 1" }, epochAad(e1Bundle));
+
+  assert.equal(await open(e0Bundle.aesKey, s1.ciphertext, s1.iv, epochAad(e0Bundle)), null);
+  assert.equal(await open(e1Bundle.aesKey, s0.ciphertext, s0.iv, epochAad(e1Bundle)), null);
+  assert.deepEqual(await open(e1Bundle.aesKey, s1.ciphertext, s1.iv, epochAad(e1Bundle)), {
+    v: 2,
+    t: "epoch 1",
+  });
+
+  await assert.rejects(() => ratchetBundle(e1Bundle, 100, "hugejump"));
+});
+
+test("Bitcoin Bech32/Bech32m validation, satoshi math, BIP-21, and BOLT-11", () => {
+  const p2wpkh = validateBtcAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+  assert.equal(p2wpkh.valid, true);
+  assert.equal(p2wpkh.type, "P2WPKH");
+
+  const p2wsh = validateBtcAddress(
+    "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3",
+  );
+  assert.equal(p2wsh.valid, true);
+  assert.equal(p2wsh.type, "P2WSH");
+
+  const p2tr = validateBtcAddress("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0");
+  assert.equal(p2tr.valid, true);
+  assert.equal(p2tr.type, "P2TR");
+
+  assert.equal(validateBtcAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5").valid, false);
+  assert.equal(validateBtcAddress("Bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").valid, false);
+  assert.equal(validateBtcAddress("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx").valid, false);
+  assert.equal(validateBtcAddress("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080").valid, false);
+  assert.equal(validateBtcAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa").valid, false);
+
+  assert.equal(btcToSats("0.00025"), 25_000);
+  assert.equal(btcToSats(".001"), 100_000);
+  assert.equal(btcToSats("."), null);
+  assert.equal(btcToSats("0.00000001"), 1);
+  assert.equal(btcToSats("0.000000001"), null);
+  assert.equal(btcToSats("0"), null);
+  assert.equal(btcToSats("-0.01"), null);
+  assert.equal(parseSatsInput("25000"), 25_000);
+  assert.equal(parseSatsInput("12.5"), null);
+  assert.equal(satsToBtc(25_000), "0.00025");
+  assert.equal(satsToBtc(100_000_000), "1");
+
+  const edges = splitAddressEdges("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
+  assert.equal(edges.prefix, "bc1qw508");
+  assert.equal(edges.suffix, "v8f3t4");
+
+  const uri = buildBip21Uri({
+    address: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+    sats: 25_000,
+    message: "coffee split",
+  });
+  assert.equal(
+    uri,
+    "bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.00025&message=coffee%20split",
+  );
+  assert.throws(() =>
+    buildBip21Uri({ address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", sats: 1000 }),
+  );
+
+  const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const parsedLn = parseLightningInvoice(`lightning:${ln250k}`);
+  assert.equal(parsedLn.valid, true);
+  assert.equal(parsedLn.sats, 250_000);
+
+  const lnZero = makeBech32String("lnbc", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const parsedZero = parseLightningInvoice(lnZero);
+  assert.equal(parsedZero.valid, true);
+  assert.equal(parsedZero.sats, null);
+
+  const lnTestnet = makeBech32String("lntb2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(parseLightningInvoice(lnTestnet).valid, false);
+  const lnSignet = makeBech32String("lnsb2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(parseLightningInvoice(lnSignet).valid, false);
+});
+
+test("terminal /pay UI helpers: commands, interactive amounts, anti-address-swap, BIP-21 QR, replay & mempool verify", async () => {
+  const addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+  const addr2 = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
+  const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const lnZero = makeBech32String("lnbc", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const lnTestnet = makeBech32String("lntb2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const txid1 = "c".repeat(64);
+  const txid2 = "d".repeat(64);
+
+  assert.deepEqual(parseTerminalCryptoCommand("/pay"), { type: "open_pay_ui", initialTab: "send" });
+  assert.deepEqual(parseTerminalCryptoCommand("/split"), {
+    type: "open_pay_ui",
+    initialTab: "split",
+  });
+  assert.deepEqual(parseTerminalCryptoCommand("/wallet"), {
+    type: "open_pay_ui",
+    initialTab: "wallet",
+  });
+
+  assert.deepEqual(parseInteractiveAmount("10000"), { sats: 10_000 });
+  assert.deepEqual(parseInteractiveAmount("10k"), { sats: 10_000 });
+  assert.deepEqual(parseInteractiveAmount("10k sats"), { sats: 10_000 });
+  assert.deepEqual(parseInteractiveAmount("10,000sats"), { sats: 10_000 });
+  assert.deepEqual(parseInteractiveAmount("25000 sats"), { sats: 25_000 });
+  assert.deepEqual(parseInteractiveAmount("0.00025 btc"), { sats: 25_000 });
+  assert.ok("error" in parseInteractiveAmount("0.5 ETH"));
+  assert.ok("error" in parseInteractiveAmount("0"));
+  assert.ok("error" in parseInteractiveAmount("0.000000001"));
+
+  const state = createTerminalLedgerState();
+  const now = new Date().toISOString();
+
+  const w1 = applyBlockToLedgerState(state, {
+    height: 1,
+    alias: "alice",
+    pubFp: "aaaa1111",
+    kind: "wallet",
+    text: addr1,
+    meta: { address: addr1, type: "P2WPKH" },
+    createdAt: now,
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(w1.keyCompromised, false);
+  assert.equal(state.wallets.get("aaaa1111")?.address, addr1);
+
+  const cmdToAlice = parseTerminalCryptoCommand("/pay 25000 sats @alice lunch", state);
+  assert.equal(cmdToAlice?.type, "commit");
+  assert.equal(cmdToAlice?.meta?.toPubFp, "aaaa1111");
+  assert.equal(cmdToAlice?.meta?.address, addr1);
+
+  const wForged = applyBlockToLedgerState(state, {
+    height: 2,
+    alias: "Alice",
+    pubFp: "evil9999",
+    kind: "wallet",
+    text: addr2,
+    meta: { address: addr2, type: "P2TR" },
+    createdAt: now,
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(wForged.aliasConflict, true);
+  assert.equal(wForged.keyCompromised, true);
+  assert.equal(state.wallets.has("evil9999"), false);
+
+  assert.equal(parseTerminalCryptoCommand("/pay 25000 sats @alice", state)?.type, "error");
+
+  const lnDirect = parseTerminalCryptoCommand(`/pay ${ln250k} espresso`, state);
+  assert.equal(lnDirect?.type, "commit");
+  assert.equal(lnDirect?.meta?.rail, "lightning");
+  assert.equal(lnDirect?.meta?.sats, 250_000);
+  assert.equal(parseTerminalCryptoCommand(`/pay ${lnZero}`, state)?.type, "error");
+  assert.equal(parseTerminalCryptoCommand(`/pay 5000 sats ${lnZero}`, state)?.type, "commit");
+  assert.equal(parseTerminalCryptoCommand(`/pay 5000 sats ${ln250k}`, state)?.type, "error");
+  assert.equal(parseTerminalCryptoCommand(`/pay ${lnTestnet}`, state)?.type, "error");
+  assert.equal(parseTerminalCryptoCommand("/pay 10 SOL @bob", state)?.type, "error");
+  assert.equal(
+    parseTerminalCryptoCommand("/wallet tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", state)?.type,
+    "error",
+  );
+
+  applyBlockToLedgerState(state, {
+    height: 3,
+    alias: "bob",
+    pubFp: "bbbb2222",
+    kind: "pay",
+    text: "25,000 sats (0.00025 BTC) → @alice",
+    meta: {
+      sats: 25_000,
+      asset: "BTC",
+      rail: "onchain",
+      to: "@alice",
+      toPubFp: "aaaa1111",
+      note: "tea",
+    },
+    createdAt: now,
+    sigValid: true,
+    shredded: false,
+  });
+  const payBlock = state.payBlocks.get(3);
+  assert.ok(payBlock);
+  assert.equal(resolveTargetAddressForBlock(state, payBlock).address, addr1);
+  assert.equal(getBlockWalletUri(state, payBlock), `bitcoin:${addr1}?amount=0.00025&message=tea`);
+
+  applyBlockToLedgerState(state, {
+    height: 4,
+    alias: "bob",
+    pubFp: "bbbb2222",
+    kind: "pay",
+    text: "forged pay",
+    meta: { sats: 25_000, asset: "BTC", rail: "onchain", address: addr2 },
+    createdAt: now,
+    sigValid: false,
+    shredded: false,
+  });
+  assert.equal(getBlockWalletUri(state, state.payBlocks.get(4)), null);
+
+  applyBlockToLedgerState(state, {
+    height: 5,
+    alias: "alice",
+    pubFp: "aaaa1111",
+    kind: "split",
+    text: "dinner",
+    meta: { sats: 40_000, asset: "BTC" },
+    createdAt: now,
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(getBlockExpectedSats(state, state.payBlocks.get(5)), 13_334);
+
+  applyBlockToLedgerState(state, {
+    height: 20,
+    alias: "dave",
+    pubFp: "dddd4444",
+    kind: "msg",
+    text: "hi",
+    createdAt: now,
+    sigValid: true,
+    shredded: false,
+  });
+  const cmdToDave = parseTerminalCryptoCommand("/pay 5000 sats @dave", state);
+  assert.equal(cmdToDave?.type, "commit");
+  assert.equal(cmdToDave?.meta?.toPubFp, "dddd4444");
+
+  const s1 = applyBlockToLedgerState(state, {
+    height: 6,
+    alias: "bob",
+    pubFp: "bbbb2222",
+    kind: "settle",
+    text: "verified",
+    meta: { target: 3, txid: txid1, verifiedOnChain: true, paidSats: 25_000, confirmations: 1 },
+    createdAt: now,
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(s1.settlement?.verifiedOnChain, true);
+
+  const sReplay = applyBlockToLedgerState(state, {
+    height: 7,
+    alias: "bob",
+    pubFp: "bbbb2222",
+    kind: "settle",
+    text: "replay",
+    meta: { target: 5, txid: txid1, verifiedOnChain: true, paidSats: 13_334, confirmations: 1 },
+    createdAt: now,
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(sReplay.settlement?.replayBlocked, true);
+  assert.equal(sReplay.settlement?.verifiedOnChain, undefined);
+
+  assert.deepEqual(parseTerminalCryptoCommand("/qr 3", state), { type: "qr", height: 3 });
+  assert.deepEqual(parseTerminalCryptoCommand(`/verifytx #3 ${txid2}`, state), {
+    type: "verifytx",
+    height: 3,
+    txid: txid2,
+  });
+  assert.deepEqual(parseTerminalCryptoCommand("/settle 3", state), { type: "settle", height: 3 });
+
+  const mockFetch = async (input) => {
+    const u = String(input);
+    if (u.endsWith(`/api/tx/${txid2}`)) {
+      return new Response(
+        JSON.stringify({
+          txid: txid2,
+          vout: [{ scriptpubkey_address: addr1, value: 25_000 }],
+          status: { confirmed: true, block_height: 870_000 },
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/api/blocks/tip/height")) return new Response("870001", { status: 200 });
+    return new Response("Not found", { status: 404 });
+  };
+  const vOk = await verifyTxOnMempool({ txid: txid2, address: addr1, minSats: 25_000 }, mockFetch);
+  assert.equal(vOk.ok, true);
+  assert.equal(vOk.exactMatch, true);
+  assert.equal(vOk.confirmations, 2);
+
+  const vShort = await verifyTxOnMempool(
+    { txid: txid2, address: addr1, minSats: 50_000 },
+    mockFetch,
+  );
+  assert.equal(vShort.ok, true);
+  assert.equal(vShort.exactMatch, false);
+
+  const vMissing = await verifyTxOnMempool(
+    { txid: "e".repeat(64), address: addr1, minSats: 1000 },
+    mockFetch,
+  );
+  assert.equal(vMissing.ok, false);
+  assert.equal(vMissing.found, false);
+});
+
+test("zero-dependency blind relay handles rooms, blocks, verification, and TTL shredding", async () => {
+  const relay = createBlindRelay({ dataFile: null });
+  const fp = "a".repeat(64);
+  assert.throws(() => relay.joinRoom({ p_code_hash: "not-hex", p_label: "x" }));
+
+  const joined = relay.joinRoom({ p_code_hash: fp, p_label: "stealth-ops" });
+  assert.equal(joined[0]?.label, "stealth-ops");
+  assert.equal(joined[0]?.height, 0);
+
+  relay.commitBlock({
+    p_code_hash: fp,
+    p_alias: "nd_01020304050607",
+    p_ciphertext: "ct1",
+    p_iv: "iv1",
+    p_kind: "msg",
+  });
+  relay.commitBlock({
+    p_code_hash: fp,
+    p_alias: "nd_01020304050607",
+    p_ciphertext: "secret-drop",
+    p_iv: "iv2",
+    p_kind: "msg",
+    p_ttl_seconds: 10,
+  });
+
+  assert.equal(relay.verifyChain({ p_code_hash: fp })[0]?.valid, true);
+  assert.equal(relay.purgeExpired(Date.now() + 20_000), 1);
+
+  const fetched = relay.fetchBlocks({ p_code_hash: fp, p_after: 0 });
+  assert.equal(fetched.length, 2);
+  assert.equal(fetched[1]?.ciphertext, "__shredded__");
+  assert.equal(fetched[1]?.iv, "");
+  assert.equal(fetched[1]?.shredded, true);
+  assert.equal(relay.verifyChain({ p_code_hash: fp })[0]?.valid, true);
+
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const relayUrl = `http://127.0.0.1:${addr.port}`;
+
+    const health = await (await fetch(`${relayUrl}/health`)).json();
+    assert.equal(health.ok, true);
+    assert.equal(health.rooms, 1);
+
+    const transport = createCliTransport({ relayUrl });
+    assert.equal(transport.mode, "relay");
+    const j = await transport.rpc("join_room", { p_code_hash: "b".repeat(64), p_label: "r2" });
+    assert.equal(j.error, null);
+    assert.equal(j.data[0]?.label, "r2");
+
+    const bad = await transport.rpc("unknown_op", {});
+    assert.ok(bad.error);
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("relay shred leaves zero ciphertext in JSON snapshot and verifyChain passes after purge", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitchain-relay-audit-"));
+  const dataFile = path.join(tmpDir, "relay.json");
+  try {
+    const relay = createBlindRelay({ dataFile });
+    const fp = "a".repeat(64);
+    relay.joinRoom({ p_code_hash: fp, p_label: "shred-audit" });
+    const secretCiphertext = "SUPER_SECRET_CIPHERTEXT_MUST_BE_ERASED";
+    relay.commitBlock({
+      p_code_hash: fp,
+      p_alias: "nd_1234567890abcd",
+      p_ciphertext: secretCiphertext,
+      p_iv: "AQIDBAUGBwgJCgsM",
+      p_kind: "msg",
+      p_ttl_seconds: 1,
+    });
+    relay.commitBlock({
+      p_code_hash: fp,
+      p_alias: "nd_2234567890abcd",
+      p_ciphertext: "SECOND_BLOCK_KEPT",
+      p_iv: "AQIDBAUGBwgJCgsN",
+      p_kind: "msg",
+      p_ttl_seconds: null,
+    });
+
+    assert.ok(fs.readFileSync(dataFile, "utf8").includes(secretCiphertext));
+    assert.equal(relay.purgeExpired(Date.now() + 5_000), 1);
+
+    const afterRaw = fs.readFileSync(dataFile, "utf8");
+    assert.equal(afterRaw.includes(secretCiphertext), false);
+    assert.equal(afterRaw.includes("AQIDBAUGBwgJCgsM"), false);
+    assert.equal(afterRaw.includes("_seed"), false);
+
+    const reloaded = createBlindRelay({ dataFile });
+    const verify = reloaded.verifyChain({ p_code_hash: fp });
+    assert.equal(verify[0].valid, true);
+    assert.equal(verify[0].blocks, 2);
+
+    assert.throws(
+      () =>
+        reloaded.commitBlock({
+          p_code_hash: fp,
+          p_alias: "nd_3234567890abcd",
+          p_ciphertext: "abc",
+          p_iv: "bad iv with spaces!",
+          p_kind: "msg",
+        }),
+      /invalid iv/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("SOCKS5h Tor transport resolves hostnames remotely (ATYP=0x03) and decodes chunked HTTP", async () => {
+  assert.deepEqual(parseProxyUrl("socks5h://127.0.0.1:9050"), {
+    host: "127.0.0.1",
+    port: 9050,
+  });
+  assert.deepEqual(parseProxyUrl("127.0.0.1:9150"), { host: "127.0.0.1", port: 9150 });
+  assert.throws(() => parseProxyUrl("http://127.0.0.1:8080"));
+
+  const relay = createBlindRelay({ dataFile: null });
+  const httpServer = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const httpAddr = httpServer.address();
+  assert.ok(httpAddr && typeof httpAddr === "object");
+
+  const capturedTargets = [];
+  const socksServer = net.createServer((client) => {
+    let stage = 0;
+    let upstream = null;
+    client.on("data", (chunk) => {
+      if (stage === 0) {
+        stage = 1;
+        client.write(Buffer.from([0x05, 0x00]));
+      } else if (stage === 1) {
+        const atyp = chunk[3] ?? 0;
+        let host = "";
+        let port = 0;
+        if (atyp === 0x03) {
+          const len = chunk[4] ?? 0;
+          host = chunk.subarray(5, 5 + len).toString("utf8");
+          port = chunk.readUInt16BE(5 + len);
+        }
+        capturedTargets.push({ atyp, host, port });
+        stage = 2;
+        upstream = net.connect(httpAddr.port, "127.0.0.1", () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+        });
+        upstream.on("data", (d) => client.write(d));
+        upstream.on("end", () => client.end());
+        upstream.on("error", () => client.destroy());
+      } else if (upstream) {
+        upstream.write(chunk);
+      }
+    });
+    client.on("close", () => upstream?.destroy());
+  });
+  await new Promise((resolve) => socksServer.listen(0, "127.0.0.1", resolve));
+  const socksAddr = socksServer.address();
+  assert.ok(socksAddr && typeof socksAddr === "object");
+
+  try {
+    const proxyUrl = `socks5h://127.0.0.1:${socksAddr.port}`;
+    const onionRelay = "http://bitchain77test.onion:8787";
+    const transport = createCliTransport({ relayUrl: onionRelay, proxyUrl });
+    assert.equal(transport.mode, "relay+tor");
+
+    const res = await transport.rpc("join_room", {
+      p_code_hash: "c".repeat(64),
+      p_label: "onion-room",
+    });
+    assert.equal(res.error, null);
+    assert.equal(res.data[0]?.label, "onion-room");
+
+    assert.equal(capturedTargets.length, 1);
+    assert.equal(capturedTargets[0]?.atyp, 0x03);
+    assert.equal(capturedTargets[0]?.host, "bitchain77test.onion");
+    assert.equal(capturedTargets[0]?.port, 8787);
+
+    const socksFetch = createSocksFetch(proxyUrl);
+    const health = await socksFetch(`${onionRelay}/health`);
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).ok, true);
+  } finally {
+    await new Promise((resolve) => socksServer.close(() => resolve()));
+    await new Promise((resolve) => httpServer.close(() => resolve()));
+  }
+});
+
+test("transport SOCKS5h blocks CRLF injection and >255 byte hostnames", async () => {
+  const socksFetch = createSocksFetch("socks5h://127.0.0.1:9050");
+  await assert.rejects(
+    socksFetch("http://example.com/ok", { headers: { "X-Evil": "1\r\nInjected: bad" } }),
+    /invalid header value|Invalid HTTP header value/,
+  );
+  await assert.rejects(
+    socksFetch(`http://${"a".repeat(256)}.com/`),
+    /Invalid target hostname length/,
+  );
+});
+
+test("openbit CLI --help and terminal-only direct dial (no -c required) with TTL burn", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const help = spawnSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--tor/);
+  assert.match(help.stdout, /--relay/);
+  assert.match(help.stdout, /openbit setup/);
+  assert.doesNotMatch(help.stdout, /--web|Web \+ Phone QR/);
+
+  const relay = createBlindRelay({ dataFile: null });
+  const creds = await computeGateCredentials("apex comet halo galaxy", "INDD");
+  const bundle = creds.bundle;
+  relay.claimGateAndJoin({
+    p_gate_id: creds.gateId,
+    p_verifier: creds.verifier,
+    p_code_hash: bundle.fingerprint,
+    p_label: "dial-4829",
+  });
+  const senderId = await createIdentity();
+  const seq = "seqdrop01";
+  const canonical = JSON.stringify([
+    "drop",
+    "alice",
+    "burn-after-reading",
+    seq,
+    senderId.pubFp,
+    { ttl: 1 },
+  ]);
+  const sig = await signEnvelope(senderId.signKey, canonical);
+  const sealed = await seal(
+    bundle.aesKey,
+    {
+      v: 2,
+      kind: "drop",
+      t: "burn-after-reading",
+      alias: "alice",
+      pub: senderId.pub,
+      pubFp: senderId.pubFp,
+      sig,
+      clientSeq: seq,
+      clientNonce: 1,
+      clientPow: "00ab",
+      ttl: 1,
+      meta: { ttl: 1 },
+    },
+    epochAad(bundle),
+  );
+  relay.commitBlock({
+    p_code_hash: bundle.fingerprint,
+    p_alias: ephemeralBlockAlias(),
+    p_ciphertext: sealed.ciphertext,
+    p_iv: sealed.iv,
+    p_kind: "msg",
+  });
+  await new Promise((r) => setTimeout(r, 1100));
+
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const run = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [
+          cliPath,
+          "4829",
+          "--relay",
+          `http://127.0.0.1:${addr.port}`,
+          "--pass",
+          "INDD",
+          "--nick",
+          "bob",
+        ],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("error", reject);
+      const killTimer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+      child.on("exit", (code) => {
+        clearTimeout(killTimer);
+        resolve({ status: code, stdout, stderr });
+      });
+      child.stdin.end("/verify\n/quit\n");
+    });
+    assert.equal(run.status, 0, `CLI stderr: ${run.stderr}`);
+    assert.match(run.stdout, /burned locally \(TTL expired\)/);
+    assert.doesNotMatch(run.stdout, /burn-after-reading/);
+    assert.match(run.stdout, /chain intact/);
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("computeGateCredentials enforces case sensitivity and 4-32 char bounds", async () => {
+  await assert.rejects(() => computeGateCredentials("amber beacon", "ABC"));
+  await assert.rejects(() => computeGateCredentials("amber beacon", "a".repeat(33)));
+
+  const cUpper = await computeGateCredentials("4982", "INDD");
+  const cUpper2 = await computeGateCredentials("4982", "INDD\n");
+  const cLower = await computeGateCredentials("4982", "indd");
+
+  assert.equal(cUpper.gateId, await computeGateId("4982"));
+  assert.equal(cUpper.verifier, cUpper2.verifier);
+  assert.equal(cUpper.bundle.fingerprint, cUpper2.bundle.fingerprint);
+  assert.notEqual(cUpper.verifier, cLower.verifier);
+  assert.notEqual(cUpper.bundle.fingerprint, cLower.bundle.fingerprint);
+});
+
+test("relay passcode gate enforces creator claim, rejects wrong passcodes, rate-limits 5 fails, and persists", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitchain-gate-relay-"));
+  const dataFile = path.join(tmpDir, "relay.json");
+  try {
+    const relay = createBlindRelay({ dataFile });
+    const phrase = (await dialCodeToPhrase("4982")).phrase;
+    const creator = await computeGateCredentials(phrase, "INDD");
+    const wrong = await computeGateCredentials(phrase, "XXXX");
+
+    assert.deepEqual(relay.probeGate({ p_gate_id: creator.gateId }), [
+      { exists: false, locked_seconds: 0 },
+    ]);
+
+    const claimed = relay.claimGateAndJoin({
+      p_gate_id: creator.gateId,
+      p_verifier: creator.verifier,
+      p_code_hash: creator.bundle.fingerprint,
+      p_label: "dial-4982",
+    });
+    assert.equal(claimed[0]?.label, "dial-4982");
+
+    assert.deepEqual(relay.probeGate({ p_gate_id: creator.gateId }), [
+      { exists: true, locked_seconds: 0 },
+    ]);
+
+    // Duplicate claim rejected (409)
+    assert.throws(
+      () =>
+        relay.claimGateAndJoin({
+          p_gate_id: wrong.gateId,
+          p_verifier: wrong.verifier,
+          p_code_hash: wrong.bundle.fingerprint,
+          p_label: "dial-4982",
+        }),
+      /channel already exists/,
+    );
+
+    // 4 wrong attempts -> access denied; 5th -> locked for 60s
+    for (let i = 1; i <= 4; i++) {
+      assert.throws(
+        () =>
+          relay.verifyGateAndJoin({
+            p_gate_id: wrong.gateId,
+            p_verifier: wrong.verifier,
+            p_code_hash: wrong.bundle.fingerprint,
+            p_label: "dial-4982",
+          }),
+        /Wrong channel passcode/,
+      );
+    }
+    assert.throws(
+      () =>
+        relay.verifyGateAndJoin({
+          p_gate_id: wrong.gateId,
+          p_verifier: wrong.verifier,
+          p_code_hash: wrong.bundle.fingerprint,
+          p_label: "dial-4982",
+        }),
+      /locked for 60s/,
+    );
+
+    const probeLocked = relay.probeGate({ p_gate_id: creator.gateId });
+    assert.equal(probeLocked[0]?.exists, true);
+    assert.ok((probeLocked[0]?.locked_seconds ?? 0) > 0);
+
+    // Even correct passcode must wait during 60s cooldown
+    assert.throws(
+      () =>
+        relay.verifyGateAndJoin({
+          p_gate_id: creator.gateId,
+          p_verifier: creator.verifier,
+          p_code_hash: creator.bundle.fingerprint,
+          p_label: "dial-4982",
+        }),
+      /Too many wrong passcodes/,
+    );
+
+    // Reload from JSON snapshot preserves gate lock
+    const reloaded = createBlindRelay({ dataFile });
+    assert.equal(reloaded.probeGate({ p_gate_id: creator.gateId })[0]?.exists, true);
+    assert.throws(
+      () =>
+        reloaded.verifyGateAndJoin({
+          p_gate_id: creator.gateId,
+          p_verifier: creator.verifier,
+          p_code_hash: creator.bundle.fingerprint,
+          p_label: "dial-4982",
+        }),
+      /Too many wrong passcodes/,
+    );
+
+    // Fresh relay allows exact creator passcode and resets failCount
+    const relay2 = createBlindRelay({ dataFile: null });
+    relay2.claimGateAndJoin({
+      p_gate_id: creator.gateId,
+      p_verifier: creator.verifier,
+      p_code_hash: creator.bundle.fingerprint,
+      p_label: "dial-4982",
+    });
+    assert.throws(
+      () =>
+        relay2.verifyGateAndJoin({
+          p_gate_id: wrong.gateId,
+          p_verifier: wrong.verifier,
+          p_code_hash: wrong.bundle.fingerprint,
+        }),
+      /Wrong channel passcode/,
+    );
+    const verified = relay2.verifyGateAndJoin({
+      p_gate_id: creator.gateId,
+      p_verifier: creator.verifier,
+      p_code_hash: creator.bundle.fingerprint,
+    });
+    assert.equal(verified[0]?.label, "dial-4982");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI end-to-end: openbit 4982 prompts creator passcode, rejects XXXX, unlocks with INDD", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const relay = createBlindRelay({ dataFile: null });
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  const runCli = (stdinText) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cliPath, "4982", "--relay", `http://127.0.0.1:${server.address().port}`, "--nick", "peer"],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("error", reject);
+      const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        resolve({ status: code, stdout, stderr });
+      });
+      child.stdin.end(stdinText);
+    });
+
+  try {
+    // Creator A: mismatch first, then sets INDD + confirms INDD, runs /verify and /quit
+    const aliceRun = await runCli("INDD\nNOPE\nINDD\nINDD\nhello-from-alice\n/verify\n/quit\n");
+    assert.equal(aliceRun.status, 0, `Alice stderr: ${aliceRun.stderr}`);
+    assert.match(aliceRun.stdout, /set creator passcode/i);
+    assert.match(aliceRun.stdout, /Passcodes did not match/);
+    assert.match(aliceRun.stdout, /chain intact/);
+
+    // Joiner B: enters wrong passcode XXXX first, rejected, retries INDD, sees Alice's message
+    const bobRun = await runCli("XXXX\nINDD\n/verify\n/quit\n");
+    assert.equal(bobRun.status, 0, `Bob stderr: ${bobRun.stderr}`);
+    assert.match(bobRun.stdout, /locked — enter passcode/i);
+    assert.match(bobRun.stdout, /Wrong channel passcode/);
+    assert.match(bobRun.stdout, /hello-from-alice/);
+    assert.match(bobRun.stdout, /chain intact/);
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("NWC BIP-340 Schnorr vectors, NIP-04, parseNwcUri, and encrypted wallet.enc vault", async () => {
+  // Official BIP-340 Test Vectors 0 & 1
+  const vec0Sig = signSchnorr(
+    Buffer.from("0000000000000000000000000000000000000000000000000000000000000000", "hex"),
+    Buffer.from("0000000000000000000000000000000000000000000000000000000000000003", "hex"),
+    Buffer.from("0000000000000000000000000000000000000000000000000000000000000000", "hex"),
+  );
+  assert.equal(
+    getPublicKeyHex("0000000000000000000000000000000000000000000000000000000000000003"),
+    "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+  );
+  assert.equal(
+    vec0Sig.toString("hex").toUpperCase(),
+    "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0",
+  );
+  assert.equal(
+    verifySchnorr(
+      Buffer.from("0000000000000000000000000000000000000000000000000000000000000000", "hex"),
+      Buffer.from("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9", "hex"),
+      vec0Sig,
+    ),
+    true,
+  );
+
+  const vec1Sig = signSchnorr(
+    Buffer.from("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89", "hex"),
+    Buffer.from("B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF", "hex"),
+    Buffer.from("0000000000000000000000000000000000000000000000000000000000000001", "hex"),
+  );
+  assert.equal(
+    getPublicKeyHex("B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF"),
+    "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659",
+  );
+  assert.equal(
+    vec1Sig.toString("hex").toUpperCase(),
+    "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE33418906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A",
+  );
+  assert.equal(
+    verifySchnorr(
+      Buffer.from("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89", "hex"),
+      Buffer.from("dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659", "hex"),
+      vec1Sig,
+    ),
+    true,
+  );
+  // Tampered message rejected
+  assert.equal(
+    verifySchnorr(
+      Buffer.from("243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C80", "hex"),
+      Buffer.from("dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659", "hex"),
+      vec1Sig,
+    ),
+    false,
+  );
+
+  // NIP-04 & Nostr event verification
+  const privA = "0000000000000000000000000000000000000000000000000000000000000003";
+  const privB = "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF".toLowerCase();
+  const pubA = getPublicKeyHex(privA);
+  const pubB = getPublicKeyHex(privB);
+
+  const encMsg = encryptNip04('{"method":"get_balance"}', privA, pubB);
+  assert.equal(decryptNip04(encMsg, privB, pubA), '{"method":"get_balance"}');
+
+  const nostrEv = signNostrEvent({ kind: 23194, content: encMsg, tags: [["p", pubB]] }, privA);
+  assert.equal(verifyNostrEvent(nostrEv), true);
+  assert.equal(verifyNostrEvent({ ...nostrEv, content: "tampered" }), false);
+
+  // parseNwcUri validation
+  const validUri = `nostr+walletconnect://${pubB}?relay=wss%3A%2F%2Frelay.getalby.com%2Fv1&secret=${privA}&lud16=satoshi%40getalby.com`;
+  const parsed = parseNwcUri(validUri);
+  assert.equal(parsed.walletPubkey, pubB);
+  assert.equal(parsed.clientPubkey, pubA);
+  assert.equal(parsed.relay, "wss://relay.getalby.com/v1");
+  assert.equal(parsed.lud16, "satoshi@getalby.com");
+
+  assert.throws(() =>
+    parseNwcUri(`nostr+walletconnect://badkey?relay=wss://x.com&secret=${privA}`),
+  );
+  assert.throws(() =>
+    parseNwcUri(`nostr+walletconnect://${pubB}?relay=ws://insecure.com&secret=${privA}`),
+  );
+  assert.throws(() =>
+    parseNwcUri(`nostr+walletconnect://${pubB}?relay=wss://x.com&secret=${"0".repeat(64)}`),
+  );
+
+  // Local AES-GCM secret helper + wallet.enc vault (device-key mode 0600 + PIN mode)
+  const keyHex = randomBytes(32).toString("hex");
+  const sealed = await encryptLocalSecret("secret-nwc-payload", keyHex);
+  assert.equal(await decryptLocalSecret(sealed, keyHex), "secret-nwc-payload");
+  assert.equal(await decryptLocalSecret(sealed, "f".repeat(64)), null);
+
+  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "bitchain-nwc-vault-"));
+  try {
+    await saveNwcVault(parsed, { vaultDir: tmpVault });
+    const rawEnc = fs.readFileSync(path.join(tmpVault, "wallet.enc"), "utf8");
+    assert.equal(rawEnc.includes(privA), false);
+    assert.equal(fs.statSync(path.join(tmpVault, "wallet.enc")).mode & 0o777, 0o600);
+
+    const loaded = await loadNwcVault({ vaultDir: tmpVault });
+    assert.equal(loaded.exists, true);
+    assert.equal(loaded.locked, false);
+    assert.equal(loaded.config?.walletPubkey, pubB);
+
+    // PIN-protected mode
+    await saveNwcVault(parsed, { unlockPin: "9876", vaultDir: tmpVault });
+    const lockedRes = await loadNwcVault({ vaultDir: tmpVault });
+    assert.equal(lockedRes.locked, true);
+    assert.equal(lockedRes.config, null);
+
+    const badPinRes = await loadNwcVault({ unlockPin: "0000", vaultDir: tmpVault });
+    assert.equal(badPinRes.locked, true);
+    assert.equal(badPinRes.config, null);
+
+    const unlockedRes = await loadNwcVault({ unlockPin: "9876", vaultDir: tmpVault });
+    assert.equal(unlockedRes.locked, false);
+    assert.equal(unlockedRes.config?.secret, privA);
+
+    clearNwcVault({ vaultDir: tmpVault });
+    assert.equal((await loadNwcVault({ vaultDir: tmpVault })).exists, false);
+  } finally {
+    fs.rmSync(tmpVault, { recursive: true, force: true });
+  }
+
+  // openDesktopWalletUri rejects unsafe URIs synchronously
+  const unsafe = await openDesktopWalletUri(
+    'bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";rm -rf /',
+  );
+  assert.equal(unsafe.ok, false);
+});
+
+test("NWC NIP-47 get_balance and pay_invoice round-trip over local WebSocket relay (direct & SOCKS5h)", async () => {
+  const walletPriv =
+    "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF".toLowerCase();
+  const walletPub = getPublicKeyHex(walletPriv);
+  const clientPriv = "0000000000000000000000000000000000000000000000000000000000000003";
+  const fakePreimage = "ab".repeat(32);
+
+  // Minimal RFC 6455 WebSocket mock Nostr NIP-47 relay
+  const wsServer = http.createServer();
+  const wsSockets = new Set();
+  const sendWsText = (socket, text) => {
+    const payload = Buffer.from(text, "utf8");
+    const len = payload.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.from([0x81, len]);
+    } else {
+      header = Buffer.alloc(4);
+      header[0] = 0x81;
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    }
+    socket.write(Buffer.concat([header, payload]));
+  };
+
+  wsServer.on("upgrade", (req, socket) => {
+    wsSockets.add(socket);
+    socket.on("close", () => wsSockets.delete(socket));
+    const key = req.headers["sec-websocket-key"];
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "\r\n",
+      ].join("\r\n"),
+    );
+
+    let buf = Buffer.alloc(0);
+    let subId = "sub";
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const b0 = buf[0];
+        const b1 = buf[1];
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        }
+        const need = off + (masked ? 4 : 0) + len;
+        if (buf.length < need) return;
+        let payload = buf.subarray(off + (masked ? 4 : 0), need);
+        if (masked) {
+          const mask = buf.subarray(off, off + 4);
+          const copy = Buffer.from(payload);
+          for (let i = 0; i < copy.length; i++) copy[i] ^= mask[i & 3];
+          payload = copy;
+        }
+        buf = buf.subarray(need);
+        if ((b0 & 0x0f) === 0x8) {
+          socket.end();
+          return;
+        }
+        const msg = JSON.parse(payload.toString("utf8"));
+        if (msg[0] === "REQ") {
+          subId = msg[1];
+          sendWsText(socket, JSON.stringify(["EOSE", subId]));
+        } else if (msg[0] === "EVENT") {
+          const ev = msg[1];
+          assert.equal(verifyNostrEvent(ev), true);
+          sendWsText(socket, JSON.stringify(["OK", ev.id, true, ""]));
+          const reqObj = JSON.parse(decryptNip04(ev.content, walletPriv, ev.pubkey));
+          let replyObj;
+          if (reqObj.method === "get_balance") {
+            replyObj = { result_type: "get_balance", result: { balance: 420_000_000 } };
+          } else if (reqObj.method === "pay_invoice") {
+            replyObj = { result_type: "pay_invoice", result: { preimage: fakePreimage } };
+          }
+          const replyEnc = encryptNip04(JSON.stringify(replyObj), walletPriv, ev.pubkey);
+          const replyEv = signNostrEvent(
+            {
+              kind: 23195,
+              content: replyEnc,
+              tags: [
+                ["p", ev.pubkey],
+                ["e", ev.id],
+              ],
+            },
+            walletPriv,
+          );
+          sendWsText(socket, JSON.stringify(["EVENT", subId, replyEv]));
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => wsServer.listen(0, "127.0.0.1", resolve));
+  const wsPort = wsServer.address().port;
+
+  // Mock SOCKS5h proxy for Tor NWC WebSocket test
+  const capturedHosts = [];
+  const socksServer = net.createServer((client) => {
+    let stage = 0;
+    let upstream = null;
+    client.on("data", (chunk) => {
+      if (stage === 0) {
+        stage = 1;
+        client.write(Buffer.from([0x05, 0x00]));
+      } else if (stage === 1) {
+        const len = chunk[4] ?? 0;
+        const host = chunk.subarray(5, 5 + len).toString("utf8");
+        const port = chunk.readUInt16BE(5 + len);
+        capturedHosts.push({ atyp: chunk[3], host, port });
+        stage = 2;
+        upstream = net.connect(wsPort, "127.0.0.1", () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+        });
+        upstream.on("data", (d) => client.write(d));
+        upstream.on("end", () => client.end());
+        upstream.on("error", () => client.destroy());
+      } else if (upstream) {
+        upstream.write(chunk);
+      }
+    });
+    client.on("close", () => upstream?.destroy());
+  });
+  await new Promise((resolve) => socksServer.listen(0, "127.0.0.1", resolve));
+  const socksPort = socksServer.address().port;
+
+  try {
+    const directCfg = parseNwcUri(
+      `nostr+walletconnect://${walletPub}?relay=${encodeURIComponent(`ws://127.0.0.1:${wsPort}`)}&secret=${clientPriv}`,
+    );
+    const bal = await getNwcBalance(directCfg);
+    assert.equal(bal.balanceSats, 420_000);
+
+    const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+    const onionCfg = parseNwcUri(
+      `nostr+walletconnect://${walletPub}?relay=${encodeURIComponent(`ws://wallet77test.onion:${wsPort}`)}&secret=${clientPriv}`,
+    );
+    const paid = await payNwcInvoice(onionCfg, ln250k, {
+      proxyUrl: `socks5h://127.0.0.1:${socksPort}`,
+    });
+    assert.equal(paid.preimage, fakePreimage);
+    assert.equal(paid.preimageHash.length, 64);
+    assert.equal(capturedHosts[0]?.atyp, 0x03);
+    assert.equal(capturedHosts[0]?.host, "wallet77test.onion");
+  } finally {
+    for (const s of wsSockets) s.destroy();
+    socksServer.closeAllConnections?.();
+    wsServer.closeAllConnections?.();
+    await new Promise((resolve) => socksServer.close(() => resolve()));
+    await new Promise((resolve) => wsServer.close(() => resolve()));
+  }
+});
+
+test("terminal-pay parses /wallet connect|balance|disconnect, /open, and NWC settle state", () => {
+  const walletPub = getPublicKeyHex(
+    "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF",
+  );
+  const clientPriv = "0000000000000000000000000000000000000000000000000000000000000003";
+  const uri = `nostr+walletconnect://${walletPub}?relay=wss://relay.example.com&secret=${clientPriv}`;
+
+  assert.deepEqual(parseTerminalCryptoCommand(`/wallet connect ${uri}`), {
+    type: "nwc_connect",
+    uri,
+  });
+  assert.deepEqual(parseTerminalCryptoCommand("/wallet balance"), { type: "nwc_balance" });
+  assert.deepEqual(parseTerminalCryptoCommand("/wallet disconnect"), { type: "nwc_disconnect" });
+  assert.deepEqual(parseTerminalCryptoCommand("/open 4"), { type: "open_uri", height: 4 });
+  assert.deepEqual(parseTerminalCryptoCommand("/pay #4"), { type: "pay_nwc", height: 4 });
+  assert.deepEqual(parseTerminalCryptoCommand("/paynwc 4"), { type: "pay_nwc", height: 4 });
+  assert.deepEqual(parseTerminalCryptoCommand("/paynwc"), { type: "pay_nwc", height: null });
+
+  const state = createTerminalLedgerState();
+  const s = applyBlockToLedgerState(state, {
+    height: 10,
+    alias: "alice",
+    pubFp: "aaaa1111",
+    kind: "settle",
+    text: "paid via NWC",
+    meta: { target: 4, settledVia: "nwc", preimageHash: "f".repeat(64), paidSats: 25_000 },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(s.settlement?.settledVia, "nwc");
+  assert.equal(s.settlement?.preimageHash, "f".repeat(64));
+
+  // Spoofed Lightning invoice amount (meta.sats=100 vs invoice=250,000 sats) must be blocked
+  const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  applyBlockToLedgerState(state, {
+    height: 11,
+    alias: "mallory",
+    pubFp: "dead1111",
+    kind: "pay",
+    text: "100 sats -> lightning",
+    meta: { sats: 100, rail: "lightning", invoice: ln250k },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  const spoofedBlock = state.payBlocks.get(11);
+  assert.equal(validateLightningBlockAmount(spoofedBlock).valid, false);
+  assert.equal(getBlockExpectedSats(state, spoofedBlock), null);
+  assert.equal(getBlockWalletUri(state, spoofedBlock), null);
+});
+
+test("CLI exits cleanly when piped stdin reaches EOF right after passcode entry", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const relay = createBlindRelay({ dataFile: null });
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const run = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cliPath, "4982", "--relay", `http://127.0.0.1:${server.address().port}`],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("error", reject);
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("CLI hung after piped EOF"));
+      }, 6000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        resolve({ status: code, stdout, stderr });
+      });
+      child.stdin.end("INDD\nINDD\n");
+    });
+    assert.equal(run.status, 0, `CLI stderr: ${run.stderr}`);
+    assert.match(run.stdout, /dial-4982/);
+    assert.match(run.stdout, /AES-256-GCM/);
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});

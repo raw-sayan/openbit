@@ -1,0 +1,2394 @@
+#!/usr/bin/env node
+/**
+ * openbit — Zero-Website Terminal & Tor E2EE Sidegroup Chat
+ *
+ * Usage:
+ *   openbit                  Interactive launcher (Enter = random room)
+ *   openbit 4829             Join encrypted room #4829 straight in terminal
+ *   openbit 4829 --tor       Route all traffic via Tor SOCKS5h
+ *   openbit 4829 --relay url Connect through a self-hosted blind relay
+ */
+
+import { webcrypto } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import QRCode from "qrcode";
+import {
+  computeGateCredentials,
+  computeGateId,
+  createIdentity,
+  deriveRoomBundle,
+  ephemeralBlockAlias,
+  epochAad,
+  makeAlias,
+  minePow,
+  open,
+  ratchetBundle,
+  resolveTarget,
+  seal,
+  signEnvelope,
+  toHex,
+  validateRoomPasscode,
+  verifyEnvelope,
+} from "./crypto.mjs";
+import {
+  clearNwcVault,
+  getNwcBalance,
+  loadNwcVault,
+  openDesktopWalletUri,
+  parseNwcUri,
+  payNwcInvoice,
+  saveNwcVault,
+} from "./nwc.mjs";
+import { createCliTransport } from "./transport.mjs";
+import {
+  HIGH_VALUE_THRESHOLD_SATS,
+  applyBlockToLedgerState,
+  buildBip21Uri,
+  buildLightningUri,
+  createTerminalLedgerState,
+  fetchBtcPriceUsd,
+  formatAddressEdgesAnsi,
+  formatBtc,
+  formatFiatEstimate,
+  formatSats,
+  getBlockExpectedSats,
+  getBlockWalletUri,
+  hasAliasConflict,
+  parseInteractiveAmount,
+  parseLightningInvoice,
+  parseTerminalCryptoCommand,
+  resolveTargetAddressForBlock,
+  satsToBtc,
+  shortBtcAddress,
+  validateBtcAddress,
+  validateLightningBlockAmount,
+  verifyTxOnMempool,
+} from "./terminal-pay.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+const C = {
+  reset: "\x1b[0m",
+  bold: "\x1b[1m",
+  dim: "\x1b[2m",
+  white: "\x1b[38;2;245;245;245m",
+  silver: "\x1b[38;2;165;165;165m",
+  green: "\x1b[38;2;30;215;96m",
+  greenPill: "\x1b[48;2;30;215;96m\x1b[38;2;0;0;0m\x1b[1m",
+  amber: "\x1b[38;2;255;164;43m",
+  btcOrange: "\x1b[38;2;247;147;26m",
+  btcPill: "\x1b[48;2;247;147;26m\x1b[38;2;18;18;18m\x1b[1m",
+  cyan: "\x1b[38;2;83;157;245m",
+  alert: "\x1b[38;2;243;114;127m",
+};
+
+function startSpinner(text) {
+  const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+  let idx = 0;
+  let current = text;
+  if (!process.stdout.isTTY) {
+    process.stdout.write(`${C.dim}${text}${C.reset}\n`);
+    return {
+      update(next) {
+        current = next;
+      },
+      stop() {},
+    };
+  }
+  const timer = setInterval(() => {
+    const f = frames[idx++ % frames.length];
+    process.stdout.write(`\r\x1b[2K${C.green}${f}${C.reset} ${C.dim}${current}${C.reset}`);
+  }, 80);
+  return {
+    update(next) {
+      current = next;
+    },
+    stop() {
+      clearInterval(timer);
+      process.stdout.write("\r\x1b[2K");
+    },
+  };
+}
+
+function renderBrandHeader({ roomLabel, fingerprint, alias, pubFp, height, extraLine } = {}) {
+  const G = C.green;
+  const B = `${C.green}${C.bold}`;
+  const R = C.reset;
+
+  const logo = [
+    `  ${G}▄█████▄${R}   `,
+    `${G}▄█▀${R} ${B}▄▄▄${R} ${G}▀█▄${R} `,
+    `${G}██${R}  ${B}█◉█${R}  ${G}██${R} `,
+    `${G}▀█▄${R} ${B}▀▀▀${R} ${G}▄█▀${R} `,
+    `  ${G}▀█████▀${R}   `,
+  ];
+
+  const ruleWidth = Math.min(Math.max((process.stdout.columns || 80) - 18, 36), 62);
+  const hairline = `${G}${"─".repeat(ruleWidth)}${R}`;
+
+  const info = [
+    `${B}openbit${R}  ${C.greenPill} v2.0 ${R}  ${G}zero-knowledge sidegroup ledger${R}`,
+    roomLabel
+      ? `${G}room${R}   ${B}${roomLabel}${R}${
+          fingerprint ? `  ${G}·  fp ${fingerprint.slice(0, 10)}…${R}` : ""
+        }${typeof height === "number" ? `  ${G}·  ${height} block(s)${R}` : ""}`
+      : `${G}mode${R}   ${B}multi-device launcher${R}  ${G}·  PBKDF2 310k + HKDF${R}`,
+    alias
+      ? `${G}node${R}   ${B}@${alias}${R} ${G}#${pubFp ?? "0000"}  ·  AES-256-GCM · ECDSA P-256${R}`
+      : `${G}cipher${R} ${B}AES-256-GCM${R}  ${G}·  ECDSA P-256  ·  Client PoW${R}`,
+    extraLine ??
+      `${G}cmds${R}   ${B}/pay  /split  /wallet  /qr  /verifytx  /verify  /help  /quit${R}`,
+    hairline,
+  ];
+
+  const out = [""];
+  for (let i = 0; i < logo.length; i++) {
+    out.push(` ${logo[i]}  ${info[i] ?? ""}`);
+  }
+  out.push("");
+  return out.join("\n");
+}
+
+function loadEnv() {
+  const envPath = path.join(ROOT, ".env");
+  if (!fs.existsSync(envPath)) return;
+  for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq === -1) continue;
+    const k = trimmed.slice(0, eq).trim();
+    let v = trimmed.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
+    if (!process.env[k]) process.env[k] = v;
+  }
+}
+
+function renderAnsiQr(value) {
+  const qr = QRCode.create(value, { errorCorrectionLevel: "M" });
+  const n = qr.modules.size;
+  const pad = 2;
+  const total = n + pad * 2;
+  const at = (x, y) => {
+    const mx = x - pad;
+    const my = y - pad;
+    if (mx < 0 || my < 0 || mx >= n || my >= n) return 0;
+    return qr.modules.get(my, mx) ? 1 : 0;
+  };
+  const lines = [];
+  for (let y = 0; y < total; y += 2) {
+    let row = "\x1b[47;30m";
+    for (let x = 0; x < total; x++) {
+      const top = at(x, y);
+      const bot = y + 1 < total ? at(x, y + 1) : 0;
+      if (top && bot) row += "█";
+      else if (top && !bot) row += "▀";
+      else if (!top && bot) row += "▄";
+      else row += " ";
+    }
+    row += "\x1b[0m";
+    lines.push(row);
+  }
+  return lines.join("\n");
+}
+
+async function readPipedLine() {
+  if (process.stdin.readableEnded) return null;
+  return new Promise((resolve) => {
+    const chunks = [];
+    let sawAny = false;
+    let done = false;
+
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      process.stdin.off("readable", onReadable);
+      process.stdin.off("end", onEnd);
+      resolve(val);
+    };
+
+    const tryRead = () => {
+      let chunk;
+      while ((chunk = process.stdin.read(1)) !== null) {
+        sawAny = true;
+        if (chunk[0] === 0x0a) {
+          finish(Buffer.concat(chunks).toString("utf8").replace(/\r$/, ""));
+          return;
+        }
+        chunks.push(chunk);
+      }
+      if (process.stdin.readableEnded) {
+        finish(sawAny ? Buffer.concat(chunks).toString("utf8").replace(/\r$/, "") : null);
+      }
+    };
+
+    const onReadable = () => tryRead();
+    const onEnd = () => {
+      finish(sawAny ? Buffer.concat(chunks).toString("utf8").replace(/\r$/, "") : null);
+    };
+
+    process.stdin.on("readable", onReadable);
+    process.stdin.on("end", onEnd);
+    tryRead();
+  });
+}
+
+async function askSecret(promptText) {
+  if (!process.stdin.isTTY || typeof process.stdin.setRawMode !== "function") {
+    process.stdout.write(promptText);
+    return readPipedLine();
+  }
+
+  return new Promise((resolve) => {
+    process.stdout.write(promptText);
+    const wasRaw = Boolean(process.stdin.isRaw);
+    process.stdin.setRawMode(true);
+    process.stdin.resume();
+
+    const chars = [];
+    const cleanup = () => {
+      process.stdin.off("data", onData);
+      try {
+        process.stdin.setRawMode(wasRaw);
+      } catch {
+        /* ignore */
+      }
+      process.stdin.pause();
+    };
+
+    let escState = 0;
+    const onData = (buf) => {
+      const str = buf.toString("utf8");
+      for (const ch of str) {
+        if (escState === 1) {
+          escState = ch === "[" || ch === "O" ? 2 : 0;
+          continue;
+        }
+        if (escState === 2) {
+          if (ch >= "@" && ch <= "~") escState = 0;
+          continue;
+        }
+        if (ch === "\x1b") {
+          escState = 1;
+          continue;
+        }
+        if (ch === "\r" || ch === "\n") {
+          cleanup();
+          process.stdout.write("\n");
+          resolve(chars.join(""));
+          return;
+        }
+        if (ch === "\u0003") {
+          cleanup();
+          process.stdout.write("\n");
+          process.exit(130);
+        }
+        if (ch === "\u0004") {
+          cleanup();
+          process.stdout.write("\n");
+          resolve(chars.length > 0 ? chars.join("") : null);
+          return;
+        }
+        if (ch === "\u007f" || ch === "\b") {
+          if (chars.length > 0) {
+            chars.pop();
+            process.stdout.write("\b \b");
+          }
+          continue;
+        }
+        if (ch.codePointAt(0) >= 0x20) {
+          chars.push(ch);
+          process.stdout.write("*");
+        }
+      }
+    };
+
+    process.stdin.on("data", onData);
+  });
+}
+
+async function startTerminalChat(
+  phrase,
+  { pin = "", version = "v2", nick = "", label = "", relayUrl = "", proxyUrl = "" } = {},
+) {
+  loadEnv();
+  const cfg = loadCliConfig();
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
+  const key =
+    process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || "";
+  const resolvedRelay =
+    relayUrl || process.env.OPENBIT_RELAY || process.env.BITCHAIN_RELAY || cfg.relayUrl || "";
+  const resolvedProxy =
+    proxyUrl || process.env.OPENBIT_PROXY || process.env.BITCHAIN_PROXY || cfg.proxyUrl || "";
+
+  let transport;
+  try {
+    transport = createCliTransport({
+      supabaseUrl: url,
+      supabaseKey: key,
+      relayUrl: resolvedRelay,
+      proxyUrl: resolvedProxy,
+    });
+  } catch (err) {
+    console.error(`${C.alert}${err instanceof Error ? err.message : String(err)}${C.reset}`);
+    process.exit(1);
+  }
+
+  let cliPin = "";
+  if (pin) {
+    try {
+      cliPin = validateRoomPasscode(pin);
+    } catch (err) {
+      console.error(`${C.alert}${err instanceof Error ? err.message : String(err)}${C.reset}`);
+      process.exit(1);
+    }
+  }
+
+  const roomLabel = label || phrase.split(" ")[0];
+  let alias = nick ? nick.slice(0, 24) : makeAlias();
+
+  const gateId = await computeGateId(phrase);
+  const probeSpin = startSpinner(`Checking channel #${roomLabel} (${transport.mode})…`);
+  const [{ data: probeRows, error: probeErr }, identity] = await Promise.all([
+    transport.rpc("probe_gate", { p_gate_id: gateId }),
+    createIdentity(),
+  ]);
+  probeSpin.stop();
+
+  const gateSupported =
+    !probeErr || !/Could not find the function|PGRST202|Unknown RPC/i.test(probeErr.message ?? "");
+
+  if (probeErr && gateSupported) {
+    console.error(`${C.alert}Could not connect: ${probeErr.message}${C.reset}`);
+    process.exit(1);
+  }
+
+  let bundle = null;
+  let roomRows = null;
+
+  if (!gateSupported) {
+    // Graceful fallback for legacy Supabase deployments without room_gates RPCs
+    let activePin = cliPin;
+    while (!activePin) {
+      const entered = await askSecret(
+        `${C.bold}Channel #${roomLabel} — enter passcode (4-32 chars): ${C.reset}`,
+      );
+      if (entered === null) process.exit(1);
+      try {
+        activePin = validateRoomPasscode(entered);
+      } catch (err) {
+        console.log(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+      }
+    }
+    const spin = startSpinner(`Deriving ${version} keys (${transport.mode})…`);
+    bundle = await deriveRoomBundle(phrase, { pin: activePin, version });
+    spin.update(`Handshaking via ${transport.mode}…`);
+    const { data, error: joinErr } = await transport.rpc("join_room", {
+      p_code_hash: bundle.fingerprint,
+      p_label: roomLabel,
+    });
+    spin.stop();
+    if (joinErr || !data?.[0]) {
+      console.error(`${C.alert}Could not connect: ${joinErr?.message ?? "unknown"}${C.reset}`);
+      process.exit(1);
+    }
+    roomRows = data;
+  } else {
+    let isNewChannel = !probeRows?.[0]?.exists;
+    let lockedSeconds = Number(probeRows?.[0]?.locked_seconds ?? 0);
+
+    while (!roomRows) {
+      let activePin = "";
+      if (isNewChannel) {
+        if (cliPin) {
+          activePin = cliPin;
+        } else {
+          const p1 = await askSecret(
+            `${C.bold}New channel #${roomLabel} — set creator passcode (4-32 chars): ${C.reset}`,
+          );
+          if (p1 === null) process.exit(1);
+          let clean1;
+          try {
+            clean1 = validateRoomPasscode(p1);
+          } catch (err) {
+            console.log(
+              `${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`,
+            );
+            continue;
+          }
+          const p2 = await askSecret(`${C.bold}Confirm passcode: ${C.reset}`);
+          if (p2 === null) process.exit(1);
+          const clean2 = String(p2).replace(/^[\r\n]+|[\r\n]+$/g, "");
+          if (clean1 !== clean2) {
+            console.log(`${C.alert}✗ Passcodes did not match — try again.${C.reset}`);
+            continue;
+          }
+          activePin = clean1;
+        }
+
+        const spin = startSpinner(`Claiming channel #${roomLabel}…`);
+        const creds = await computeGateCredentials(phrase, activePin);
+        const { data, error } = await transport.rpc("claim_gate_and_join", {
+          p_gate_id: creds.gateId,
+          p_verifier: creds.verifier,
+          p_code_hash: creds.bundle.fingerprint,
+          p_label: roomLabel,
+        });
+        spin.stop();
+
+        if (!error && data?.[0]) {
+          bundle = creds.bundle;
+          roomRows = data;
+          break;
+        }
+        const errMsg = error?.message ?? "Failed to claim channel";
+        if (/already exists/i.test(errMsg)) {
+          console.log(
+            `${C.amber}Channel #${roomLabel} was just claimed — enter creator passcode.${C.reset}`,
+          );
+          isNewChannel = false;
+          continue;
+        }
+        console.error(`${C.alert}✗ ${errMsg}${C.reset}`);
+        if (cliPin) process.exit(1);
+        continue;
+      }
+
+      if (lockedSeconds > 0 && !cliPin) {
+        console.log(
+          `${C.alert}Channel #${roomLabel} is temporarily rate-limited (${lockedSeconds}s cooldown).${C.reset}`,
+        );
+        lockedSeconds = 0;
+      }
+
+      if (cliPin) {
+        activePin = cliPin;
+      } else {
+        const entered = await askSecret(
+          `${C.bold}Channel #${roomLabel} locked — enter passcode: ${C.reset}`,
+        );
+        if (entered === null) process.exit(1);
+        try {
+          activePin = validateRoomPasscode(entered);
+        } catch (err) {
+          console.log(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+          continue;
+        }
+      }
+
+      const spin = startSpinner(`Verifying passcode (${transport.mode})…`);
+      const creds = await computeGateCredentials(phrase, activePin);
+      const { data, error } = await transport.rpc("verify_gate_and_join", {
+        p_gate_id: creds.gateId,
+        p_verifier: creds.verifier,
+        p_code_hash: creds.bundle.fingerprint,
+        p_label: roomLabel,
+      });
+      spin.stop();
+
+      const row = data?.[0];
+      const rejectedByRow = row && row.verified === false;
+      if (error || !row || rejectedByRow) {
+        const errMsg = error?.message ?? row?.error_msg ?? "Wrong channel passcode — access denied";
+        console.log(`${C.alert}✗ ${errMsg}${C.reset}`);
+        if (cliPin) process.exit(1);
+        continue;
+      }
+
+      bundle = creds.bundle;
+      roomRows = data;
+    }
+  }
+
+  const room = roomRows[0];
+  const printHeader = () =>
+    console.log(
+      renderBrandHeader({
+        roomLabel: room.label,
+        fingerprint: bundle.fingerprint,
+        alias,
+        pubFp: identity.pubFp.slice(0, 4),
+        height: Number(room.height ?? 0),
+      }),
+    );
+
+  printHeader();
+
+  let lastHeight = 0;
+  let expectedPrevHash = room.genesis_hash ?? null;
+  let localBrokenAt = null;
+  let localVerifiedCount = 0;
+  let forgedSigCount = 0;
+  let graceKey = null;
+  let pullPromise = null;
+  let pullQueued = false;
+  const seenIds = new Set();
+  const ledgerState = createTerminalLedgerState();
+  ledgerState.peers.set(identity.pubFp, {
+    alias,
+    pubFp: identity.pubFp,
+    at: new Date().toISOString(),
+  });
+  let btcUsd = null;
+  let btcPricePromise = null;
+  let nwcConfig = null;
+  let nwcLocked = false;
+  let nwcBalanceSats = null;
+  let rl = null;
+  let rlClosed = false;
+  let lineProcessing = false;
+  const pendingLines = [];
+  let inModal = false;
+  let modalAborted = false;
+  let modalPromptResolve = null;
+  const queuedLogs = [];
+
+  try {
+    const initialVault = await loadNwcVault();
+    if (initialVault.exists) {
+      if (initialVault.config) nwcConfig = initialVault.config;
+      else if (initialVault.locked) nwcLocked = true;
+    }
+  } catch {
+    /* ignore corrupt local wallet vault */
+  }
+
+  async function ensureNwcConfig({ interactive = true } = {}) {
+    if (nwcConfig) return nwcConfig;
+    const vault = await loadNwcVault();
+    if (!vault.exists) return null;
+    if (vault.config) {
+      nwcConfig = vault.config;
+      nwcLocked = false;
+      return nwcConfig;
+    }
+    if (vault.locked && interactive && inModal) {
+      const pinInput = await askModal(`${C.bold}Enter local NWC wallet unlock PIN: ${C.reset}`);
+      const cleanPin = pinInput ? pinInput.trim() : "";
+      if (!cleanPin) return null;
+      const unlocked = await loadNwcVault({ unlockPin: cleanPin });
+      if (unlocked.config) {
+        nwcConfig = unlocked.config;
+        nwcLocked = false;
+        return nwcConfig;
+      }
+      console.log(`${C.alert}✗ ${unlocked.error ?? "Invalid wallet unlock PIN"}${C.reset}`);
+    }
+    return null;
+  }
+
+  function ensureBtcPrice() {
+    if (btcPricePromise) return btcPricePromise;
+    btcPricePromise = fetchBtcPriceUsd(transport.fetcher)
+      .then((p) => {
+        if (typeof p === "number" && p > 0) btcUsd = p;
+        return btcUsd;
+      })
+      .finally(() => {
+        btcPricePromise = null;
+      });
+    return btcPricePromise;
+  }
+
+  void ensureBtcPrice();
+
+  function logLine(text) {
+    if (inModal) {
+      queuedLogs.push(text);
+      return;
+    }
+    if (rl && !rlClosed && !lineProcessing && process.stdout.isTTY) {
+      readline.clearLine(process.stdout, 0);
+      readline.cursorTo(process.stdout, 0);
+      console.log(text);
+      rl.prompt(true);
+    } else {
+      console.log(text);
+    }
+  }
+
+  function flushModalLogs() {
+    inModal = false;
+    while (queuedLogs.length > 0) {
+      logLine(queuedLogs.shift());
+    }
+  }
+
+  function askModal(question) {
+    if (modalAborted) return Promise.resolve(null);
+    if (pendingLines.length > 0) {
+      process.stdout.write(question);
+      const next = pendingLines.shift();
+      if (!process.stdin.isTTY) process.stdout.write("\n");
+      return Promise.resolve(next);
+    }
+    if (rlClosed) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      process.stdout.write(question);
+      modalPromptResolve = resolve;
+    });
+  }
+
+  async function pullOnce() {
+    for (let batch = 0; batch < 10; batch++) {
+      const { data: rows, error } = await transport.rpc("fetch_blocks", {
+        p_code_hash: bundle.fingerprint,
+        p_after: lastHeight,
+      });
+      if (error || !rows?.length) break;
+      const ordered = [...rows].sort((a, b) => Number(a.height) - Number(b.height));
+      lastHeight = Number(ordered[ordered.length - 1].height);
+      const now = Date.now();
+      if (graceKey && graceKey.expiresAt <= now) graceKey = null;
+
+      for (const row of ordered) {
+        if (seenIds.has(row.id)) continue;
+        seenIds.add(row.id);
+        if (expectedPrevHash && row.prev_hash !== expectedPrevHash && localBrokenAt === null) {
+          localBrokenAt = Number(row.height);
+        }
+        if (row.hash) expectedPrevHash = row.hash;
+        localVerifiedCount += 1;
+        const time = new Date(row.created_at).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+        if (!row.ciphertext || !row.iv) {
+          logLine(`${C.dim}[${time}] #${row.height} shredded${C.reset}`);
+          continue;
+        }
+        const currentAad = epochAad(bundle);
+        let openedWithGrace = false;
+        let payload = await open(bundle.aesKey, row.ciphertext, row.iv, currentAad);
+        if (!payload && graceKey && graceKey.expiresAt > Date.now()) {
+          payload = await open(graceKey.aesKey, row.ciphertext, row.iv, graceKey.aad);
+          if (payload) openedWithGrace = true;
+        }
+        if (!payload) {
+          logLine(`${C.dim}[${time}] #${row.height} sealed${C.reset}`);
+          continue;
+        }
+        const sender = payload.alias ?? row.alias;
+        const kind = payload.kind ?? row.kind;
+        let sigValid = true;
+        if (payload.v === 2 && payload.pub && payload.sig && payload.clientSeq && payload.pubFp) {
+          const canonical = JSON.stringify([
+            kind,
+            payload.alias,
+            payload.t,
+            payload.clientSeq,
+            payload.pubFp,
+            payload.meta ?? null,
+          ]);
+          sigValid = await verifyEnvelope(payload.pub, payload.sig, canonical);
+          if (!sigValid) forgedSigCount += 1;
+        }
+
+        if (
+          !openedWithGrace &&
+          kind === "rekey" &&
+          sigValid &&
+          (payload.epoch ?? 0) === bundle.epoch &&
+          typeof payload.meta?.nextEpoch === "number" &&
+          typeof payload.meta?.seed === "string" &&
+          payload.meta.seed.length >= 8 &&
+          payload.meta.seed.length <= 128 &&
+          Number.isInteger(payload.meta.nextEpoch) &&
+          payload.meta.nextEpoch > bundle.epoch &&
+          payload.meta.nextEpoch <= bundle.epoch + 16
+        ) {
+          graceKey = { aesKey: bundle.aesKey, aad: currentAad, expiresAt: Date.now() + 30_000 };
+          bundle = await ratchetBundle(bundle, payload.meta.nextEpoch, payload.meta.seed);
+          logLine(
+            `${C.dim}[${time}]${C.reset} ${C.green}↻ epoch ratcheted → e${bundle.epoch}${C.reset}`,
+          );
+          continue;
+        }
+
+        const decodedBlock = {
+          id: row.id,
+          height: Number(row.height),
+          alias: sender,
+          pubFp: payload.pubFp,
+          kind,
+          text: payload.t ?? "",
+          meta: payload.meta,
+          createdAt: row.created_at,
+          sigValid,
+          shredded: false,
+        };
+        const stateRes = applyBlockToLedgerState(ledgerState, decodedBlock);
+
+        if (["react", "vote", "rsvp", "ack", "rekey"].includes(kind)) continue;
+
+        const tag = payload.pubFp ? `${C.dim}#${payload.pubFp.slice(0, 4)}${C.reset}` : "";
+        const warn = !sigValid
+          ? ` ${C.alert}[forged sig]${C.reset}`
+          : stateRes.aliasConflict
+            ? ` ${C.alert}[key mismatch]${C.reset}`
+            : "";
+
+        if (kind === "settle") {
+          const targetH = typeof payload.meta?.target === "number" ? payload.meta.target : "?";
+          if (stateRes.ignoredForged) {
+            logLine(
+              `${C.dim}[${time}]${C.reset} ${C.alert}${sender}${C.reset}${tag} ${C.cyan}[settle #${targetH}]${C.reset}: ⚠ forged settlement blocked`,
+            );
+          } else if (stateRes.settlement?.replayBlocked) {
+            logLine(
+              `${C.dim}[${time}]${C.reset} ${C.alert}${sender}${C.reset}${tag}${warn} ${C.cyan}[settle #${targetH}]${C.reset}: ⚠ TxID replay blocked — already used on another payment`,
+            );
+          } else if (stateRes.settlement?.verifiedOnChain) {
+            const conf = stateRes.settlement.confirmations ?? 0;
+            const confText = conf > 0 ? `${conf} conf` : "0 conf mempool";
+            const paid = stateRes.settlement.paidSats
+              ? `${formatSats(stateRes.settlement.paidSats)} · `
+              : "";
+            const shortTx = stateRes.settlement.txid
+              ? `${stateRes.settlement.txid.slice(0, 8)}…${stateRes.settlement.txid.slice(-6)}`
+              : "";
+            logLine(
+              `${C.dim}[${time}]${C.reset} ${C.green}${sender}${C.reset}${tag}${warn} ${C.cyan}[settle #${targetH}]${C.reset}: ${C.green}✓ verified on-chain${C.reset} (${paid}${confText}${shortTx ? ` · ${shortTx}` : ""})`,
+            );
+          } else if (stateRes.settlement?.settledVia === "nwc") {
+            const paid = stateRes.settlement.paidSats
+              ? `${formatSats(stateRes.settlement.paidSats)} · `
+              : "";
+            const shortProof = stateRes.settlement.preimageHash
+              ? ` · proof ${stateRes.settlement.preimageHash.slice(0, 10)}…`
+              : "";
+            logLine(
+              `${C.dim}[${time}]${C.reset} ${C.green}${sender}${C.reset}${tag}${warn} ${C.cyan}[settle #${targetH}]${C.reset}: ${C.green}⚡ Paid via NWC${C.reset} (${paid}1-click${shortProof})`,
+            );
+          } else {
+            logLine(
+              `${C.dim}[${time}]${C.reset} ${C.green}${sender}${C.reset}${tag}${warn} ${C.cyan}[settle #${targetH}]${C.reset}: ${C.amber}⚡ marked paid${C.reset}`,
+            );
+          }
+          continue;
+        }
+
+        if (kind === "wallet") {
+          if (stateRes.keyCompromised || !stateRes.addrCheck?.valid) {
+            logLine(
+              `${C.dim}[${time}] #${row.height}${C.reset} ${C.alert}${sender}${C.reset}${tag}${warn} ${C.cyan}[wallet]${C.reset}: ${C.alert}⚠ forged or invalid /wallet address blocked${C.reset}`,
+            );
+          } else {
+            logLine(
+              `${C.dim}[${time}] #${row.height}${C.reset} ${C.green}${sender}${C.reset}${tag} ${C.cyan}[wallet]${C.reset}: ${C.btcOrange}₿${C.reset} ${formatAddressEdgesAnsi(stateRes.addrCheck.address, C)} ${C.dim}(${stateRes.addrCheck.type})${C.reset}`,
+            );
+          }
+          continue;
+        }
+
+        if (kind === "pay" || kind === "split") {
+          if (btcUsd === null) {
+            await Promise.race([ensureBtcPrice(), new Promise((r) => setTimeout(r, 400))]);
+          } else {
+            void ensureBtcPrice();
+          }
+          const sats =
+            typeof payload.meta?.sats === "number" &&
+            Number.isSafeInteger(payload.meta.sats) &&
+            payload.meta.sats > 0
+              ? payload.meta.sats
+              : null;
+          if (sats === null) {
+            logLine(
+              `${C.dim}[${time}] #${row.height}${C.reset} ${C.amber}${sender}${C.reset}${tag}${warn} ${C.cyan}[${kind}]${C.reset}: ${payload.t}`,
+            );
+            continue;
+          }
+          if (stateRes.keyCompromised) {
+            logLine(
+              `${C.dim}[${time}] #${row.height}${C.reset} ${C.alert}${sender}${C.reset}${tag}${warn} ${C.cyan}[${kind}]${C.reset}: ${C.alert}⚠ Key mismatch / forged sig — address & settlement blocked${C.reset}`,
+            );
+            continue;
+          }
+          const rail = payload.meta?.rail === "lightning" ? "lightning" : "onchain";
+          const invoice = typeof payload.meta?.invoice === "string" ? payload.meta.invoice : "";
+          const note = typeof payload.meta?.note === "string" ? payload.meta.note : "";
+          const toLabel = String(payload.meta?.to ?? "room");
+          const fiat = formatFiatEstimate(sats, btcUsd);
+          const resolved = resolveTargetAddressForBlock(ledgerState, decodedBlock);
+
+          if (kind === "split") {
+            const perPerson = getBlockExpectedSats(ledgerState, decodedBlock) ?? sats;
+            logLine(
+              `${C.dim}[${time}] #${row.height}${C.reset} ${C.amber}${sender}${C.reset}${tag} ${C.cyan}[split]${C.reset}: ${C.btcOrange}₿${C.reset} ${C.bold}${formatSats(sats)}${C.reset} ${C.btcOrange}(${formatBtc(sats)})${C.reset} · ${C.green}~${formatSats(perPerson)} / ea${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""} · ${payload.t}`,
+            );
+            if (resolved.address) {
+              logLine(
+                `   ${C.dim}addr:${C.reset} ${formatAddressEdgesAnsi(resolved.address, C)} ${C.dim}(${resolved.type}) · /qr ${row.height} · /verifytx ${row.height} <txid>${C.reset}`,
+              );
+            } else if (resolved.rawAddressInvalid) {
+              logLine(
+                `   ${C.alert}⚠ Invalid/non-mainnet address blocked (${resolved.invalidReason})${C.reset}`,
+              );
+            } else {
+              logLine(
+                `   ${C.dim}waiting for ${sender} to sign a /wallet bc1 address to enable QR & txid verify${C.reset}`,
+              );
+            }
+          } else {
+            logLine(
+              `${C.dim}[${time}] #${row.height}${C.reset} ${C.amber}${sender}${C.reset}${tag} ${C.cyan}[${rail === "lightning" ? "lightning" : "pay"}]${C.reset}: ${C.btcOrange}₿${C.reset} ${C.bold}${formatSats(sats)}${C.reset} ${C.btcOrange}(${formatBtc(sats)})${C.reset} → ${C.bold}${toLabel}${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""}${note ? ` ${C.dim}· ${note}${C.reset}` : ""}`,
+            );
+            if (rail === "lightning" && invoice) {
+              const lnCheck = validateLightningBlockAmount(decodedBlock);
+              if (!lnCheck.valid) {
+                logLine(`   ${C.alert}⚠ ${lnCheck.reason} — blocked${C.reset}`);
+              } else {
+                const shortInv =
+                  invoice.length > 36 ? `${invoice.slice(0, 22)}…${invoice.slice(-10)}` : invoice;
+                const nwcHint = nwcConfig ? ` · /pay #${row.height} (NWC)` : "";
+                logLine(
+                  `   ${C.amber}⚡ ${shortInv}${C.reset} ${C.dim}${nwcHint} · /qr ${row.height} · /settle ${row.height}${C.reset}`,
+                );
+              }
+            } else if (resolved.address) {
+              logLine(
+                `   ${C.dim}addr:${C.reset} ${formatAddressEdgesAnsi(resolved.address, C)} ${C.dim}(${resolved.type}) · /qr ${row.height} · /verifytx ${row.height} <txid>${C.reset}`,
+              );
+            } else if (resolved.rawAddressInvalid) {
+              logLine(
+                `   ${C.alert}⚠ Invalid/non-mainnet address blocked (${resolved.invalidReason})${C.reset}`,
+              );
+            } else {
+              logLine(
+                `   ${C.dim}waiting for ${toLabel} to sign a /wallet bc1 address to enable QR & txid verify${C.reset}`,
+              );
+            }
+          }
+          continue;
+        }
+
+        const ttlSec =
+          typeof payload.ttl === "number" && payload.ttl > 0
+            ? payload.ttl
+            : typeof payload.meta?.ttl === "number" && payload.meta.ttl > 0
+              ? payload.meta.ttl
+              : 0;
+        const expiresAtMs = ttlSec > 0 ? Date.parse(row.created_at) + ttlSec * 1000 : null;
+        if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+          logLine(`${C.dim}[${time}] #${row.height} burned locally (TTL expired)${C.reset}`);
+          continue;
+        }
+
+        const color = kind === "panic" ? C.alert : C.green;
+        logLine(
+          `${C.dim}[${time}]${C.reset} ${color}${sender}${C.reset}${tag}${warn}${
+            kind !== "msg" ? ` ${C.cyan}[${kind}]${C.reset}` : ""
+          }: ${payload.t}${ttlSec > 0 ? ` ${C.amber}(burn ${ttlSec}s)${C.reset}` : ""}`,
+        );
+        if (expiresAtMs !== null) {
+          const delay = Math.max(250, expiresAtMs - Date.now());
+          const h = row.height;
+          setTimeout(() => {
+            payload.t = "";
+            if (!rlClosed)
+              logLine(`${C.amber}🔥 block #${h} burned from terminal memory${C.reset}`);
+          }, delay).unref();
+        }
+      }
+
+      if (rows.length < 500) break;
+    }
+  }
+
+  async function pull() {
+    if (pullPromise) {
+      pullQueued = true;
+      return pullPromise;
+    }
+    pullPromise = (async () => {
+      try {
+        do {
+          pullQueued = false;
+          await pullOnce();
+        } while (pullQueued);
+      } finally {
+        pullPromise = null;
+      }
+    })();
+    return pullPromise;
+  }
+
+  async function sendEnvelope(kind, t, meta, ttl) {
+    try {
+      const clientSeq = toHex(webcrypto.getRandomValues(new Uint8Array(12)));
+      const canonical = JSON.stringify([kind, alias, t, clientSeq, identity.pubFp, meta ?? null]);
+      const [sig, pow] = await Promise.all([
+        signEnvelope(identity.signKey, canonical),
+        minePow(clientSeq),
+      ]);
+      const env = {
+        v: 2,
+        kind,
+        t,
+        alias,
+        pub: identity.pub,
+        pubFp: identity.pubFp,
+        sig,
+        clientSeq,
+        clientNonce: pow.nonce,
+        clientPow: pow.hash,
+        ...(bundle.epoch > 0 ? { epoch: bundle.epoch } : {}),
+        ...(ttl ? { ttl } : {}),
+        ...(meta ? { meta } : {}),
+      };
+      const sealed = await seal(bundle.aesKey, env, epochAad(bundle));
+      const blindedAlias = ephemeralBlockAlias();
+      const baseArgs = {
+        p_code_hash: bundle.fingerprint,
+        p_alias: blindedAlias,
+        p_ciphertext: sealed.ciphertext,
+        p_iv: sealed.iv,
+        p_kind: "msg",
+      };
+      let { data: commitRows, error } = await transport.rpc(
+        "commit_block",
+        ttl && ttl > 0 ? { ...baseArgs, p_ttl_seconds: Math.round(ttl) } : baseArgs,
+      );
+      if (
+        error &&
+        ttl &&
+        ttl > 0 &&
+        /p_ttl_seconds|Could not find the function/i.test(error.message)
+      ) {
+        ({ data: commitRows, error } = await transport.rpc("commit_block", baseArgs));
+      }
+      if (error) {
+        if (!inModal) logLine(`${C.alert}rejected: ${error.message}${C.reset}`);
+        return { ok: false, error: error.message };
+      }
+      await pull();
+      const committedHeight = Number(commitRows?.[0]?.height ?? 0) || null;
+      return { ok: true, height: committedHeight };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!inModal) logLine(`${C.alert}rejected: ${msg}${C.reset}`);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async function runTerminalPayUi(initialTab = "send") {
+    inModal = true;
+    modalAborted = false;
+    try {
+      await Promise.race([ensureBtcPrice(), new Promise((r) => setTimeout(r, 700))]);
+      const myWallet = ledgerState.wallets.get(identity.pubFp);
+
+      console.log("");
+      const O = C.btcOrange;
+      const R = C.reset;
+      const btcCoin = [
+        `  ${O}▄█▄█▄${R}  `,
+        `  ${O}██  ██${R} `,
+        `  ${O}█████${R}  `,
+        `  ${O}██  ██${R} `,
+        `  ${O}▀█▀█▀${R}  `,
+      ];
+      const walletSummary = myWallet
+        ? `${formatAddressEdgesAnsi(myWallet.address, C)} ${C.dim}(${myWallet.type})${R}`
+        : `${C.dim}not set — choose [3] to sign /wallet${R}`;
+      const nwcSummary = nwcConfig
+        ? `${C.green}connected${R} ${C.dim}(${nwcConfig.lud16 ?? `${nwcConfig.walletPubkey.slice(0, 10)}…`}${nwcBalanceSats !== null ? ` · ${formatSats(nwcBalanceSats)}` : ""})${R}`
+        : nwcLocked
+          ? `${C.amber}locked (PIN required)${R}`
+          : `${C.dim}not paired — choose [4] to connect${R}`;
+      const payMeta = [
+        `${C.btcPill} ₿ ${R} ${O}Bitcoin /pay${R} ${C.dim}· Non-custodial · BTC-only${R}`,
+        `${O}rail${R}     ${C.bold}Mainnet On-Chain (bc1) + Lightning (lnbc)${R}`,
+        `${O}nwc${R}      ${nwcSummary}`,
+        `${O}wallet${R}   ${walletSummary}`,
+        `${O}${"─".repeat(48)}${R}`,
+      ];
+      for (let i = 0; i < btcCoin.length; i++) {
+        console.log(` ${btcCoin[i]}  ${payMeta[i] ?? ""}`);
+      }
+
+      let mode = initialTab;
+      if (initialTab === "send") {
+        console.log("");
+        console.log(`  ${C.green}[1]${C.reset} Send / Request BTC (on-chain bc1 or Lightning)`);
+        console.log(`  ${C.green}[2]${C.reset} Split a bill with the room`);
+        console.log(`  ${C.green}[3]${C.reset} Set my Bitcoin receive address (/wallet)`);
+        console.log(
+          `  ${C.green}[4]${C.reset} ${nwcConfig ? "Manage NWC 1-Click Wallet (balance / disconnect)" : "Connect NWC Wallet (1-click Lightning pay)"}`,
+        );
+        console.log(`  ${C.dim}[0] Cancel${C.reset}`);
+        const pick = await askModal(`${C.bold}Choose [1-4, Enter=1, q=cancel]: ${C.reset}`);
+        if (pick === null) return;
+        const p = pick.trim().toLowerCase();
+        if (p === "0" || p === "q" || p === "quit" || p === "cancel") {
+          console.log(`${C.dim}Cancelled.${C.reset}`);
+          return;
+        }
+        if (p === "2" || p === "split") mode = "split";
+        else if (p === "3" || p === "wallet") mode = "wallet";
+        else if (p === "4" || p === "nwc") mode = "nwc";
+        else if (p === "" || p === "1" || p === "pay" || p === "send") mode = "send";
+        else {
+          console.log(`${C.alert}Invalid choice.${C.reset}`);
+          return;
+        }
+      }
+
+      if (mode === "wallet") {
+        console.log("");
+        console.log(
+          `  ${C.green}[1]${C.reset} Set my Bitcoin receive address (signed /wallet bc1...)`,
+        );
+        console.log(
+          `  ${C.green}[2]${C.reset} Connect / manage NWC Wallet (local encrypted ~/.openbit/wallet.enc)`,
+        );
+        console.log(`  ${C.dim}[0] Cancel${C.reset}`);
+        const wPick = await askModal(`${C.bold}Choose [1-2, Enter=1, q=cancel]: ${C.reset}`);
+        if (wPick === null) return;
+        const wp = wPick.trim().toLowerCase();
+        if (wp === "0" || wp === "q" || wp === "quit" || wp === "cancel") {
+          console.log(`${C.dim}Cancelled.${C.reset}`);
+          return;
+        }
+        if (wp === "2" || wp === "nwc") {
+          mode = "nwc";
+        } else if (wp !== "" && wp !== "1") {
+          console.log(`${C.alert}Invalid choice.${C.reset}`);
+          return;
+        }
+      }
+
+      if (mode === "nwc") {
+        console.log("");
+        console.log(
+          `${C.dim}Pair your external Lightning wallet via Nostr Wallet Connect (NIP-47).${C.reset}`,
+        );
+        console.log(
+          `${C.dim}Saved encrypted locally (~/.openbit/wallet.enc, mode 0600). Never synced to chat.${C.reset}`,
+        );
+        const existingCfg = await ensureNwcConfig();
+        if (existingCfg) {
+          console.log(
+            `  ${C.green}Connected:${C.reset} ${existingCfg.lud16 ?? existingCfg.walletPubkey} ${C.dim}(${existingCfg.relay})${R}`,
+          );
+          console.log(`  ${C.green}[1]${C.reset} Check live NWC balance`);
+          console.log(`  ${C.green}[2]${C.reset} Replace / reconnect NWC URI`);
+          console.log(`  ${C.alert}[3]${C.reset} Disconnect & wipe ~/.openbit/wallet.enc`);
+          console.log(`  ${C.dim}[0] Cancel${C.reset}`);
+          const nPick = await askModal(`${C.bold}Choose [1-3, Enter=1]: ${C.reset}`);
+          if (nPick === null) return;
+          const np = nPick.trim().toLowerCase();
+          if (np === "0" || np === "q" || np === "cancel") return;
+          if (np === "3" || np === "disconnect") {
+            clearNwcVault();
+            nwcConfig = null;
+            nwcLocked = false;
+            nwcBalanceSats = null;
+            console.log(`${C.green}✓ NWC wallet disconnected and local vault wiped.${C.reset}`);
+            return;
+          }
+          if (np === "" || np === "1") {
+            const bSpin = startSpinner("Querying NWC wallet balance…");
+            try {
+              const bal = await getNwcBalance(existingCfg, { proxyUrl: resolvedProxy });
+              bSpin.stop();
+              nwcBalanceSats = bal.balanceSats;
+              console.log(
+                `  ${C.green}✓ Balance:${C.reset} ${C.bold}${formatSats(bal.balanceSats)}${C.reset} ${C.dim}(${bal.balanceMsats} msats)${C.reset}`,
+              );
+            } catch (err) {
+              bSpin.stop();
+              console.log(
+                `${C.alert}✗ Balance check failed: ${err instanceof Error ? err.message : String(err)}${C.reset}`,
+              );
+            }
+            return;
+          }
+        }
+
+        let parsed = null;
+        while (!parsed) {
+          const rawUri = await askModal(
+            `${C.bold}Paste nostr+walletconnect://... URI${C.reset} ${C.dim}(q=cancel)${C.reset}: `,
+          );
+          if (rawUri === null) return;
+          const t = rawUri.trim();
+          if (!t || t.toLowerCase() === "q" || t.toLowerCase() === "cancel") {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+          try {
+            parsed = parseNwcUri(t);
+          } catch (err) {
+            console.log(
+              `${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`,
+            );
+          }
+        }
+        const pinInput = await askModal(
+          `${C.bold}Optional local wallet unlock PIN${C.reset} ${C.dim}(Enter = instant device-key mode)${C.reset}: `,
+        );
+        if (pinInput === null) return;
+        const saved = await saveNwcVault(parsed, { unlockPin: pinInput.trim() });
+        nwcConfig = saved;
+        nwcLocked = false;
+        nwcBalanceSats = null;
+        console.log(
+          `${C.green}✓ Paired NWC wallet${C.reset} (${saved.lud16 ?? `${saved.walletPubkey.slice(0, 12)}…`}) → ~/.openbit/wallet.enc (0600)`,
+        );
+        const bSpin = startSpinner("Fetching NWC balance…");
+        try {
+          const bal = await getNwcBalance(saved, { proxyUrl: resolvedProxy });
+          bSpin.stop();
+          nwcBalanceSats = bal.balanceSats;
+          console.log(`  ${C.green}✓ Balance:${C.reset} ${formatSats(bal.balanceSats)}`);
+        } catch (err) {
+          bSpin.stop();
+          console.log(
+            `  ${C.dim}(Saved; balance check deferred: ${err instanceof Error ? err.message : String(err)})${C.reset}`,
+          );
+        }
+        return;
+      }
+
+      if (mode === "wallet") {
+        console.log("");
+        console.log(
+          `${C.dim}Share your bc1q or bc1p receive address so peers can pay you safely.${C.reset}`,
+        );
+        console.log(
+          `${C.dim}Signed with your ECDSA key to prevent address swaps. Never enter seed phrases.${C.reset}`,
+        );
+        let addrCheck = null;
+        while (!addrCheck) {
+          const raw = await askModal(
+            `${C.bold}Mainnet bc1q / bc1p address${C.reset} ${C.dim}(q=cancel)${C.reset}: `,
+          );
+          if (raw === null) return;
+          const trimmed = raw.trim();
+          if (!trimmed || trimmed.toLowerCase() === "q" || trimmed.toLowerCase() === "cancel") {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+          const res = validateBtcAddress(trimmed);
+          if (!res.valid) {
+            console.log(`${C.alert}✗ ${res.reason}${C.reset}`);
+            continue;
+          }
+          addrCheck = res;
+        }
+        console.log(
+          `  ${C.green}✓ Valid mainnet ${addrCheck.type}:${C.reset} ${formatAddressEdgesAnsi(addrCheck.address, C)}`,
+        );
+        const ok = await askModal(`${C.bold}Sign & broadcast /wallet? [Y/n]: ${C.reset}`);
+        if (ok === null) return;
+        const ans = ok.trim().toLowerCase();
+        if (ans !== "" && ans !== "y" && ans !== "yes") {
+          console.log(`${C.dim}Cancelled.${C.reset}`);
+          return;
+        }
+        const sent = await sendEnvelope("wallet", addrCheck.address, {
+          address: addrCheck.address,
+          type: addrCheck.type,
+        });
+        if (!sent.ok) {
+          console.log(`${C.alert}✗ Rejected: ${sent.error}${C.reset}`);
+          return;
+        }
+        console.log(`${C.green}✓ Signed & committed /wallet block.${C.reset}`);
+        return;
+      }
+
+      if (mode === "split") {
+        let sats = null;
+        while (sats === null) {
+          const rawAmt = await askModal(
+            `${C.bold}Total amount${C.reset} ${C.dim}(e.g. 50000 sats, 0.0005 btc, 10k; q=cancel)${C.reset}: `,
+          );
+          if (rawAmt === null) return;
+          const t = rawAmt.trim();
+          if (!t || t.toLowerCase() === "q" || t.toLowerCase() === "cancel") {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+          const parsed = parseInteractiveAmount(t);
+          if ("error" in parsed) {
+            console.log(`${C.alert}✗ ${parsed.error}${C.reset}`);
+            continue;
+          }
+          sats = parsed.sats;
+        }
+        const splitAmong = Math.max(ledgerState.peers.size, 2);
+        const perPerson = Math.ceil(sats / splitAmong);
+        const fiat = formatFiatEstimate(sats, btcUsd);
+        console.log(
+          `  ${C.green}✓ ${formatSats(sats)}${C.reset} ${C.amber}(${formatBtc(sats)})${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""} · ${C.green}≈ ${formatSats(perPerson)} / peer (${splitAmong} peers)${C.reset}`,
+        );
+
+        let splitAddress = myWallet?.address ?? "";
+        while (true) {
+          const hint = splitAddress ? `Enter=${shortBtcAddress(splitAddress)}` : "Enter=skip";
+          const rawAddr = await askModal(
+            `${C.bold}Receive bc1 address${C.reset} ${C.dim}(${hint}, 'none'=clear, q=cancel)${C.reset}: `,
+          );
+          if (rawAddr === null) return;
+          const t = rawAddr.trim();
+          if (t.toLowerCase() === "q" || t.toLowerCase() === "cancel") {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+          if (t.toLowerCase() === "none") {
+            splitAddress = "";
+            break;
+          }
+          if (!t) break;
+          const tl = t.toLowerCase();
+          if (
+            tl.startsWith("lnbc") ||
+            tl.startsWith("lntb") ||
+            tl.startsWith("lnsb") ||
+            tl.startsWith("lightning:")
+          ) {
+            console.log(
+              `${C.alert}✗ That looks like a Lightning invoice — restart /pay and pick [2] Lightning, or enter a bc1... address.${C.reset}`,
+            );
+            continue;
+          }
+
+          const check = validateBtcAddress(t);
+          if (!check.valid) {
+            console.log(`${C.alert}✗ ${check.reason}${C.reset}`);
+            continue;
+          }
+          splitAddress = check.address;
+          break;
+        }
+
+        const rawNote = await askModal(
+          `${C.bold}Note${C.reset} ${C.dim}(Enter="Bitcoin group split")${C.reset}: `,
+        );
+        if (rawNote === null) return;
+        const note = rawNote.trim().slice(0, 100) || "Bitcoin group split";
+
+        console.log("");
+        console.log(`${C.amber}${C.bold}Pre-send safety review [GROUP SPLIT]${C.reset}`);
+        console.log(
+          `  Total:  ${C.bold}${formatSats(sats)}${C.reset} ${C.amber}(${formatBtc(sats)})${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""}`,
+        );
+        console.log(`  Share:  ${C.green}~${formatSats(perPerson)} / peer${C.reset}`);
+        if (splitAddress) {
+          console.log(
+            `  Addr:   ${formatAddressEdgesAnsi(splitAddress, C)} ${C.dim}(first 8 · last 6)${C.reset}`,
+          );
+        }
+        console.log(`  Note:   ${note}`);
+
+        if (sats > HIGH_VALUE_THRESHOLD_SATS) {
+          console.log(
+            `${C.amber}⚠ Amount exceeds 100,000 sats — confirm you verified the destination edges above.${C.reset}`,
+          );
+          const hv = await askModal(`${C.bold}Type YES to commit high-value split: ${C.reset}`);
+          if (hv === null || !["y", "yes"].includes(hv.trim().toLowerCase())) {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+        } else {
+          const ok = await askModal(`${C.bold}Seal & commit split to chain? [Y/n]: ${C.reset}`);
+          if (ok === null || !["", "y", "yes"].includes(ok.trim().toLowerCase())) {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+        }
+
+        const sent = await sendEnvelope("split", note, {
+          sats,
+          btc: satsToBtc(sats),
+          asset: "BTC",
+          ...(splitAddress ? { address: splitAddress } : {}),
+        });
+        if (!sent.ok) {
+          console.log(`${C.alert}✗ Rejected: ${sent.error}${C.reset}`);
+          return;
+        }
+        console.log(`${C.green}✓ Committed group split block.${C.reset}`);
+        if (splitAddress) {
+          const uri = buildBip21Uri({ address: splitAddress, sats: perPerson, message: note });
+          const nextAct = await askModal(
+            `${C.bold}[O] Open in Desktop Wallet  [Q] Show QR  [Enter] Skip: ${C.reset}`,
+          );
+          const na = nextAct ? nextAct.trim().toLowerCase() : "";
+          if (na === "o" || na === "open") {
+            const launched = await openDesktopWalletUri(uri);
+            if (launched.ok) {
+              console.log(`${C.green}✓ Opened in desktop wallet (${launched.command}).${C.reset}`);
+            } else {
+              console.log(
+                `${C.alert}✗ Could not launch desktop wallet: ${launched.error}${C.reset}`,
+              );
+              console.log(`\n${renderAnsiQr(uri)}\n${C.dim}${uri}${C.reset}\n`);
+            }
+          } else if (na === "q" || na === "y" || na === "yes" || na === "qr") {
+            console.log("");
+            console.log(renderAnsiQr(uri));
+            console.log(`${C.dim}${uri}${C.reset}\n`);
+          }
+        }
+        return;
+      }
+
+      // Transfer mode (on-chain bc1/@peer OR Lightning lnbc...)
+      console.log("");
+      console.log(`  ${C.green}[1]${C.reset} On-chain Bitcoin (bc1q / bc1p or @peer)`);
+      console.log(`  ${C.amber}[2]${C.reset} Lightning invoice (lnbc...)`);
+      const railPick = await askModal(`${C.bold}Rail [1/2, Enter=1, q=cancel]: ${C.reset}`);
+      if (railPick === null) return;
+      const rp = railPick.trim().toLowerCase();
+      if (rp === "q" || rp === "quit" || rp === "cancel") {
+        console.log(`${C.dim}Cancelled.${C.reset}`);
+        return;
+      }
+      const rail = rp === "2" || rp === "ln" || rp === "lightning" ? "lightning" : "onchain";
+
+      let sats = null;
+      let address;
+      let addressType;
+      let invoice;
+      let lnZeroAmount = false;
+      let toAlias;
+      let toPubFp;
+
+      if (rail === "lightning") {
+        let ln = null;
+        while (!ln) {
+          const rawInv = await askModal(
+            `${C.bold}Mainnet BOLT-11 invoice (lnbc...)${C.reset} ${C.dim}(q=cancel)${C.reset}: `,
+          );
+          if (rawInv === null) return;
+          const t = rawInv.trim();
+          if (!t || t.toLowerCase() === "q" || t.toLowerCase() === "cancel") {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+          const check = parseLightningInvoice(t);
+          if (!check.valid) {
+            console.log(`${C.alert}✗ ${check.reason}${C.reset}`);
+            continue;
+          }
+          ln = check;
+        }
+        invoice = ln.invoice;
+        if (ln.sats !== null) {
+          sats = ln.sats;
+          console.log(
+            `  ${C.green}✓ Decoded:${C.reset} ${formatSats(sats)} ${C.amber}(${formatBtc(sats)})${C.reset}`,
+          );
+        } else {
+          lnZeroAmount = true;
+          console.log(`  ${C.green}✓ Valid amountless lnbc invoice${C.reset}`);
+          while (sats === null) {
+            const rawAmt = await askModal(
+              `${C.bold}Amount${C.reset} ${C.dim}(e.g. 10000 sats, 0.0001 btc, 10k; q=cancel)${C.reset}: `,
+            );
+            if (rawAmt === null) return;
+            const t = rawAmt.trim();
+            if (!t || t.toLowerCase() === "q" || t.toLowerCase() === "cancel") {
+              console.log(`${C.dim}Cancelled.${C.reset}`);
+              return;
+            }
+            const parsed = parseInteractiveAmount(t);
+            if ("error" in parsed) {
+              console.log(`${C.alert}✗ ${parsed.error}${C.reset}`);
+              continue;
+            }
+            sats = parsed.sats;
+          }
+        }
+      } else {
+        const otherPeers = Array.from(ledgerState.peers.values()).filter(
+          (p) => p.pubFp !== identity.pubFp,
+        );
+        if (otherPeers.length > 0) {
+          console.log(`\n  ${C.dim}Room peers:${C.reset}`);
+          otherPeers.forEach((p, idx) => {
+            const pw = ledgerState.wallets.get(p.pubFp);
+            const conflict = hasAliasConflict(ledgerState, p.alias);
+            const badge = pw
+              ? `${C.green}✓ ${shortBtcAddress(pw.address)}${C.reset}`
+              : `${C.dim}no /wallet yet${C.reset}`;
+            const conflictTag = conflict ? ` ${C.alert}[alias conflict]${C.reset}` : "";
+            console.log(
+              `    ${C.green}[${idx + 1}]${C.reset} @${p.alias} ${C.dim}#${p.pubFp.slice(0, 4)}${C.reset}  ${badge}${conflictTag}`,
+            );
+          });
+        }
+
+        while (true) {
+          const rawDest = await askModal(
+            `${C.bold}Send to${C.reset} ${C.dim}(${otherPeers.length ? "peer #, " : ""}@alias, or bc1q/bc1p address; q=cancel)${C.reset}: `,
+          );
+          if (rawDest === null) return;
+          const t = rawDest.trim();
+          if (!t || t.toLowerCase() === "q" || t.toLowerCase() === "cancel") {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+
+          if (/^\d+$/.test(t) && otherPeers.length > 0) {
+            const idx = Number(t) - 1;
+            if (idx >= 0 && idx < otherPeers.length) {
+              const peer = otherPeers[idx];
+              toAlias = peer.alias;
+              toPubFp = peer.pubFp;
+              const pw = ledgerState.wallets.get(peer.pubFp);
+              if (pw) {
+                address = pw.address;
+                addressType = pw.type;
+                console.log(
+                  `  ${C.green}✓ Selected @${peer.alias} #${peer.pubFp.slice(0, 4)}:${C.reset} ${formatAddressEdgesAnsi(pw.address, C)}`,
+                );
+              } else {
+                console.log(
+                  `  ${C.amber}Selected @${peer.alias} #${peer.pubFp.slice(0, 4)}${C.reset} ${C.dim}(no signed /wallet yet)${C.reset}`,
+                );
+              }
+              break;
+            }
+            console.log(`${C.alert}✗ Peer # out of range${C.reset}`);
+            continue;
+          }
+
+          if (t.startsWith("@")) {
+            const name = t.slice(1).trim();
+            if (!name) {
+              console.log(`${C.alert}✗ Specify a valid @alias${C.reset}`);
+              continue;
+            }
+            const matching = otherPeers.filter((p) => p.alias.toLowerCase() === name.toLowerCase());
+            if (matching.length > 1) {
+              console.log(
+                `${C.alert}✗ Multiple keys use @${name} — pick by peer # instead to prevent address swap.${C.reset}`,
+              );
+              continue;
+            }
+            toAlias = matching[0]?.alias ?? name;
+            toPubFp = matching[0]?.pubFp;
+            const pw = toPubFp ? ledgerState.wallets.get(toPubFp) : undefined;
+            if (pw) {
+              address = pw.address;
+              addressType = pw.type;
+              console.log(
+                `  ${C.green}✓ Verified @${toAlias} wallet:${C.reset} ${formatAddressEdgesAnsi(pw.address, C)}`,
+              );
+            }
+            break;
+          }
+
+          const tl = t.toLowerCase();
+          if (
+            tl.startsWith("lnbc") ||
+            tl.startsWith("lntb") ||
+            tl.startsWith("lnsb") ||
+            tl.startsWith("lightning:")
+          ) {
+            console.log(
+              `${C.alert}✗ That looks like a Lightning invoice — restart /pay and pick [2] Lightning, or enter a bc1... address.${C.reset}`,
+            );
+            continue;
+          }
+
+          const check = validateBtcAddress(t);
+          if (!check.valid) {
+            console.log(`${C.alert}✗ ${check.reason}${C.reset}`);
+            continue;
+          }
+          address = check.address;
+          addressType = check.type;
+          console.log(
+            `  ${C.green}✓ Valid mainnet ${check.type}:${C.reset} ${formatAddressEdgesAnsi(check.address, C)}`,
+          );
+          break;
+        }
+
+        while (sats === null) {
+          const rawAmt = await askModal(
+            `${C.bold}Amount${C.reset} ${C.dim}(e.g. 10000 sats, 0.0001 btc, or 1k/5k/10k/50k; q=cancel)${C.reset}: `,
+          );
+          if (rawAmt === null) return;
+          const t = rawAmt.trim();
+          if (!t || t.toLowerCase() === "q" || t.toLowerCase() === "cancel") {
+            console.log(`${C.dim}Cancelled.${C.reset}`);
+            return;
+          }
+          const parsed = parseInteractiveAmount(t);
+          if ("error" in parsed) {
+            console.log(`${C.alert}✗ ${parsed.error}${C.reset}`);
+            continue;
+          }
+          sats = parsed.sats;
+        }
+      }
+
+      const fiat = formatFiatEstimate(sats, btcUsd);
+      console.log(
+        `  ${C.green}✓ ${formatSats(sats)}${C.reset} ${C.amber}(${formatBtc(sats)})${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""}`,
+      );
+
+      const rawNote = await askModal(
+        `${C.bold}Note${C.reset} ${C.dim}(optional, Enter=skip)${C.reset}: `,
+      );
+      if (rawNote === null) return;
+      const note = rawNote.trim().slice(0, 100);
+
+      const badge = rail === "lightning" ? "BOLT-11" : addressType ? addressType : "PEER";
+      const toDisplay = toAlias ? `@${toAlias}` : address ? shortBtcAddress(address) : "lightning";
+
+      console.log("");
+      console.log(`${C.amber}${C.bold}Pre-send safety review [${badge}]${C.reset}`);
+      console.log(
+        `  Amount: ${C.bold}${formatSats(sats)}${C.reset} ${C.amber}(${formatBtc(sats)})${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""}`,
+      );
+      if (toAlias) {
+        console.log(
+          `  Peer:   @${toAlias}${toPubFp ? ` ${C.dim}#${toPubFp.slice(0, 4)}${C.reset}` : ""}`,
+        );
+      }
+      if (address) {
+        console.log(
+          `  Addr:   ${formatAddressEdgesAnsi(address, C)} ${C.dim}(clipboard check: first 8 · last 6)${C.reset}`,
+        );
+      }
+      if (invoice) {
+        const shortInv =
+          invoice.length > 50 ? `${invoice.slice(0, 32)}…${invoice.slice(-14)}` : invoice;
+        console.log(`  Bolt11: ${C.amber}${shortInv}${C.reset}`);
+      }
+      if (note) console.log(`  Note:   ${note}`);
+
+      const activeNwc = rail === "lightning" ? await ensureNwcConfig() : null;
+      if (rail === "lightning" && activeNwc) {
+        if (nwcBalanceSats === null) {
+          try {
+            const bal = await Promise.race([
+              getNwcBalance(activeNwc, { proxyUrl: resolvedProxy }),
+              new Promise((r) => setTimeout(() => r(null), 2500)),
+            ]);
+            if (bal) nwcBalanceSats = bal.balanceSats;
+          } catch {
+            /* ignore transient balance error before confirm */
+          }
+        }
+        console.log(
+          `  NWC:    ${C.green}${activeNwc.lud16 ?? `${activeNwc.walletPubkey.slice(0, 12)}…`}${C.reset}${nwcBalanceSats !== null ? ` · ${C.bold}${formatSats(nwcBalanceSats)}${C.reset}` : ""}`,
+        );
+      }
+
+      if (sats > HIGH_VALUE_THRESHOLD_SATS) {
+        console.log(
+          `${C.amber}⚠ Amount exceeds 100,000 sats — confirm you verified the destination edges and mainnet address.${C.reset}`,
+        );
+        const hv = await askModal(`${C.bold}Type YES to confirm high-value payment: ${C.reset}`);
+        if (hv === null || !["y", "yes"].includes(hv.trim().toLowerCase())) {
+          console.log(`${C.dim}Cancelled.${C.reset}`);
+          return;
+        }
+      } else {
+        const ok = await askModal(`${C.bold}Seal & commit payment to chain? [Y/n]: ${C.reset}`);
+        if (ok === null || !["", "y", "yes"].includes(ok.trim().toLowerCase())) {
+          console.log(`${C.dim}Cancelled.${C.reset}`);
+          return;
+        }
+      }
+
+      const btc = satsToBtc(sats);
+      const sent = await sendEnvelope("pay", `${formatSats(sats)} (${btc} BTC) → ${toDisplay}`, {
+        sats,
+        btc,
+        asset: "BTC",
+        rail,
+        to: toDisplay,
+        ...(toPubFp ? { toPubFp } : {}),
+        ...(address ? { address, addressType } : {}),
+        ...(invoice ? { invoice } : {}),
+        ...(note ? { note } : {}),
+      });
+      if (!sent.ok) {
+        console.log(`${C.alert}✗ Rejected: ${sent.error}${C.reset}`);
+        return;
+      }
+      console.log(`${C.green}✓ Committed Bitcoin /pay block.${C.reset}`);
+
+      let walletUri = null;
+      if (rail === "lightning" && invoice) {
+        walletUri = buildLightningUri(invoice);
+      } else if (address) {
+        walletUri = buildBip21Uri({ address, sats, ...(note ? { message: note } : {}) });
+      }
+      if (rail === "lightning" && invoice && activeNwc) {
+        const nwcPick = await askModal(
+          `${C.bold}[Y] Pay immediately via NWC (1-click)  [Q] Show QR only  [Enter] Skip: ${C.reset}`,
+        );
+        const np = nwcPick ? nwcPick.trim().toLowerCase() : "";
+        if (np === "y" || np === "yes") {
+          const pSpin = startSpinner("Paying Lightning invoice via NWC…");
+          try {
+            const paid = await payNwcInvoice(activeNwc, invoice, {
+              amountMsats: lnZeroAmount ? sats * 1000 : undefined,
+              proxyUrl: resolvedProxy,
+            });
+            pSpin.stop();
+            console.log(
+              `${C.green}✓ Paid via NWC (preimage ${paid.preimage.slice(0, 14)}…)${C.reset}`,
+            );
+            nwcBalanceSats = null;
+            if (sent.height) {
+              await sendEnvelope("settle", "paid via NWC", {
+                target: sent.height,
+                settledVia: "nwc",
+                preimageHash: paid.preimageHash,
+                paidSats: sats,
+              });
+            }
+          } catch (err) {
+            pSpin.stop();
+            console.log(
+              `${C.alert}✗ NWC payment failed: ${err instanceof Error ? err.message : String(err)}${C.reset}`,
+            );
+          }
+        } else if (np === "q" || np === "qr") {
+          console.log("");
+          console.log(renderAnsiQr(walletUri));
+          console.log(`${C.dim}${walletUri}${C.reset}\n`);
+        }
+      } else if (walletUri) {
+        const nextAct = await askModal(
+          `${C.bold}[O] Open in Desktop Wallet  [Q] Show QR  [Enter] Skip: ${C.reset}`,
+        );
+        const na = nextAct ? nextAct.trim().toLowerCase() : "";
+        if (na === "o" || na === "open") {
+          const launched = await openDesktopWalletUri(walletUri);
+          if (launched.ok) {
+            console.log(`${C.green}✓ Opened in desktop wallet (${launched.command}).${C.reset}`);
+          } else {
+            console.log(`${C.alert}✗ Could not launch desktop wallet: ${launched.error}${C.reset}`);
+            console.log(`\n${renderAnsiQr(walletUri)}\n${C.dim}${walletUri}${C.reset}\n`);
+          }
+        } else if (na === "q" || na === "y" || na === "yes" || na === "qr") {
+          console.log("");
+          console.log(renderAnsiQr(walletUri));
+          console.log(`${C.dim}${walletUri}${C.reset}\n`);
+        }
+      }
+    } finally {
+      modalPromptResolve = null;
+      flushModalLogs();
+    }
+  }
+
+  function findPayBlock(requestedHeight) {
+    if (requestedHeight !== null) {
+      return ledgerState.payBlocks.get(requestedHeight) ?? null;
+    }
+    for (let i = ledgerState.payOrder.length - 1; i >= 0; i--) {
+      const b = ledgerState.payBlocks.get(ledgerState.payOrder[i]);
+      if (b) return b;
+    }
+    return null;
+  }
+
+  await pull();
+  const timer = setInterval(() => void pull(), 1500);
+  rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: `${C.green}› ${C.reset}`,
+  });
+  if (!process.stdin.isTTY && process.stdin.readableEnded) {
+    clearInterval(timer);
+    rlClosed = true;
+    rl.close();
+  } else {
+    rl.prompt();
+  }
+
+  rl.on("SIGINT", () => {
+    if (inModal) {
+      modalAborted = true;
+      if (modalPromptResolve) {
+        const res = modalPromptResolve;
+        modalPromptResolve = null;
+        process.stdout.write("\n");
+        console.log(`${C.dim}Cancelled.${C.reset}`);
+        res(null);
+      }
+      return;
+    }
+    process.stdout.write("\n");
+    clearInterval(timer);
+    rlClosed = true;
+    rl.close();
+    process.exit(0);
+  });
+
+  rl.on("close", () => {
+    rlClosed = true;
+    if (modalPromptResolve) {
+      const res = modalPromptResolve;
+      modalPromptResolve = null;
+      res(null);
+    }
+    clearInterval(timer);
+  });
+
+  async function handleLine(line) {
+    const text = line.trim();
+    if (!text) return;
+    if (text === "/quit" || text === "/exit") {
+      clearInterval(timer);
+      rlClosed = true;
+      rl.close();
+      process.exit(0);
+    }
+    if (text === "/clear") {
+      console.clear();
+      printHeader();
+      return;
+    }
+    if (text === "/help") {
+      logLine(`
+${C.green}${C.bold}Bitcoin & Payments (BTC-only):${C.reset}
+  ${C.bold}/pay${C.reset}                         Open interactive Bitcoin pay, split & wallet menu
+  ${C.bold}/pay${C.reset} <amt> <sats|btc> <to>   Send BTC to @alias, bc1... address, or lnbc... invoice
+  ${C.bold}/pay${C.reset} <lnbc...>               Pay a Lightning invoice directly
+  ${C.bold}/pay #N${C.reset} / ${C.bold}/paynwc [N]${C.reset}        1-click pay a room Lightning block via NWC
+  ${C.bold}/split${C.reset} [amt sats|btc]        Split a Bitcoin bill across the room (or interactive)
+  ${C.bold}/wallet${C.reset} [bc1...]             Save & sign your Bitcoin receive address (or interactive)
+  ${C.bold}/wallet connect${C.reset} <nwc-uri>    Pair NWC wallet locally (~/.openbit/wallet.enc)
+  ${C.bold}/wallet balance${C.reset}              Check paired NWC Lightning balance in sats
+  ${C.bold}/wallet disconnect${C.reset}           Disconnect & wipe local NWC wallet vault
+  ${C.bold}/qr${C.reset} [block#]                 Show scannable wallet QR code for a payment
+  ${C.bold}/open${C.reset} [block#]               Launch Desktop Wallet (bitcoin:/lightning: URI)
+  ${C.bold}/verifytx${C.reset} [block#] <txid>    Check a Bitcoin transaction ID on Mempool
+  ${C.bold}/settle${C.reset} [block#]             Mark a Lightning payment as paid
+
+${C.green}${C.bold}Chat & Security:${C.reset}
+  ${C.bold}/poll${C.reset} <q> | <a1> | <a2>      Start a room poll
+  ${C.bold}/drop${C.reset} <message>              Send a self-destructing message (30s)
+  ${C.bold}/vibe${C.reset} <status>               Set your status
+  ${C.bold}/nick${C.reset} <name>                 Change your display name
+  ${C.bold}/who${C.reset}                         List active peers & signed wallets
+  ${C.bold}/verify${C.reset}                      Check message chain integrity
+  ${C.bold}/rekey${C.reset}                       Refresh room encryption key
+  ${C.bold}/clear${C.reset}  ${C.bold}/quit${C.reset}                Clear screen / exit`);
+      return;
+    }
+    if (text === "/who") {
+      const peerLines = Array.from(ledgerState.peers.values()).map((p) => {
+        const w = ledgerState.wallets.get(p.pubFp);
+        const me = p.pubFp === identity.pubFp ? ` ${C.green}(you)${C.reset}` : "";
+        const conflict = hasAliasConflict(ledgerState, p.alias)
+          ? ` ${C.alert}[key mismatch]${C.reset}`
+          : "";
+        const wTxt = w ? ` · ${C.btcOrange}₿${C.reset} ${shortBtcAddress(w.address)}` : "";
+        return `  @${p.alias} ${C.dim}#${p.pubFp.slice(0, 4)}${C.reset}${me}${conflict}${C.dim}${wTxt}${C.reset}`;
+      });
+      logLine(`${C.green}Peers (${peerLines.length}):${C.reset}\n${peerLines.join("\n")}`);
+      return;
+    }
+    if (text === "/nick" || text.startsWith("/nick ")) {
+      const next = text
+        .slice(6)
+        .trim()
+        .replace(/[^\w-]/g, "")
+        .slice(0, 24);
+      if (next) {
+        alias = next;
+        ledgerState.peers.set(identity.pubFp, {
+          alias,
+          pubFp: identity.pubFp,
+          at: new Date().toISOString(),
+        });
+        logLine(`${C.green}✓ alias rotated → @${alias}${C.reset}`);
+      } else {
+        logLine(`${C.dim}usage: /nick <alias>${C.reset}`);
+      }
+      return;
+    }
+    if (text === "/vibe" || text.startsWith("/vibe ")) {
+      const v = text.slice(6).trim().slice(0, 28);
+      if (v) await sendEnvelope("vibe", v, { vibe: v });
+      else logLine(`${C.dim}usage: /vibe <status>${C.reset}`);
+      return;
+    }
+    if (text === "/drop" || text.startsWith("/drop ")) {
+      const rest = text.slice(6).trim();
+      const tokens = rest.split(/\s+/).filter(Boolean);
+      const ttlMatch = tokens[0] ? /^(\d+)(s|m|h)$/i.exec(tokens[0]) : null;
+      let ttl = 30;
+      let body = rest;
+      if (ttlMatch) {
+        const n = Number(ttlMatch[1]);
+        const unit = ttlMatch[2].toLowerCase();
+        if (Number.isFinite(n) && n > 0) {
+          ttl =
+            unit === "s"
+              ? Math.min(Math.max(n, 5), 3600)
+              : unit === "m"
+                ? Math.min(n * 60, 3600)
+                : Math.min(n * 3600, 86400);
+          body = tokens.slice(1).join(" ").trim();
+        }
+      }
+      if (body) await sendEnvelope("drop", body, { ttl }, ttl);
+      else logLine(`${C.dim}usage: /drop [30s|5m|1h] <message>${C.reset}`);
+      return;
+    }
+
+    const cryptoCmd = parseTerminalCryptoCommand(text, ledgerState);
+    if (cryptoCmd) {
+      if (cryptoCmd.type === "error") {
+        logLine(`${C.alert}${cryptoCmd.message}${C.reset}`);
+        return;
+      }
+      if (cryptoCmd.type === "open_pay_ui") {
+        await runTerminalPayUi(cryptoCmd.initialTab);
+        return;
+      }
+      if (cryptoCmd.type === "commit") {
+        await sendEnvelope(cryptoCmd.kind, cryptoCmd.text, cryptoCmd.meta);
+        return;
+      }
+      if (cryptoCmd.type === "nwc_connect") {
+        try {
+          const parsed = parseNwcUri(cryptoCmd.uri);
+          const saved = await saveNwcVault(parsed);
+          nwcConfig = saved;
+          nwcLocked = false;
+          nwcBalanceSats = null;
+          logLine(
+            `${C.green}✓ Paired NWC wallet${C.reset} (${saved.lud16 ?? `${saved.walletPubkey.slice(0, 12)}…`}) → ~/.openbit/wallet.enc`,
+          );
+          try {
+            const bal = await getNwcBalance(saved, { proxyUrl: resolvedProxy });
+            nwcBalanceSats = bal.balanceSats;
+            logLine(`  ${C.green}✓ Balance:${C.reset} ${formatSats(bal.balanceSats)}`);
+          } catch (err) {
+            logLine(
+              `  ${C.dim}(Balance check deferred: ${err instanceof Error ? err.message : String(err)})${C.reset}`,
+            );
+          }
+        } catch (err) {
+          logLine(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+        }
+        return;
+      }
+      if (cryptoCmd.type === "nwc_balance") {
+        const activeCfg = await ensureNwcConfig({ interactive: false });
+        if (!activeCfg) {
+          logLine(
+            nwcLocked
+              ? `${C.amber}NWC wallet is locked with a PIN — run /pay -> [4] to unlock.${C.reset}`
+              : `${C.dim}No NWC wallet paired yet — run /wallet connect <nostr+walletconnect://...> or /pay -> [4].${C.reset}`,
+          );
+          return;
+        }
+        const bSpin = startSpinner("Querying NWC wallet balance…");
+        try {
+          const bal = await getNwcBalance(activeCfg, { proxyUrl: resolvedProxy });
+          bSpin.stop();
+          nwcBalanceSats = bal.balanceSats;
+          logLine(
+            `${C.green}✓ NWC balance:${C.reset} ${C.bold}${formatSats(bal.balanceSats)}${C.reset} ${C.dim}(${activeCfg.lud16 ?? `${activeCfg.walletPubkey.slice(0, 10)}…`})${C.reset}`,
+          );
+        } catch (err) {
+          bSpin.stop();
+          logLine(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+        }
+        return;
+      }
+      if (cryptoCmd.type === "nwc_disconnect") {
+        clearNwcVault();
+        nwcConfig = null;
+        nwcLocked = false;
+        nwcBalanceSats = null;
+        logLine(`${C.green}✓ NWC wallet disconnected and local vault wiped.${C.reset}`);
+        return;
+      }
+      if (cryptoCmd.type === "pay_nwc") {
+        let block = findPayBlock(cryptoCmd.height);
+        if (cryptoCmd.height === null && block && block.meta?.rail !== "lightning") {
+          for (let i = ledgerState.payOrder.length - 1; i >= 0; i--) {
+            const candidate = ledgerState.payBlocks.get(ledgerState.payOrder[i]);
+            if (candidate && candidate.meta?.rail === "lightning") {
+              block = candidate;
+              break;
+            }
+          }
+        }
+        if (!block) {
+          logLine(`${C.dim}No Lightning payment block found to pay.${C.reset}`);
+          return;
+        }
+        if (block.keyCompromised) {
+          logLine(`${C.alert}⚠ Key mismatch / forged sig — NWC payment blocked.${C.reset}`);
+          return;
+        }
+        if (block.meta?.rail !== "lightning") {
+          logLine(
+            `${C.alert}Block #${block.height} is on-chain — use /open ${block.height} or /qr ${block.height}.${C.reset}`,
+          );
+          return;
+        }
+        const lnCheck = validateLightningBlockAmount(block);
+        if (!lnCheck.valid || !lnCheck.invoice) {
+          logLine(
+            `${C.alert}⚠ ${lnCheck.reason ?? "Invalid Lightning invoice"} — blocked.${C.reset}`,
+          );
+          return;
+        }
+        const expectedSats = getBlockExpectedSats(ledgerState, block);
+        if (expectedSats === null) {
+          logLine(`${C.alert}⚠ Invalid payment amount on block #${block.height}.${C.reset}`);
+          return;
+        }
+        inModal = true;
+        modalAborted = false;
+        try {
+          const activeNwc = await ensureNwcConfig();
+          if (!activeNwc) {
+            logLine(
+              `${C.dim}No NWC wallet paired/unlocked — run /wallet connect <nostr+walletconnect://...> or /pay -> [4].${C.reset}`,
+            );
+            return;
+          }
+          if (expectedSats >= HIGH_VALUE_THRESHOLD_SATS) {
+            const hv = await askModal(
+              `${C.amber}⚠ High-value NWC pay (${formatSats(expectedSats)})${C.reset} — ${C.bold}Type YES to pay block #${block.height}: ${C.reset}`,
+            );
+            if (hv === null || !["y", "yes"].includes(hv.trim().toLowerCase())) {
+              console.log(`${C.dim}Cancelled.${C.reset}`);
+              return;
+            }
+          }
+          const pSpin = startSpinner(`Paying block #${block.height} via NWC…`);
+          try {
+            const paid = await payNwcInvoice(activeNwc, lnCheck.invoice, {
+              amountMsats: lnCheck.invoiceSats === null ? expectedSats * 1000 : undefined,
+              proxyUrl: resolvedProxy,
+            });
+            pSpin.stop();
+            console.log(
+              `${C.green}✓ Paid block #${block.height} via NWC (preimage ${paid.preimage.slice(0, 14)}…)${C.reset}`,
+            );
+            nwcBalanceSats = null;
+            await sendEnvelope("settle", "paid via NWC", {
+              target: block.height,
+              settledVia: "nwc",
+              preimageHash: paid.preimageHash,
+              paidSats: expectedSats,
+            });
+          } catch (err) {
+            pSpin.stop();
+            console.log(
+              `${C.alert}✗ NWC payment failed: ${err instanceof Error ? err.message : String(err)}${C.reset}`,
+            );
+          }
+        } finally {
+          modalPromptResolve = null;
+          flushModalLogs();
+        }
+        return;
+      }
+      if (cryptoCmd.type === "open_uri") {
+        const block = findPayBlock(cryptoCmd.height);
+        if (!block) {
+          logLine(`${C.dim}No payment or split block found.${C.reset}`);
+          return;
+        }
+        if (block.keyCompromised) {
+          logLine(`${C.alert}⚠ Key mismatch / forged sig — blocked for safety.${C.reset}`);
+          return;
+        }
+        const uri = getBlockWalletUri(ledgerState, block);
+        if (!uri) {
+          logLine(`${C.dim}Waiting for recipient to sign a /wallet bc1 address first.${C.reset}`);
+          return;
+        }
+        const launched = await openDesktopWalletUri(uri);
+        if (launched.ok) {
+          logLine(
+            `${C.green}✓ Launched desktop wallet for block #${block.height} (${launched.command}).${C.reset}`,
+          );
+        } else {
+          logLine(`${C.alert}✗ Could not launch desktop wallet: ${launched.error}${C.reset}`);
+          logLine(`${C.dim}${uri}${C.reset}`);
+        }
+        return;
+      }
+      if (cryptoCmd.type === "qr") {
+        const block = findPayBlock(cryptoCmd.height);
+        if (!block) {
+          logLine(`${C.dim}No payment or split block found — send one with /pay first.${C.reset}`);
+          return;
+        }
+        if (block.keyCompromised) {
+          logLine(`${C.alert}⚠ Key mismatch / forged sig — QR blocked for safety.${C.reset}`);
+          return;
+        }
+        const uri = getBlockWalletUri(ledgerState, block);
+        if (!uri) {
+          const resolved = resolveTargetAddressForBlock(ledgerState, block);
+          logLine(
+            resolved.rawAddressInvalid
+              ? `${C.alert}⚠ Invalid/non-mainnet address blocked (${resolved.invalidReason})${C.reset}`
+              : `${C.dim}Waiting for recipient to sign a /wallet bc1 address first.${C.reset}`,
+          );
+          return;
+        }
+        const resolved = resolveTargetAddressForBlock(ledgerState, block);
+        const sats = getBlockExpectedSats(ledgerState, block);
+        logLine(
+          `\n${C.btcOrange}₿${C.reset} ${C.btcOrange}Payment QR · block #${block.height}${C.reset}${sats ? ` (${formatSats(sats)})` : ""}`,
+        );
+        if (resolved.address) {
+          logLine(`  ${C.dim}addr:${C.reset} ${formatAddressEdgesAnsi(resolved.address, C)}`);
+        }
+        logLine(`\n${renderAnsiQr(uri)}\n${C.dim}${uri}${C.reset}\n`);
+        return;
+      }
+      if (cryptoCmd.type === "verifytx") {
+        let block = findPayBlock(cryptoCmd.height);
+        if (cryptoCmd.height === null && block && block.meta?.rail === "lightning") {
+          for (let i = ledgerState.payOrder.length - 1; i >= 0; i--) {
+            const candidate = ledgerState.payBlocks.get(ledgerState.payOrder[i]);
+            if (candidate && candidate.meta?.rail !== "lightning") {
+              block = candidate;
+              break;
+            }
+          }
+        }
+        if (!block) {
+          logLine(`${C.dim}No on-chain payment or split block found to verify.${C.reset}`);
+          return;
+        }
+        if (block.keyCompromised) {
+          logLine(`${C.alert}⚠ Key mismatch / forged sig — verification blocked.${C.reset}`);
+          return;
+        }
+        const firstClaim = ledgerState.txIdFirstClaim.get(cryptoCmd.txid);
+        if (
+          firstClaim &&
+          (firstClaim.target !== block.height || firstClaim.actor !== identity.pubFp)
+        ) {
+          logLine(
+            `${C.alert}⚠ TxID already claimed on another payment block (replay blocked)${C.reset}`,
+          );
+          return;
+        }
+        const resolved = resolveTargetAddressForBlock(ledgerState, block);
+        const minSats = getBlockExpectedSats(ledgerState, block);
+        if (!resolved.address || !minSats) {
+          logLine(
+            `${C.alert}Cannot verify: block #${block.height} has no valid mainnet bc1 address yet.${C.reset}`,
+          );
+          return;
+        }
+        const txSpin = startSpinner(
+          `Verifying txid against mempool.space (min ${formatSats(minSats)})…`,
+        );
+        const res = await verifyTxOnMempool(
+          {
+            txid: cryptoCmd.txid,
+            address: resolved.address,
+            minSats,
+          },
+          transport.fetcher,
+        );
+        txSpin.stop();
+
+        if (!res.ok || !res.found) {
+          logLine(`${C.alert}✗ ${res.error ?? "Transaction not found"}${C.reset}`);
+          return;
+        }
+        if (!res.exactMatch) {
+          logLine(
+            `${C.alert}✗ Tx paid ${formatSats(res.paidSats)} to ${shortBtcAddress(resolved.address)}, expected at least ${formatSats(minSats)}${C.reset}`,
+          );
+          return;
+        }
+        await sendEnvelope("settle", "verified on-chain", {
+          target: block.height,
+          txid: res.txid,
+          verifiedOnChain: true,
+          paidSats: res.paidSats,
+          confirmations: res.confirmations,
+        });
+        return;
+      }
+      if (cryptoCmd.type === "settle") {
+        let block = findPayBlock(cryptoCmd.height);
+        if (cryptoCmd.height === null && block && block.meta?.rail !== "lightning") {
+          for (let i = ledgerState.payOrder.length - 1; i >= 0; i--) {
+            const candidate = ledgerState.payBlocks.get(ledgerState.payOrder[i]);
+            if (candidate && candidate.meta?.rail === "lightning") {
+              block = candidate;
+              break;
+            }
+          }
+        }
+        if (!block) {
+          logLine(`${C.dim}No payment or split block found to settle.${C.reset}`);
+          return;
+        }
+        if (block.keyCompromised) {
+          logLine(`${C.alert}⚠ Key mismatch / forged sig — settlement blocked.${C.reset}`);
+          return;
+        }
+        const expectedSats = getBlockExpectedSats(ledgerState, block);
+        if (expectedSats !== null && block.meta?.rail !== "lightning") {
+          logLine(
+            `${C.alert}On-chain BTC payments require Mempool verification — use /verifytx ${block.height} <txid>${C.reset}`,
+          );
+          return;
+        }
+        await sendEnvelope("settle", "settled", { target: block.height });
+        return;
+      }
+    }
+
+    if (text === "/poll" || text.startsWith("/poll ")) {
+      const parts = text
+        .slice(6)
+        .split("|")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length >= 3) {
+        await sendEnvelope("poll", parts[0], { options: parts.slice(1, 6) });
+      } else {
+        logLine(`${C.dim}usage: /poll <question> | <opt1> | <opt2>${C.reset}`);
+      }
+      return;
+    }
+    if (text === "/rekey") {
+      const nextEpoch = bundle.epoch + 1;
+      const seed = toHex(webcrypto.getRandomValues(new Uint8Array(16)));
+      await sendEnvelope("rekey", `forward-secret ratchet → e${nextEpoch}`, {
+        nextEpoch,
+        seed,
+        reason: "manual",
+      });
+      return;
+    }
+    if (text === "/verify") {
+      await pullOnce();
+      const { data } = await transport.rpc("verify_chain", { p_code_hash: bundle.fingerprint });
+      const res = data?.[0];
+      if (localBrokenAt !== null) {
+        logLine(`${C.alert}⚠ local prev_hash mismatch at block #${localBrokenAt}${C.reset}`);
+      } else if (forgedSigCount > 0) {
+        logLine(
+          `${C.alert}⚠ ${forgedSigCount} block(s) failed ECDSA signature verification${C.reset}`,
+        );
+      } else if (res?.valid) {
+        logLine(
+          `${C.green}✓ chain intact · ${res.blocks} block(s) server-verified · ${localVerifiedCount} local prev_hash + ECDSA checked${C.reset}`,
+        );
+      } else {
+        logLine(`${C.alert}⚠ broken at block ${res?.broken_at}${C.reset}`);
+      }
+      return;
+    }
+
+    await sendEnvelope("msg", text);
+  }
+
+  async function drainLines() {
+    if (lineProcessing) return;
+    lineProcessing = true;
+    try {
+      while (pendingLines.length > 0) {
+        const nextLine = pendingLines.shift();
+        try {
+          await handleLine(nextLine);
+        } catch (err) {
+          logLine(`${C.alert}error: ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+        }
+      }
+    } finally {
+      lineProcessing = false;
+      if (!rlClosed && !inModal) rl.prompt();
+    }
+  }
+
+  rl.on("line", (line) => {
+    if (modalPromptResolve) {
+      const res = modalPromptResolve;
+      modalPromptResolve = null;
+      res(line);
+      return;
+    }
+    pendingLines.push(line);
+    void drainLines();
+  });
+}
+
+const CLI_CONFIG_DIR = path.join(os.homedir(), ".openbit");
+const CLI_CONFIG_FILE = path.join(CLI_CONFIG_DIR, "config.json");
+
+function loadCliConfig() {
+  try {
+    if (!fs.existsSync(CLI_CONFIG_FILE)) return {};
+    return JSON.parse(fs.readFileSync(CLI_CONFIG_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function saveCliConfig(cfg) {
+  fs.mkdirSync(CLI_CONFIG_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(CLI_CONFIG_FILE, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+}
+
+function ask(rl, question) {
+  return new Promise((resolve) => rl.question(question, resolve));
+}
+
+async function runSetupWizard() {
+  console.log(renderBrandHeader());
+  const prev = loadCliConfig();
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  console.log(
+    `${C.green}${C.bold}openbit transport setup${C.reset} ${C.dim}(phrases are NEVER saved)${C.reset}\n`,
+  );
+  const relayInput = await ask(
+    rl,
+    `${C.bold}Custom blind relay URL${C.reset} ${C.dim}(Enter = default Supabase, or http://...onion:8787)${C.reset}: `,
+  );
+  const torInput = await ask(
+    rl,
+    `${C.bold}Route via Tor SOCKS5 proxy?${C.reset} ${C.dim}[y/N or host:port]${C.reset}: `,
+  );
+  rl.close();
+
+  const relayUrl = relayInput.trim() || prev.relayUrl || "";
+  const torClean = torInput.trim();
+  let proxyUrl = prev.proxyUrl || "";
+  if (/^n(o)?$/i.test(torClean)) proxyUrl = "";
+  else if (/^y(es)?$/i.test(torClean)) proxyUrl = "socks5h://127.0.0.1:9050";
+  else if (torClean) proxyUrl = torClean.includes("://") ? torClean : `socks5h://${torClean}`;
+
+  saveCliConfig({ relayUrl, proxyUrl });
+  console.log(
+    `\n${C.green}✓ Saved transport config to ${CLI_CONFIG_FILE} (mode 0600).${C.reset}\n`,
+  );
+}
+
+async function interactiveWizard() {
+  loadEnv();
+  console.log(renderBrandHeader());
+  let raw = "";
+  if (!process.stdin.isTTY) {
+    process.stdout.write(
+      `${C.bold}Room phrase or 4-digit code${C.reset} ${C.dim}(Enter = random)${C.reset}: `,
+    );
+    raw = (await readPipedLine()) ?? "";
+  } else {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    raw = await ask(
+      rl,
+      `${C.bold}Room phrase or 4-digit code${C.reset} ${C.dim}(Enter = random)${C.reset}: `,
+    );
+    rl.close();
+  }
+
+  const salt = process.env.OPENBIT_VOICE_SALT ?? process.env.BITCHAIN_VOICE_SALT ?? "";
+  const target = await resolveTarget(raw, salt);
+  await startTerminalChat(target.phrase, { label: target.label });
+}
+
+async function main() {
+  loadEnv();
+  const rawArgs = process.argv.slice(2);
+  const salt = process.env.OPENBIT_VOICE_SALT ?? process.env.BITCHAIN_VOICE_SALT ?? "";
+
+  if (rawArgs.length === 0) {
+    await interactiveWizard();
+    return;
+  }
+
+  const first = rawArgs[0];
+  if (first === "setup") {
+    await runSetupWizard();
+    return;
+  }
+  if (first === "help" || first === "--help" || first === "-h") {
+    console.log(`
+${C.green}${C.bold}openbit${C.reset} — zero-website terminal & Tor E2EE chat
+
+${C.bold}Quick start:${C.reset}
+  openbit                         Interactive launcher (Enter = random room)
+  openbit <code|phrase>           Encrypted terminal chat (e.g. openbit 4829)
+  openbit 4829 --pass <code>      Supply room passcode non-interactively
+  openbit 4829 --tor              Route traffic through Tor (socks5h://127.0.0.1:9050)
+  openbit 4829 --relay <url>      Use self-hosted blind relay (or .onion)
+  openbit setup                   Configure default Tor proxy & blind relay
+`);
+    return;
+  }
+
+  // Extract flags: --tor / --proxy / --relay / --pin / --pass / --nick (keep -c/--chat as optional aliases)
+  let pin = "";
+  let nick = "";
+  let relayUrl = "";
+  let proxyUrl = "";
+  const words = [];
+
+  for (let i = 0; i < rawArgs.length; i++) {
+    const a = rawArgs[i];
+    if (
+      a === "-c" ||
+      a === "--chat" ||
+      (i === 0 && (a === "chat" || a === "start" || a === "dial"))
+    ) {
+      continue;
+    } else if (a === "--tor") {
+      proxyUrl = "socks5h://127.0.0.1:9050";
+    } else if (a === "--proxy" && rawArgs[i + 1]) {
+      proxyUrl = rawArgs[++i];
+    } else if (a === "--relay" && rawArgs[i + 1]) {
+      relayUrl = rawArgs[++i];
+    } else if ((a === "--pin" || a === "--pass") && rawArgs[i + 1]) {
+      pin = rawArgs[++i];
+    } else if (a === "--nick" && rawArgs[i + 1]) {
+      nick = rawArgs[++i];
+    } else {
+      words.push(a);
+    }
+  }
+
+  const target = await resolveTarget(words.join(" "), salt);
+  if (target.fromDial) {
+    console.log(
+      `${C.green}Dial #${target.fromDial}${C.reset} → ${C.bold}${target.phrase}${C.reset}`,
+    );
+  }
+
+  await startTerminalChat(target.phrase, {
+    pin,
+    nick,
+    label: target.label,
+    relayUrl,
+    proxyUrl,
+  });
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

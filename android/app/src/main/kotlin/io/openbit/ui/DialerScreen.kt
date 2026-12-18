@@ -1,0 +1,492 @@
+package io.openbit.ui
+
+import android.media.AudioManager
+import android.media.ToneGenerator
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Backspace
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.openbit.MainUiState
+import io.openbit.ui.theme.OpenBitColors
+
+private data class DialKey(val digit: String, val letters: String)
+
+private val DIAL_KEYS = listOf(
+  listOf(DialKey("1", ""), DialKey("2", "ABC"), DialKey("3", "DEF")),
+  listOf(DialKey("4", "GHI"), DialKey("5", "JKL"), DialKey("6", "MNO")),
+  listOf(DialKey("7", "PQRS"), DialKey("8", "TUV"), DialKey("9", "WXYZ")),
+  listOf(DialKey("*", ""), DialKey("0", "+"), DialKey("#", "")),
+)
+
+private fun toneForDigit(d: String): Int? = when (d) {
+  "0" -> ToneGenerator.TONE_DTMF_0
+  "1" -> ToneGenerator.TONE_DTMF_1
+  "2" -> ToneGenerator.TONE_DTMF_2
+  "3" -> ToneGenerator.TONE_DTMF_3
+  "4" -> ToneGenerator.TONE_DTMF_4
+  "5" -> ToneGenerator.TONE_DTMF_5
+  "6" -> ToneGenerator.TONE_DTMF_6
+  "7" -> ToneGenerator.TONE_DTMF_7
+  "8" -> ToneGenerator.TONE_DTMF_8
+  "9" -> ToneGenerator.TONE_DTMF_9
+  "*" -> ToneGenerator.TONE_DTMF_S
+  "#" -> ToneGenerator.TONE_DTMF_P
+  else -> null
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun DialerScreen(
+  state: MainUiState,
+  onDigit: (String) -> Unit,
+  onBackspace: () -> Unit,
+  onClear: () -> Unit,
+  onCall: (pin: String, nick: String) -> Unit,
+  onUnlockPhrase: (phrase: String, pin: String, nick: String) -> Unit,
+  onSubmitGatePasscode: (passcode: String, confirmPasscode: String) -> Unit,
+  onDismissGatePrompt: () -> Unit,
+  onSaveTransport: (relayUrl: String, torEnabled: Boolean, proxyUrl: String) -> Unit,
+) {
+  var showOptionsDialog by remember { mutableStateOf(false) }
+  var pin by remember { mutableStateOf("") }
+  var nick by remember { mutableStateOf("") }
+  var customPhrase by remember { mutableStateOf("") }
+
+  val toneGen = remember {
+    try {
+      ToneGenerator(AudioManager.STREAM_DTMF, 45)
+    } catch (_: Exception) {
+      null
+    }
+  }
+  DisposableEffect(Unit) {
+    onDispose {
+      try {
+        toneGen?.release()
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  Column(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(OpenBitColors.Bg)
+      .safeDrawingPadding()
+      .padding(horizontal = 24.dp, vertical = 12.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+  ) {
+    // Discreet top bar matching native dark Dialer
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "Keypad",
+        color = OpenBitColors.TextMuted,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+      )
+      Spacer(modifier = Modifier.weight(1f))
+      if (state.transportSettings.torEnabled) {
+        Surface(
+          color = OpenBitColors.Elevated,
+          shape = RoundedCornerShape(12.dp),
+          modifier = Modifier.padding(end = 6.dp),
+        ) {
+          Text(
+            text = "TOR",
+            color = OpenBitColors.Green,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+      }
+      IconButton(onClick = { showOptionsDialog = true }) {
+        Icon(
+          imageVector = Icons.Filled.MoreVert,
+          contentDescription = "Options",
+          tint = OpenBitColors.TextMuted,
+        )
+      }
+    }
+
+    Spacer(modifier = Modifier.weight(1f))
+
+    // Number readout
+    Text(
+      text = state.dialDigits.ifEmpty { "" },
+      color = OpenBitColors.TextPrimary,
+      fontSize = 36.sp,
+      fontFamily = FontFamily.Monospace,
+      fontWeight = FontWeight.Bold,
+      letterSpacing = 6.sp,
+      maxLines = 1,
+      textAlign = TextAlign.Center,
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(52.dp),
+    )
+
+    val statusText = state.dialStatus
+    if (statusText != null) {
+      Surface(
+        color = OpenBitColors.Elevated,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.padding(top = 6.dp, bottom = 8.dp),
+      ) {
+        Text(
+          text = statusText,
+          color = if (state.connecting) OpenBitColors.Green else OpenBitColors.Alert,
+          fontSize = 12.5.sp,
+          textAlign = TextAlign.Center,
+          modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+        )
+      }
+    } else {
+      Spacer(modifier = Modifier.height(36.dp))
+    }
+
+    // 3x4 keypad
+    Column(
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+      for (row in DIAL_KEYS) {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(22.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          for (key in row) {
+            Box(
+              modifier = Modifier
+                .size(76.dp)
+                .clip(CircleShape)
+                .background(OpenBitColors.Elevated)
+                .combinedClickable(
+                  enabled = !state.connecting,
+                  onClick = {
+                    toneForDigit(key.digit)?.let { t ->
+                      try {
+                        toneGen?.startTone(t, 85)
+                      } catch (_: Exception) {
+                      }
+                    }
+                    onDigit(key.digit)
+                  },
+                  onLongClick = {
+                    if (key.digit == "*") {
+                      showOptionsDialog = true
+                    }
+                  },
+                ),
+              contentAlignment = Alignment.Center,
+            ) {
+              Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                  text = key.digit,
+                  color = OpenBitColors.TextPrimary,
+                  fontSize = 27.sp,
+                  fontWeight = FontWeight.Medium,
+                )
+                if (key.letters.isNotEmpty()) {
+                  Text(
+                    text = key.letters,
+                    color = OpenBitColors.TextMuted,
+                    fontSize = 9.5.sp,
+                    letterSpacing = 1.5.sp,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    Spacer(modifier = Modifier.height(22.dp))
+
+    // Call + Backspace row
+    Row(
+      modifier = Modifier.width(272.dp),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Spacer(modifier = Modifier.size(56.dp))
+
+      Box(
+        modifier = Modifier
+          .size(72.dp)
+          .clip(CircleShape)
+          .background(OpenBitColors.Green)
+          .combinedClickable(
+            enabled = !state.connecting,
+            onClick = { onCall(pin, nick) },
+            onLongClick = { showOptionsDialog = true },
+          ),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (state.connecting) {
+          CircularProgressIndicator(
+            color = OpenBitColors.Bg,
+            strokeWidth = 2.5.dp,
+            modifier = Modifier.size(26.dp),
+          )
+        } else {
+          Icon(
+            imageVector = Icons.Filled.Call,
+            contentDescription = "Dial",
+            tint = OpenBitColors.Bg,
+            modifier = Modifier.size(30.dp),
+          )
+        }
+      }
+
+      Box(
+        modifier = Modifier
+          .size(56.dp)
+          .clip(CircleShape)
+          .combinedClickable(
+            enabled = state.dialDigits.isNotEmpty() && !state.connecting,
+            onClick = onBackspace,
+            onLongClick = onClear,
+          ),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.AutoMirrored.Filled.Backspace,
+          contentDescription = "Delete",
+          tint = if (state.dialDigits.isNotEmpty()) OpenBitColors.TextPrimary else OpenBitColors.TextMuted.copy(alpha = 0.35f),
+          modifier = Modifier.size(24.dp),
+        )
+      }
+    }
+
+    Spacer(modifier = Modifier.height(18.dp))
+  }
+
+  if (showOptionsDialog) {
+    var relayDraft by remember { mutableStateOf(state.transportSettings.relayUrl) }
+    var torDraft by remember { mutableStateOf(state.transportSettings.torEnabled) }
+    var proxyDraft by remember { mutableStateOf(state.transportSettings.proxyUrl) }
+
+    AlertDialog(
+      onDismissRequest = { showOptionsDialog = false },
+      containerColor = OpenBitColors.Surface,
+      title = {
+        Text("Channel & Tor Transport", color = OpenBitColors.TextPrimary, fontWeight = FontWeight.Bold)
+      },
+      text = {
+        Column(
+          modifier = Modifier.verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          OutlinedTextField(
+            value = customPhrase,
+            onValueChange = { customPhrase = it },
+            label = { Text("Passphrase (optional, overrides dial code)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          OutlinedTextField(
+            value = pin,
+            onValueChange = { pin = it },
+            label = { Text("2FA Room PIN (optional)") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          OutlinedTextField(
+            value = nick,
+            onValueChange = { nick = it },
+            label = { Text("Ephemeral Alias (optional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          OutlinedTextField(
+            value = relayDraft,
+            onValueChange = { relayDraft = it },
+            label = { Text("Blind Relay URL (http://... or .onion)") },
+            placeholder = { Text("http://xxxx.onion:8787") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Route via Tor SOCKS5h", color = OpenBitColors.TextPrimary, fontSize = 14.sp)
+              Text("Requires Orbot running on device", color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
+            }
+            Switch(
+              checked = torDraft,
+              onCheckedChange = { torDraft = it },
+              colors = SwitchDefaults.colors(checkedThumbColor = OpenBitColors.Bg, checkedTrackColor = OpenBitColors.Green),
+            )
+          }
+          if (torDraft) {
+            OutlinedTextField(
+              value = proxyDraft,
+              onValueChange = { proxyDraft = it },
+              label = { Text("SOCKS5h Proxy") },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
+          onClick = {
+            onSaveTransport(relayDraft, torDraft, proxyDraft)
+            showOptionsDialog = false
+            if (customPhrase.trim().length >= 4) {
+              onUnlockPhrase(customPhrase, pin, nick)
+            }
+          },
+        ) {
+          Text(if (customPhrase.trim().length >= 4) "Save & Enter" else "Save")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showOptionsDialog = false }) {
+          Text("Close", color = OpenBitColors.TextMuted)
+        }
+      },
+    )
+  }
+
+  val gate = state.gatePrompt
+  if (gate != null) {
+    var passInput by remember(gate.phrase, gate.isNewChannel) { mutableStateOf("") }
+    var confirmInput by remember(gate.phrase, gate.isNewChannel) { mutableStateOf("") }
+
+    AlertDialog(
+      onDismissRequest = { if (!gate.submitting) onDismissGatePrompt() },
+      containerColor = OpenBitColors.Surface,
+      title = {
+        Text(
+          text = if (gate.isNewChannel) "New Channel #${gate.label}" else "Channel #${gate.label} Locked",
+          color = OpenBitColors.TextPrimary,
+          fontWeight = FontWeight.Bold,
+        )
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(
+            text = if (gate.isNewChannel) {
+              "You are starting this channel. Set a case-sensitive creator passcode (4–32 chars) to share privately with peers."
+            } else {
+              "Enter the creator passcode for #${gate.label}."
+            },
+            color = OpenBitColors.TextMuted,
+            fontSize = 12.5.sp,
+          )
+          if (!gate.isNewChannel && gate.lockedSeconds > 0 && gate.error == null) {
+            Text(
+              text = "Rate-limited: retry in ${gate.lockedSeconds}s",
+              color = OpenBitColors.Alert,
+              fontSize = 12.sp,
+            )
+          }
+          OutlinedTextField(
+            value = passInput,
+            onValueChange = { passInput = it },
+            label = {
+              Text(if (gate.isNewChannel) "Set creator passcode (4+ chars)" else "Channel passcode")
+            },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            enabled = !gate.submitting,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          if (gate.isNewChannel) {
+            OutlinedTextField(
+              value = confirmInput,
+              onValueChange = { confirmInput = it },
+              label = { Text("Confirm passcode") },
+              visualTransformation = PasswordVisualTransformation(),
+              singleLine = true,
+              enabled = !gate.submitting,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
+          if (gate.error != null) {
+            Text(gate.error, color = OpenBitColors.Alert, fontSize = 12.sp)
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          enabled = !gate.submitting && passInput.length >= 4,
+          colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
+          onClick = { onSubmitGatePasscode(passInput, confirmInput) },
+        ) {
+          if (gate.submitting) {
+            CircularProgressIndicator(
+              color = OpenBitColors.Bg,
+              strokeWidth = 2.dp,
+              modifier = Modifier.size(16.dp),
+            )
+          } else {
+            Text(if (gate.isNewChannel) "Create & Enter" else "Unlock")
+          }
+        }
+      },
+      dismissButton = {
+        TextButton(enabled = !gate.submitting, onClick = onDismissGatePrompt) {
+          Text("Cancel", color = OpenBitColors.TextMuted)
+        }
+      },
+    )
+  }
+}

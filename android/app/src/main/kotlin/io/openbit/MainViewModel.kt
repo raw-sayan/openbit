@@ -1,0 +1,975 @@
+package io.openbit
+
+import android.app.Application
+import android.content.Context
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import io.openbit.btc.BtcAddressResult
+import io.openbit.btc.BtcEngine
+import io.openbit.btc.NwcClient
+import io.openbit.btc.NwcConfig
+import io.openbit.btc.ParsedCommand
+import io.openbit.btc.WalletVault
+import io.openbit.crypto.CryptoEngine
+import io.openbit.crypto.IdentityKeys
+import io.openbit.crypto.RoomBundle
+import io.openbit.net.RawBlock
+import io.openbit.net.RoomInfo
+import io.openbit.net.TransportClient
+import io.openbit.state.ChainEngine
+import io.openbit.state.DecodedBlock
+import io.openbit.state.FoldedChainState
+import io.openbit.state.GraceKey
+import io.openbit.state.PayloadV2
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import java.util.Locale
+
+data class TransportSettings(
+  val relayUrl: String = "",
+  val torEnabled: Boolean = false,
+  val proxyUrl: String = TransportClient.DEFAULT_TOR_PROXY,
+)
+
+data class VaultSession(
+  val room: RoomInfo,
+  val bundle: RoomBundle,
+  val identity: IdentityKeys,
+  val alias: String,
+  val transport: TransportClient,
+)
+
+data class NoticeBanner(
+  val text: String,
+  val isError: Boolean = false,
+)
+
+data class GatePromptState(
+  val phrase: String,
+  val label: String,
+  val nick: String = "",
+  val isNewChannel: Boolean = true,
+  val lockedSeconds: Int = 0,
+  val gateSupported: Boolean = true,
+  val submitting: Boolean = false,
+  val error: String? = null,
+)
+
+data class NwcUiState(
+  val connected: Boolean = false,
+  val lud16: String? = null,
+  val walletPubkey: String? = null,
+  val balanceSats: Long? = null,
+  val loading: Boolean = false,
+  val payingBlockHeight: Long? = null,
+  val error: String? = null,
+)
+
+data class MainUiState(
+  val unlocked: Boolean = false,
+  val dialDigits: String = "",
+  val connecting: Boolean = false,
+  val dialStatus: String? = null,
+  val gatePrompt: GatePromptState? = null,
+  val transportSettings: TransportSettings = TransportSettings(),
+  val roomLabel: String = "",
+  val fingerprint: String = "",
+  val epoch: Int = 0,
+  val alias: String = "",
+  val pubFp: String = "",
+  val modeLabel: String = "relay",
+  val totalHeight: Long = 0,
+  val folded: FoldedChainState = ChainEngine.foldBlocks(emptyList()),
+  val btcUsd: Double? = null,
+  val nwc: NwcUiState = NwcUiState(),
+  val notice: NoticeBanner? = null,
+  val sending: Boolean = false,
+  val paySheetInitialTab: String? = null,
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+  private val prefs = application.getSharedPreferences("openbit_transport", Context.MODE_PRIVATE)
+  private val json = Json {
+    encodeDefaults = true
+    explicitNulls = false
+    ignoreUnknownKeys = true
+  }
+
+  private val _uiState = MutableStateFlow(
+    MainUiState(
+      transportSettings = TransportSettings(
+        relayUrl = prefs.getString("relayUrl", "").orEmpty(),
+        torEnabled = prefs.getBoolean("torEnabled", false),
+        proxyUrl = prefs.getString("proxyUrl", TransportClient.DEFAULT_TOR_PROXY)
+          .orEmpty().ifBlank { TransportClient.DEFAULT_TOR_PROXY },
+      ),
+    ),
+  )
+  val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+  private var session: VaultSession? = null
+  private var nwcConfig: NwcConfig? = null
+  private var graceKey: GraceKey? = null
+  private val decodedHistory = ArrayList<DecodedBlock>()
+  private val seenIds = HashSet<String>()
+  private var lastHeight = 0L
+  private var expectedPrevHash: String? = null
+  private var localBrokenAt: Long? = null
+  private var forgedSigCount = 0
+  private var rekeyInFlight = false
+  private var pollJob: Job? = null
+  private var ttlJob: Job? = null
+
+  fun onDialDigit(d: String) {
+    if (_uiState.value.connecting) return
+    _uiState.update { st ->
+      if (st.dialDigits.length >= 12) st
+      else st.copy(
+        dialDigits = CryptoEngine.normalizeDialDigits(st.dialDigits + d),
+        dialStatus = null,
+      )
+    }
+  }
+
+  fun onDialBackspace() {
+    if (_uiState.value.connecting) return
+    _uiState.update { st ->
+      st.copy(dialDigits = st.dialDigits.dropLast(1), dialStatus = null)
+    }
+  }
+
+  fun onDialClear() {
+    if (_uiState.value.connecting) return
+    _uiState.update { it.copy(dialDigits = "", dialStatus = null) }
+  }
+
+  fun saveTransportSettings(relayUrl: String, torEnabled: Boolean, proxyUrl: String) {
+    val cleanRelay = relayUrl.trim()
+    val cleanProxy = proxyUrl.trim().ifEmpty { TransportClient.DEFAULT_TOR_PROXY }
+    prefs.edit()
+      .putString("relayUrl", cleanRelay)
+      .putBoolean("torEnabled", torEnabled)
+      .putString("proxyUrl", cleanProxy)
+      .apply()
+    _uiState.update {
+      it.copy(
+        transportSettings = TransportSettings(cleanRelay, torEnabled, cleanProxy),
+      )
+    }
+  }
+
+  fun unlockWithDial(pin: String = "", nick: String = "") {
+    val raw = _uiState.value.dialDigits
+    val digits = CryptoEngine.normalizeDialDigits(raw)
+    // Realistic decoy MMI error for short codes or carrier codes like *#06#
+    if (digits.length < 4 || digits == "*#06#" || digits == "*#21#") {
+      _uiState.update { it.copy(dialStatus = "Connection problem or invalid MMI code.") }
+      return
+    }
+    val phrase = CryptoEngine.dialCodeToPhrase(digits)
+    beginGateEntry(phrase = phrase, label = "dial-$digits", prefilledPin = pin, nick = nick)
+  }
+
+  fun unlockWithPhrase(phraseInput: String, pin: String = "", nick: String = "") {
+    val normalized = CryptoEngine.normalizePhrase(phraseInput)
+    if (normalized.length < 4) {
+      _uiState.update { it.copy(dialStatus = "Connection problem or invalid MMI code.") }
+      return
+    }
+    val label = normalized.split(" ").firstOrNull().orEmpty().ifEmpty { "room" }
+    beginGateEntry(phrase = normalized, label = label, prefilledPin = pin, nick = nick)
+  }
+
+  fun dismissGatePrompt() {
+    _uiState.update { it.copy(gatePrompt = null, connecting = false, dialStatus = null) }
+  }
+
+  private fun beginGateEntry(phrase: String, label: String, prefilledPin: String, nick: String) {
+    if (_uiState.value.connecting) return
+    val cleanPrefill = prefilledPin.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
+    if (cleanPrefill.isNotEmpty() && cleanPrefill.length !in 4..32) {
+      _uiState.update { it.copy(dialStatus = "Passcode must be 4-32 characters.") }
+      return
+    }
+    val settings = _uiState.value.transportSettings
+    _uiState.update { it.copy(connecting = true, dialStatus = "Checking channel…") }
+
+    viewModelScope.launch {
+      try {
+        val client = TransportClient(
+          relayUrl = settings.relayUrl,
+          proxyUrl = if (settings.torEnabled) settings.proxyUrl else "",
+        )
+        val gateId = CryptoEngine.computeGateId(phrase)
+        val probe = client.probeGate(gateId)
+        val gateSupported = probe != null
+        val isNew = probe == null || !probe.exists
+        val lockedSec = probe?.lockedSeconds ?: 0
+
+        if (cleanPrefill.isNotEmpty()) {
+          performGateJoin(
+            client = client,
+            phrase = phrase,
+            label = label,
+            passcode = cleanPrefill,
+            nick = nick,
+            isNewChannel = isNew,
+            gateSupported = gateSupported,
+            fromDialog = false,
+          )
+        } else {
+          _uiState.update {
+            it.copy(
+              connecting = false,
+              dialStatus = null,
+              gatePrompt = GatePromptState(
+                phrase = phrase,
+                label = label,
+                nick = nick,
+                isNewChannel = isNew,
+                lockedSeconds = lockedSec,
+                gateSupported = gateSupported,
+              ),
+            )
+          }
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(
+            connecting = false,
+            dialStatus = "Connection error: ${e.message ?: "unreachable"}",
+          )
+        }
+      }
+    }
+  }
+
+  fun submitGatePasscode(passcode: String, confirmPasscode: String = "") {
+    val prompt = _uiState.value.gatePrompt ?: return
+    if (prompt.submitting) return
+    val cleanPass = passcode.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
+    if (cleanPass.length !in 4..32) {
+      _uiState.update {
+        it.copy(gatePrompt = prompt.copy(error = "Passcode must be 4-32 characters (case-sensitive)"))
+      }
+      return
+    }
+    if (prompt.isNewChannel) {
+      val cleanConfirm = confirmPasscode.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
+      if (cleanPass != cleanConfirm) {
+        _uiState.update {
+          it.copy(gatePrompt = prompt.copy(error = "Passcodes did not match — try again"))
+        }
+        return
+      }
+    }
+
+    val settings = _uiState.value.transportSettings
+    val client = TransportClient(
+      relayUrl = settings.relayUrl,
+      proxyUrl = if (settings.torEnabled) settings.proxyUrl else "",
+    )
+    _uiState.update { it.copy(gatePrompt = prompt.copy(submitting = true, error = null)) }
+
+    viewModelScope.launch {
+      performGateJoin(
+        client = client,
+        phrase = prompt.phrase,
+        label = prompt.label,
+        passcode = cleanPass,
+        nick = prompt.nick,
+        isNewChannel = prompt.isNewChannel,
+        gateSupported = prompt.gateSupported,
+        fromDialog = true,
+      )
+    }
+  }
+
+  private suspend fun performGateJoin(
+    client: TransportClient,
+    phrase: String,
+    label: String,
+    passcode: String,
+    nick: String,
+    isNewChannel: Boolean,
+    gateSupported: Boolean,
+    fromDialog: Boolean,
+  ) {
+    try {
+      val creds = withContext(Dispatchers.Default) {
+        CryptoEngine.computeGateCredentials(phrase, passcode)
+      }
+      val identity = withContext(Dispatchers.Default) {
+        CryptoEngine.createIdentity()
+      }
+      val room = if (!gateSupported) {
+        client.joinRoom(creds.bundle.fingerprint, label)
+      } else if (isNewChannel) {
+        try {
+          client.claimGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, label)
+        } catch (e: Exception) {
+          if (Regex("already exists", RegexOption.IGNORE_CASE).containsMatchIn(e.message.orEmpty())) {
+            if (fromDialog) {
+              _uiState.update { st ->
+                st.copy(
+                  gatePrompt = st.gatePrompt?.copy(
+                    isNewChannel = false,
+                    submitting = false,
+                    error = "Channel was just claimed — enter creator passcode",
+                  ),
+                )
+              }
+              return
+            }
+            client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, label)
+          } else {
+            throw e
+          }
+        }
+      } else {
+        client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, label)
+      }
+
+      val alias = nick.trim().replace(Regex("[^\\w-]"), "").take(24)
+        .ifEmpty { CryptoEngine.makeAlias() }
+
+      session?.bundle?.wipe()
+      graceKey?.aesKeyBytes?.fill(0)
+      session = VaultSession(room, creds.bundle, identity, alias, client)
+      graceKey = null
+      decodedHistory.clear()
+      seenIds.clear()
+      lastHeight = 0L
+      expectedPrevHash = room.genesisHash.ifEmpty { null }
+      localBrokenAt = null
+      forgedSigCount = 0
+      rekeyInFlight = false
+
+      val loadedNwc = withContext(Dispatchers.IO) {
+        try {
+          WalletVault.load(getApplication())
+        } catch (_: Exception) {
+          null
+        }
+      }
+      nwcConfig = loadedNwc
+
+      _uiState.update {
+        it.copy(
+          unlocked = true,
+          connecting = false,
+          dialDigits = "",
+          dialStatus = null,
+          gatePrompt = null,
+          roomLabel = room.label,
+          fingerprint = creds.bundle.fingerprint,
+          epoch = creds.bundle.epoch,
+          alias = alias,
+          pubFp = identity.pubFp,
+          modeLabel = client.modeLabel,
+          totalHeight = room.height,
+          folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias),
+          nwc = if (loadedNwc != null) {
+            NwcUiState(
+              connected = true,
+              lud16 = loadedNwc.lud16,
+              walletPubkey = loadedNwc.walletPubkey,
+            )
+          } else {
+            NwcUiState()
+          },
+          notice = NoticeBanner("Connected via ${client.modeLabel} · AES-256-GCM · P-256"),
+        )
+      }
+
+      startLoops()
+      viewModelScope.launch {
+        val price = client.fetchBtcPriceUsd()
+        if (price != null) {
+          _uiState.update { it.copy(btcUsd = price) }
+        }
+      }
+      if (loadedNwc != null) {
+        refreshNwcBalance()
+      }
+    } catch (e: Exception) {
+      val msg = e.message ?: "unreachable"
+      if (fromDialog) {
+        _uiState.update { st ->
+          st.copy(
+            gatePrompt = st.gatePrompt?.copy(
+              submitting = false,
+              error = msg,
+            ),
+          )
+        }
+      } else {
+        _uiState.update {
+          it.copy(
+            connecting = false,
+            dialStatus = msg,
+          )
+        }
+      }
+    }
+  }
+
+  private fun startLoops() {
+    pollJob?.cancel()
+    ttlJob?.cancel()
+
+    pollJob = viewModelScope.launch {
+      while (isActive && session != null) {
+        pullOnce()
+        delay(2000L)
+      }
+    }
+
+    ttlJob = viewModelScope.launch {
+      while (isActive && session != null) {
+        delay(1000L)
+        val s = session ?: break
+        val now = System.currentTimeMillis()
+        val hasActiveDrop = decodedHistory.any { b ->
+          val ttl = b.ttl ?: 0
+          ttl > 0 && !b.burnedLocally
+        }
+        if (hasActiveDrop) {
+          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias, now)
+          for (i in decodedHistory.indices) {
+            if (decodedHistory[i].height in folded.burnedHeights && !decodedHistory[i].burnedLocally) {
+              decodedHistory[i] = decodedHistory[i].copy(text = "", meta = null, burnedLocally = true)
+            }
+          }
+          _uiState.update { it.copy(folded = folded) }
+        }
+      }
+    }
+  }
+
+  private suspend fun pullOnce() {
+    val active = session ?: return
+    try {
+      for (batch in 0 until 10) {
+        val rows: List<RawBlock> = active.transport.fetchBlocks(active.bundle.fingerprint, lastHeight)
+        if (rows.isEmpty()) break
+        val ordered = rows.sortedBy { it.height }
+        val fresh = ordered.filter { seenIds.add(it.id) }
+        lastHeight = ordered.last().height
+
+        if (fresh.isNotEmpty()) {
+          for (r in fresh) {
+            if (expectedPrevHash != null && r.prevHash != expectedPrevHash && localBrokenAt == null) {
+              localBrokenAt = r.height
+            }
+            if (r.hash.isNotEmpty()) expectedPrevHash = r.hash
+          }
+          val decoded = withContext(Dispatchers.Default) {
+            ChainEngine.decodeRawBlocksWithRatchet(
+              rows = fresh,
+              bundle = active.bundle,
+              myPubFp = active.identity.pubFp,
+              myAlias = active.alias,
+              graceKey = graceKey,
+            )
+          }
+          if (session == null) return
+          graceKey = decoded.graceKey
+          if (decoded.ratcheted) {
+            session = active.copy(bundle = decoded.bundle)
+          }
+          for (b in decoded.blocks) {
+            if (!b.sigValid) forgedSigCount += 1
+          }
+          decodedHistory.addAll(decoded.blocks)
+          val s = session ?: return
+          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias)
+          _uiState.update {
+            it.copy(
+              epoch = s.bundle.epoch,
+              totalHeight = maxOf(it.totalHeight, lastHeight),
+              folded = folded,
+            )
+          }
+        }
+        if (rows.size < 500) break
+      }
+    } catch (_: Exception) {
+      // Silent retry on next poll tick
+    }
+  }
+
+  fun openPaySheet(tab: String?) {
+    _uiState.update { it.copy(paySheetInitialTab = tab) }
+  }
+
+  fun dismissNotice() {
+    _uiState.update { it.copy(notice = null) }
+  }
+
+  fun submitInput(rawInput: String) {
+    val active = session ?: return
+    val state = _uiState.value.folded
+    val parsed = BtcEngine.parseCommand(rawInput) { targetAlias ->
+      val lower = targetAlias.lowercase(Locale.US)
+      val matches = state.peers.values.filter { it.alias.lowercase(Locale.US) == lower }
+      if (matches.size == 1) {
+        val fp = matches[0].pubFp
+        fp to state.wallets[fp]?.address
+      } else {
+        null
+      }
+    }
+
+    when (parsed) {
+      is ParsedCommand.Error -> _uiState.update { it.copy(notice = NoticeBanner(parsed.message, true)) }
+      is ParsedCommand.OpenPaySheet -> openPaySheet(parsed.tab)
+      is ParsedCommand.Commit -> sendEnvelope(parsed.kind, parsed.text, parsed.meta, parsed.ttl)
+      is ParsedCommand.VerifyTx -> verifyTxOnChain(parsed.height, parsed.txid)
+      is ParsedCommand.Settle -> settleBlock(parsed.height)
+      is ParsedCommand.Local -> handleLocalCommand(parsed.command, parsed.rest, active)
+    }
+  }
+
+  private fun handleLocalCommand(cmd: String, rest: String, active: VaultSession) {
+    when (cmd) {
+      "/lock" -> panicLock()
+      "/nuke" -> {
+        try {
+          WalletVault.clear(getApplication())
+        } catch (_: Exception) {
+        }
+        panicLock()
+      }
+      "/clear" -> {
+        decodedHistory.clear()
+        _uiState.update {
+          it.copy(
+            folded = ChainEngine.foldBlocks(emptyList(), active.identity.pubFp, active.alias),
+            notice = NoticeBanner("Local view wiped (chain untouched)"),
+          )
+        }
+      }
+      "/nick" -> {
+        val next = rest.trim().replace(Regex("[^\\w-]"), "").take(24)
+        if (next.isEmpty()) {
+          _uiState.update { it.copy(notice = NoticeBanner("usage: /nick <alias>", true)) }
+        } else {
+          session = active.copy(alias = next)
+          val folded = ChainEngine.foldBlocks(decodedHistory, active.identity.pubFp, next)
+          _uiState.update {
+            it.copy(alias = next, folded = folded, notice = NoticeBanner("Alias rotated → @$next"))
+          }
+        }
+      }
+      "/who" -> {
+        val peers = _uiState.value.folded.peers.values
+        val summary = peers.joinToString(" · ") { "@${it.alias}#${it.pubFp.take(4)}" }
+        _uiState.update { it.copy(notice = NoticeBanner("Peers (${peers.size}): $summary")) }
+      }
+      "/verify" -> verifyChainIntegrity()
+      "/rekey" -> triggerRekey()
+      "/help" -> {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Commands: /pay /split /wallet /verifytx /poll /drop /vibe /event /code /location /paniccall /rekey /verify /lock"))
+        }
+      }
+    }
+  }
+
+  fun sendEnvelope(kind: String, text: String, meta: JsonObject? = null, ttl: Int? = null) {
+    val active = session ?: return
+    if (_uiState.value.sending) return
+    _uiState.update { it.copy(sending = true) }
+
+    viewModelScope.launch {
+      try {
+        val sealed = withContext(Dispatchers.Default) {
+          val clientSeq = CryptoEngine.randomHex(12)
+          val canonical = CryptoEngine.canonicalEnvelope(
+            kind = kind,
+            alias = active.alias,
+            t = text,
+            clientSeq = clientSeq,
+            pubFp = active.identity.pubFp,
+            meta = meta,
+          )
+          val sig = CryptoEngine.signEnvelope(active.identity.privateKey, canonical)
+          val pow = CryptoEngine.mineClientCommitment(clientSeq, 2)
+          val env = PayloadV2(
+            v = 2,
+            kind = kind,
+            t = text,
+            alias = active.alias,
+            pub = active.identity.pub,
+            pubFp = active.identity.pubFp,
+            sig = sig,
+            clientSeq = clientSeq,
+            clientNonce = pow.nonce,
+            clientPow = pow.hash,
+            ttl = ttl,
+            epoch = if (active.bundle.epoch > 0) active.bundle.epoch else null,
+            meta = meta,
+          )
+          val envJson = json.encodeToString(env)
+          CryptoEngine.sealRaw(
+            keyBytes = active.bundle.aesKeyBytes,
+            jsonString = envJson,
+            aad = CryptoEngine.epochAad(active.bundle),
+          )
+        }
+
+        active.transport.commitBlock(
+          codeHash = active.bundle.fingerprint,
+          blindedAlias = CryptoEngine.ephemeralBlockAlias(),
+          ciphertext = sealed.ciphertext,
+          iv = sealed.iv,
+          ttlSeconds = ttl,
+        )
+        pullOnce()
+      } catch (e: Exception) {
+        _uiState.update { it.copy(notice = NoticeBanner("Rejected: ${e.message ?: "error"}", true)) }
+      } finally {
+        _uiState.update { it.copy(sending = false) }
+      }
+    }
+  }
+
+  fun sendWalletAddress(address: String) {
+    when (val check = BtcEngine.validateBtcAddress(address)) {
+      is BtcAddressResult.Invalid -> _uiState.update { it.copy(notice = NoticeBanner(check.reason, true)) }
+      is BtcAddressResult.Valid -> {
+        sendEnvelope(
+          kind = "wallet",
+          text = check.address,
+          meta = buildJsonObject {
+            put("address", JsonPrimitive(check.address))
+            put("type", JsonPrimitive(check.type))
+          },
+        )
+        openPaySheet(null)
+      }
+    }
+  }
+
+  fun triggerRekey() {
+    if (session == null || rekeyInFlight) return
+    rekeyInFlight = true
+    viewModelScope.launch {
+      try {
+        pullOnce()
+        val active = session ?: return@launch
+        val nextEpoch = active.bundle.epoch + 1
+        val seed = CryptoEngine.randomHex(16)
+        sendEnvelope(
+          kind = "rekey",
+          text = "forward-secret ratchet → e$nextEpoch",
+          meta = buildJsonObject {
+            put("nextEpoch", JsonPrimitive(nextEpoch))
+            put("seed", JsonPrimitive(seed))
+            put("reason", JsonPrimitive("manual"))
+          },
+        )
+      } finally {
+        rekeyInFlight = false
+      }
+    }
+  }
+
+  fun verifyChainIntegrity() {
+    val active = session ?: return
+    viewModelScope.launch {
+      try {
+        pullOnce()
+        val res = active.transport.verifyChain(active.bundle.fingerprint)
+        val banner = when {
+          localBrokenAt != null -> NoticeBanner("⚠ Local prev_hash mismatch at block #$localBrokenAt", true)
+          forgedSigCount > 0 -> NoticeBanner("⚠ $forgedSigCount block(s) failed ECDSA verification", true)
+          res.valid -> NoticeBanner("✓ Chain intact · ${res.blocks} block(s) server + local ECDSA verified")
+          else -> NoticeBanner("⚠ Broken chain at block #${res.brokenAt}", true)
+        }
+        _uiState.update { it.copy(notice = banner) }
+      } catch (e: Exception) {
+        _uiState.update { it.copy(notice = NoticeBanner("Verify failed: ${e.message}", true)) }
+      }
+    }
+  }
+
+  fun verifyTxOnChain(requestedHeight: Int?, txid: String) {
+    val active = session ?: return
+    val folded = _uiState.value.folded
+    val candidates = folded.visibleBlocks.filter { it.kind == "pay" || it.kind == "split" }
+    val block = if (requestedHeight != null) {
+      candidates.lastOrNull { it.height == requestedHeight.toLong() }
+    } else {
+      candidates.lastOrNull()
+    }
+    if (block == null) {
+      _uiState.update { it.copy(notice = NoticeBanner("No payment block found to verify", true)) }
+      return
+    }
+    if (!block.sigValid || block.aliasConflict) {
+      _uiState.update { it.copy(notice = NoticeBanner("⚠ Key mismatch / forged sig — verification blocked", true)) }
+      return
+    }
+    val cleanTx = txid.trim().lowercase(Locale.US)
+    val firstClaim = folded.txIdFirstClaim[cleanTx]
+    if (firstClaim != null && (firstClaim.first != block.height || firstClaim.second != active.identity.pubFp)) {
+      _uiState.update { it.copy(notice = NoticeBanner("⚠ TxID replay blocked — already used on another payment", true)) }
+      return
+    }
+    val resolved = ChainEngine.resolveTargetAddressForBlock(folded, block)
+    val minSats = ChainEngine.getBlockExpectedSats(folded, block)
+    if (resolved !is BtcAddressResult.Valid || minSats == null) {
+      _uiState.update { it.copy(notice = NoticeBanner("Block #${block.height} has no verified mainnet bc1 address yet", true)) }
+      return
+    }
+
+    _uiState.update { it.copy(notice = NoticeBanner("Verifying txid on mempool.space…")) }
+    viewModelScope.launch {
+      val res = active.transport.verifyTxOnMempool(cleanTx, resolved.address, minSats)
+      if (!res.ok || !res.found) {
+        _uiState.update { it.copy(notice = NoticeBanner(res.error ?: "Tx not found", true)) }
+        return@launch
+      }
+      if (!res.exactMatch) {
+        _uiState.update {
+          it.copy(
+            notice = NoticeBanner(
+              "Tx paid ${BtcEngine.formatSats(res.paidSats)}, expected ≥ ${BtcEngine.formatSats(minSats)}",
+              true,
+            ),
+          )
+        }
+        return@launch
+      }
+      sendEnvelope(
+        kind = "settle",
+        text = "verified on-chain",
+        meta = buildJsonObject {
+          put("target", JsonPrimitive(block.height))
+          put("txid", JsonPrimitive(res.txid))
+          put("verifiedOnChain", JsonPrimitive(true))
+          put("paidSats", JsonPrimitive(res.paidSats))
+          put("confirmations", JsonPrimitive(res.confirmations))
+        },
+      )
+      _uiState.update { it.copy(notice = NoticeBanner("✓ Verified on-chain (${res.confirmations} conf)")) }
+    }
+  }
+
+  fun settleBlock(requestedHeight: Int?) {
+    val folded = _uiState.value.folded
+    val candidates = folded.visibleBlocks.filter { it.kind == "pay" || it.kind == "split" }
+    val block = if (requestedHeight != null) {
+      candidates.lastOrNull { it.height == requestedHeight.toLong() }
+    } else {
+      candidates.lastOrNull()
+    }
+    if (block == null) {
+      _uiState.update { it.copy(notice = NoticeBanner("No payment block found to settle", true)) }
+      return
+    }
+    if (!block.sigValid || block.aliasConflict) {
+      _uiState.update { it.copy(notice = NoticeBanner("⚠ Key mismatch / forged sig — blocked", true)) }
+      return
+    }
+    val rail = block.meta?.get("rail")?.jsonPrimitive?.contentOrNull
+    val expectedSats = ChainEngine.getBlockExpectedSats(folded, block)
+    if (rail != "lightning" && expectedSats != null) {
+      _uiState.update {
+        it.copy(
+          notice = NoticeBanner(
+            "On-chain BTC requires Mempool TxID verification (/verifytx ${block.height} <txid>)",
+            true,
+          ),
+        )
+      }
+      return
+    }
+    sendEnvelope(
+      kind = "settle",
+      text = "settled",
+      meta = buildJsonObject { put("target", JsonPrimitive(block.height)) },
+    )
+  }
+
+  fun connectNwc(rawUri: String) {
+    val active = session
+    val settings = _uiState.value.transportSettings
+    val proxy = if (settings.torEnabled) settings.proxyUrl else ""
+    _uiState.update { it.copy(nwc = it.nwc.copy(loading = true, error = null)) }
+
+    viewModelScope.launch {
+      try {
+        val parsed = withContext(Dispatchers.Default) {
+          NwcClient.parseNwcUri(rawUri)
+        }
+        withContext(Dispatchers.IO) {
+          WalletVault.save(getApplication(), parsed)
+        }
+        nwcConfig = parsed
+        _uiState.update {
+          it.copy(
+            nwc = NwcUiState(
+              connected = true,
+              lud16 = parsed.lud16,
+              walletPubkey = parsed.walletPubkey,
+              loading = true,
+            ),
+            notice = NoticeBanner("✓ NWC wallet saved in Android Keystore"),
+          )
+        }
+        val balance = try {
+          NwcClient.getBalance(parsed, proxy)
+        } catch (e: Exception) {
+          _uiState.update {
+            it.copy(nwc = it.nwc.copy(loading = false, error = "Balance pending: ${e.message}"))
+          }
+          return@launch
+        }
+        _uiState.update {
+          it.copy(nwc = it.nwc.copy(loading = false, balanceSats = balance, error = null))
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(nwc = it.nwc.copy(loading = false, error = e.message ?: "Invalid NWC URI"))
+        }
+      }
+    }
+    if (active == null) return
+  }
+
+  fun refreshNwcBalance() {
+    val cfg = nwcConfig ?: return
+    val settings = _uiState.value.transportSettings
+    val proxy = if (settings.torEnabled) settings.proxyUrl else ""
+    _uiState.update { it.copy(nwc = it.nwc.copy(loading = true, error = null)) }
+
+    viewModelScope.launch {
+      try {
+        val balance = NwcClient.getBalance(cfg, proxy)
+        _uiState.update {
+          it.copy(nwc = it.nwc.copy(loading = false, balanceSats = balance, error = null))
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(nwc = it.nwc.copy(loading = false, error = e.message ?: "Balance query failed"))
+        }
+      }
+    }
+  }
+
+  fun disconnectNwc() {
+    nwcConfig = null
+    try {
+      WalletVault.clear(getApplication())
+    } catch (_: Exception) {
+    }
+    _uiState.update {
+      it.copy(
+        nwc = NwcUiState(),
+        notice = NoticeBanner("NWC wallet disconnected & Keystore entry wiped"),
+      )
+    }
+  }
+
+  fun payBlockWithNwc(block: DecodedBlock) {
+    if (session == null) return
+    val cfg = nwcConfig ?: run {
+      _uiState.update { it.copy(notice = NoticeBanner("Connect an NWC wallet first (Wallet tab)", true)) }
+      return
+    }
+    if (_uiState.value.nwc.payingBlockHeight != null) return
+    if (!block.sigValid || block.aliasConflict) {
+      _uiState.update { it.copy(notice = NoticeBanner("⚠ Key mismatch / forged sig — NWC payment blocked", true)) }
+      return
+    }
+    val lnCheck = ChainEngine.validateLightningBlockAmount(block)
+    if (!lnCheck.valid || lnCheck.invoice == null) {
+      _uiState.update { it.copy(notice = NoticeBanner("⚠ ${lnCheck.reason ?: "Invalid BOLT-11 invoice"}", true)) }
+      return
+    }
+    val expectedSats = ChainEngine.getBlockExpectedSats(_uiState.value.folded, block)
+    val amountMsats = if (lnCheck.invoiceSats == null && expectedSats != null) expectedSats * 1000L else null
+    val settings = _uiState.value.transportSettings
+    val proxy = if (settings.torEnabled) settings.proxyUrl else ""
+
+    _uiState.update {
+      it.copy(
+        nwc = it.nwc.copy(payingBlockHeight = block.height, error = null),
+        notice = NoticeBanner("Paying block #${block.height} via NWC…"),
+      )
+    }
+
+    viewModelScope.launch {
+      try {
+        val paid = NwcClient.payInvoice(cfg, lnCheck.invoice, amountMsats, proxy)
+        _uiState.update {
+          it.copy(
+            nwc = it.nwc.copy(payingBlockHeight = null, balanceSats = null, error = null),
+            notice = NoticeBanner("✓ Paid via NWC (preimage ${paid.preimage.take(12)}…)"),
+          )
+        }
+        sendEnvelope(
+          kind = "settle",
+          text = "paid via NWC",
+          meta = buildJsonObject {
+            put("target", JsonPrimitive(block.height))
+            put("settledVia", JsonPrimitive("nwc"))
+            put("preimageHash", JsonPrimitive(paid.preimageHash))
+            if (expectedSats != null) put("paidSats", JsonPrimitive(expectedSats))
+          },
+        )
+        refreshNwcBalance()
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(
+            nwc = it.nwc.copy(payingBlockHeight = null, error = e.message),
+            notice = NoticeBanner("NWC payment failed: ${e.message ?: "error"}", true),
+          )
+        }
+      }
+    }
+  }
+
+  fun panicLock() {
+    pollJob?.cancel()
+    ttlJob?.cancel()
+    session?.bundle?.wipe()
+    graceKey?.aesKeyBytes?.fill(0)
+    graceKey = null
+    session = null
+    nwcConfig = null
+    decodedHistory.clear()
+    seenIds.clear()
+    lastHeight = 0L
+    expectedPrevHash = null
+    localBrokenAt = null
+    forgedSigCount = 0
+    rekeyInFlight = false
+    _uiState.update { st ->
+      MainUiState(transportSettings = st.transportSettings)
+    }
+  }
+
+  override fun onCleared() {
+    panicLock()
+    super.onCleared()
+  }
+}
