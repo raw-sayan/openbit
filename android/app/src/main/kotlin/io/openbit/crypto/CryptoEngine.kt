@@ -37,6 +37,7 @@ data class RoomBundle(
   val tagKeyBytes: ByteArray,
   val ratchetKeyBytes: ByteArray,
   val epoch: Int = 0,
+  val gateVerifier: String? = null,
 ) {
   fun wipe() {
     Arrays.fill(aesKeyBytes, 0)
@@ -105,20 +106,46 @@ object CryptoEngine {
 
   fun validateRoomPasscode(raw: String): String {
     val clean = raw.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
-    require(clean.length in 4..32) { "Room passcode must be 4-32 characters (case-sensitive)" }
+    require(clean.length in 8..64) { "Room passcode must be 8-64 characters (case-sensitive)" }
+    require(clean.toSet().size >= 2) { "Room passcode cannot consist of a single repeated character" }
     return clean
   }
 
-  fun computeGateId(phrase: String): String =
-    sha256Hex("bitchain:gate:v1:${normalizePhrase(phrase)}")
+  fun computeGateId(phrase: String): String {
+    val normalized = normalizePhrase(phrase)
+    val salt = sha256Bytes("openbit:gate:v2:salt:$normalized")
+    val bits = pbkdf2Sha256("openbit:gate:v2:$normalized", salt, 100_000)
+    return toHex(bits)
+  }
 
   fun computeGateCredentials(phrase: String, passcode: String): GateCredentials {
     val cleanPass = validateRoomPasscode(passcode)
     val normalized = normalizePhrase(phrase)
     val gateId = computeGateId(normalized)
-    val bundle = deriveRoomBundle(normalized, pin = cleanPass, version = "v2")
-    val verifier = sha256Hex("bitchain:gate:verify:$normalized:${bundle.fingerprint}")
+    val bundle = deriveRoomBundle(normalized, pin = cleanPass, version = "v3")
+    val verifier = bundle.gateVerifier ?: sha256Hex("bitchain:gate:verify:$normalized:${bundle.fingerprint}")
     return GateCredentials(gateId = gateId, verifier = verifier, bundle = bundle)
+  }
+
+  fun mineGatePow(
+    op: String,
+    targetId: String,
+    tsSec: Long = System.currentTimeMillis() / 1000L,
+    difficulty: Int = 4,
+  ): Pair<Long, Long> {
+    val cleanTarget = targetId.lowercase()
+    val prefix = "0".repeat(difficulty)
+    val digest = MessageDigest.getInstance("SHA-256")
+    val baseNonce = random.nextInt(0x3fffffff).toLong()
+    for (i in 0 until 5_000_000) {
+      val nonce = baseNonce + i.toLong()
+      val input = "openbit:pow:v1|$op|$cleanTarget|$tsSec|$nonce".toByteArray(Charsets.UTF_8)
+      val hash = toHex(digest.digest(input))
+      if (hash.startsWith(prefix)) {
+        return tsSec to nonce
+      }
+    }
+    throw IllegalStateException("Failed to mine gate proof-of-work")
   }
 
   fun normalizeDialDigits(raw: String): String =
@@ -228,26 +255,37 @@ object CryptoEngine {
       )
     }
 
+    val isV3 = version == "v3"
     val secretInput = if (cleanPin.isNotEmpty()) "$normalized::pin:$cleanPin" else normalized
-    val salt = sha256Bytes("bitchain::v2::salt::$normalized::${cleanPin.length}")
-    val masterBits = pbkdf2Sha256(secretInput, salt, 310_000)
-    val hkdfSalt = "bitchain::hkdf::v2".toByteArray(Charsets.UTF_8)
+    val salt = sha256Bytes(
+      if (isV3) "openbit::v3::salt::$normalized::${cleanPin.length}"
+      else "bitchain::v2::salt::$normalized::${cleanPin.length}",
+    )
+    val masterBits = pbkdf2Sha256(secretInput, salt, if (isV3) 600_000 else 310_000)
+    val hkdfSalt = (if (isV3) "openbit::hkdf::v3" else "bitchain::hkdf::v2").toByteArray(Charsets.UTF_8)
+    val domainPrefix = if (isV3) "openbit:v3" else "bitchain:v2"
 
-    val authBits = hkdfSha256(hkdfSalt, masterBits, "bitchain:v2:auth".toByteArray(Charsets.UTF_8))
-    val cipherBits = hkdfSha256(hkdfSalt, masterBits, "bitchain:v2:cipher".toByteArray(Charsets.UTF_8))
-    val presBits = hkdfSha256(hkdfSalt, masterBits, "bitchain:v2:presence".toByteArray(Charsets.UTF_8))
-    val tagBits = hkdfSha256(hkdfSalt, masterBits, "bitchain:v2:tag".toByteArray(Charsets.UTF_8))
-    val ratchetBits = hkdfSha256(hkdfSalt, masterBits, "bitchain:v2:ratchet".toByteArray(Charsets.UTF_8))
+    val authBits = hkdfSha256(hkdfSalt, masterBits, "$domainPrefix:auth".toByteArray(Charsets.UTF_8))
+    val cipherBits = hkdfSha256(hkdfSalt, masterBits, "$domainPrefix:cipher".toByteArray(Charsets.UTF_8))
+    val presBits = hkdfSha256(hkdfSalt, masterBits, "$domainPrefix:presence".toByteArray(Charsets.UTF_8))
+    val tagBits = hkdfSha256(hkdfSalt, masterBits, "$domainPrefix:tag".toByteArray(Charsets.UTF_8))
+    val ratchetBits = hkdfSha256(hkdfSalt, masterBits, "$domainPrefix:ratchet".toByteArray(Charsets.UTF_8))
+    val gateVerifierHex = if (isV3) {
+      toHex(hkdfSha256(hkdfSalt, masterBits, "openbit:v3:gate-verifier".toByteArray(Charsets.UTF_8)))
+    } else {
+      null
+    }
     Arrays.fill(masterBits, 0)
 
     return RoomBundle(
-      version = "v2",
+      version = version,
       fingerprint = toHex(authBits),
       aesKeyBytes = cipherBits,
       presenceKeyBytes = presBits,
       tagKeyBytes = tagBits,
       ratchetKeyBytes = ratchetBits,
       epoch = 0,
+      gateVerifier = gateVerifierHex,
     )
   }
 
@@ -255,7 +293,7 @@ object CryptoEngine {
     epochAad(bundle.version, bundle.fingerprint, bundle.epoch)
 
   fun epochAad(version: String, fingerprint: String, epoch: Int): String? {
-    if (version != "v2") {
+    if (version == "v1") {
       return if (epoch > 0) "v1:e$epoch" else null
     }
     return if (epoch == 0) fingerprint else "$fingerprint:e$epoch"

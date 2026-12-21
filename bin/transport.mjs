@@ -6,7 +6,11 @@
  *    so DNS resolution happens inside Tor with zero local IP or DNS leaks.
  */
 
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import tls from "node:tls";
 import { createClient } from "@supabase/supabase-js";
 
@@ -323,4 +327,229 @@ export function createCliTransport({
       return supabase.rpc(fn, args);
     },
   };
+}
+
+export function isLoopbackEndpoint(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function isOnionEndpoint(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    return u.hostname.toLowerCase().endsWith(".onion");
+  } catch {
+    return false;
+  }
+}
+
+export function probeSocks5Port(host = "127.0.0.1", port = 9050, timeoutMs = 450) {
+  return new Promise((resolve) => {
+    let done = false;
+    const socket = net.connect({ host, port });
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once("error", () => finish(false));
+    socket.once("connect", () => {
+      socket.write(Buffer.from([0x05, 0x01, 0x00]));
+      socket.once("data", (chunk) => {
+        finish(chunk.length >= 2 && chunk[0] === 0x05 && chunk[1] === 0x00);
+      });
+    });
+  });
+}
+
+export async function detectTorProxy({
+  host = "127.0.0.1",
+  ports = [9050, 9150],
+  timeoutMs = 450,
+} = {}) {
+  for (const port of ports) {
+    if (await probeSocks5Port(host, port, timeoutMs)) {
+      return `socks5h://${host}:${port}`;
+    }
+  }
+  return null;
+}
+
+export function findLocalTorBinary() {
+  const override = process.env.OPENBIT_TOR_BIN?.trim();
+  if (override && fs.existsSync(override)) return override;
+
+  const cmd = process.platform === "win32" ? "where.exe" : "which";
+  const binName = process.platform === "win32" ? "tor.exe" : "tor";
+  const res = spawnSync(cmd, [binName], { encoding: "utf8", timeout: 2000 });
+  if (res.status === 0 && res.stdout) {
+    const first = res.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    if (first && fs.existsSync(first)) return first;
+  }
+
+  if (process.platform === "win32") {
+    const candidates = [
+      path.join(
+        process.env.LOCALAPPDATA || "",
+        "Tor Browser",
+        "Browser",
+        "TorBrowser",
+        "Tor",
+        "tor.exe",
+      ),
+      path.join(os.homedir(), "Desktop", "Tor Browser", "Browser", "TorBrowser", "Tor", "tor.exe"),
+      "C:\\Program Files\\Tor\\tor.exe",
+    ];
+    for (const c of candidates) {
+      if (c && fs.existsSync(c)) return c;
+    }
+  }
+  return null;
+}
+
+async function allocateLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === "object" ? addr.port : 19050;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+export async function tryStartLocalTor({ timeoutMs = 12_000 } = {}) {
+  const torBin = findLocalTorBinary();
+  if (!torBin) return null;
+
+  const port = await allocateLoopbackPort();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-tor-"));
+  const child = spawn(
+    torBin,
+    ["--SocksPort", `127.0.0.1:${port}`, "--DataDirectory", dataDir, "--Log", "notice stdout"],
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+  );
+
+  const stop = () => {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      /* ignore */
+    }
+    try {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const ready = await new Promise((resolve) => {
+    let settled = false;
+    let out = "";
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    child.once("error", () => finish(false));
+    child.once("exit", () => finish(false));
+    child.stdout?.on("data", (d) => {
+      out += d.toString("utf8");
+      if (out.includes("Bootstrapped 100%")) {
+        void probeSocks5Port("127.0.0.1", port, 600).then((ok) => finish(ok));
+      }
+    });
+  });
+
+  if (!ready) {
+    stop();
+    return null;
+  }
+
+  return { proxyUrl: `socks5h://127.0.0.1:${port}`, pid: child.pid, stop };
+}
+
+/**
+ * Resolve Tor SOCKS5h proxy configuration with fail-closed semantics for `--tor`,
+ * `--proxy`, or `.onion` endpoints, and smooth auto-detect + direct fallback otherwise.
+ */
+export async function resolveTorTransport({
+  relayUrl = "",
+  proxyUrl = "",
+  explicitTor = false,
+  allowDirect = false,
+  autoStartTor = true,
+  requirePrompt = false,
+  isTTY = Boolean(process.stdin.isTTY),
+  promptDirect = null,
+  onStatus = () => {},
+  detectProxy = detectTorProxy,
+  probePort = probeSocks5Port,
+  startTor = tryStartLocalTor,
+} = {}) {
+  const cleanProxy = String(proxyUrl ?? "").trim();
+  const cleanRelay = String(relayUrl ?? "").trim();
+
+  if (cleanProxy) {
+    const parsed = parseProxyUrl(cleanProxy);
+    const reachable = await probePort(parsed.host, parsed.port, 750);
+    if (!reachable) {
+      throw new Error(
+        `Tor proxy (${cleanProxy}) is not running. Aborting fail-closed so your real IP is not exposed.`,
+      );
+    }
+    return { proxyUrl: cleanProxy, managedTor: null, directFallback: false };
+  }
+
+  const requiresTor = explicitTor || isOnionEndpoint(cleanRelay);
+  if (!requiresTor && (allowDirect || isLoopbackEndpoint(cleanRelay))) {
+    return { proxyUrl: "", managedTor: null, directFallback: !isLoopbackEndpoint(cleanRelay) };
+  }
+
+  const detected = await detectProxy();
+  if (detected) {
+    onStatus(`Tor privacy active (${detected})`);
+    return { proxyUrl: detected, managedTor: null, directFallback: false };
+  }
+
+  if (autoStartTor) {
+    const started = await startTor();
+    if (started) {
+      onStatus(`Tor privacy started (${started.proxyUrl})`);
+      return { proxyUrl: started.proxyUrl, managedTor: started, directFallback: false };
+    }
+  }
+
+  if (requiresTor) {
+    throw new Error(
+      explicitTor
+        ? "Tor (--tor) requested, but Tor is not running on 127.0.0.1:9050 or 9150. Aborting fail-closed."
+        : "This .onion address requires Tor running on 127.0.0.1:9050 or 9150. Aborting fail-closed.",
+    );
+  }
+
+  onStatus("WARNING: Tor not detected — using direct connection (start Tor to hide your IP).");
+  if (requirePrompt && isTTY && typeof promptDirect === "function") {
+    const ok = await promptDirect();
+    if (!ok) {
+      throw new Error("Aborted: Tor is not running and direct fallback was declined.");
+    }
+  }
+  return { proxyUrl: "", managedTor: null, directFallback: true };
 }

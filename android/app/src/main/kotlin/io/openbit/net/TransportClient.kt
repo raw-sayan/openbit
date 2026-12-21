@@ -3,6 +3,7 @@ package io.openbit.net
 import io.openbit.btc.BtcAddressResult
 import io.openbit.btc.BtcEngine
 import io.openbit.btc.MAX_BTC_SATS
+import io.openbit.crypto.CryptoEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -408,7 +409,7 @@ class TransportClient(
       )
     } else {
       if (supabaseUrl.isBlank() || supabaseKey.isBlank()) {
-        throw IllegalStateException("Configure a Blind Relay URL in Dialer Options (⋮) before dialing")
+        throw IllegalStateException("Open Options (⋮) and enter a Server / Relay URL before dialing")
       }
       httpRequest(
         url = "${supabaseUrl.trimEnd('/')}/rest/v1/rpc/$fn",
@@ -434,12 +435,16 @@ class TransportClient(
     return res.body
   }
 
-  suspend fun joinRoom(codeHash: String, label: String?): RoomInfo {
+  suspend fun joinRoom(codeHash: String, label: String? = null): RoomInfo {
+    val (powTs, powNonce) = withContext(Dispatchers.Default) {
+      CryptoEngine.mineGatePow("join_room", codeHash)
+    }
     val raw = rpcRaw(
       "join_room",
       buildJsonObject {
         put("p_code_hash", JsonPrimitive(codeHash))
-        if (!label.isNullOrBlank()) put("p_label", JsonPrimitive(label))
+        put("p_pow_ts", JsonPrimitive(powTs))
+        put("p_pow_nonce", JsonPrimitive(powNonce))
       },
     )
     val rows = json.decodeFromString<List<RoomInfo>>(raw)
@@ -448,9 +453,16 @@ class TransportClient(
 
   suspend fun probeGate(gateId: String): ProbeGateResult? {
     return try {
+      val (powTs, powNonce) = withContext(Dispatchers.Default) {
+        CryptoEngine.mineGatePow("probe_gate", gateId)
+      }
       val raw = rpcRaw(
         "probe_gate",
-        buildJsonObject { put("p_gate_id", JsonPrimitive(gateId)) },
+        buildJsonObject {
+          put("p_gate_id", JsonPrimitive(gateId))
+          put("p_pow_ts", JsonPrimitive(powTs))
+          put("p_pow_nonce", JsonPrimitive(powNonce))
+        },
       )
       val rows = json.decodeFromString<List<ProbeGateResult>>(raw)
       rows.firstOrNull() ?: ProbeGateResult(exists = false, lockedSeconds = 0)
@@ -469,15 +481,25 @@ class TransportClient(
     gateId: String,
     verifier: String,
     codeHash: String,
-    label: String?,
+    label: String? = null,
+    decoyVerifier: String? = null,
+    decoyCodeHash: String? = null,
   ): RoomInfo {
+    val (powTs, powNonce) = withContext(Dispatchers.Default) {
+      CryptoEngine.mineGatePow("claim_gate_and_join", gateId)
+    }
     val raw = rpcRaw(
       "claim_gate_and_join",
       buildJsonObject {
         put("p_gate_id", JsonPrimitive(gateId))
         put("p_verifier", JsonPrimitive(verifier))
         put("p_code_hash", JsonPrimitive(codeHash))
-        if (!label.isNullOrBlank()) put("p_label", JsonPrimitive(label))
+        if (!decoyVerifier.isNullOrEmpty() && !decoyCodeHash.isNullOrEmpty()) {
+          put("p_decoy_verifier", JsonPrimitive(decoyVerifier))
+          put("p_decoy_code_hash", JsonPrimitive(decoyCodeHash))
+        }
+        put("p_pow_ts", JsonPrimitive(powTs))
+        put("p_pow_nonce", JsonPrimitive(powNonce))
       },
     )
     val rows = json.decodeFromString<List<RoomInfo>>(raw)
@@ -488,15 +510,19 @@ class TransportClient(
     gateId: String,
     verifier: String,
     codeHash: String,
-    label: String?,
+    label: String? = null,
   ): RoomInfo {
+    val (powTs, powNonce) = withContext(Dispatchers.Default) {
+      CryptoEngine.mineGatePow("verify_gate_and_join", gateId)
+    }
     val raw = rpcRaw(
       "verify_gate_and_join",
       buildJsonObject {
         put("p_gate_id", JsonPrimitive(gateId))
         put("p_verifier", JsonPrimitive(verifier))
         put("p_code_hash", JsonPrimitive(codeHash))
-        if (!label.isNullOrBlank()) put("p_label", JsonPrimitive(label))
+        put("p_pow_ts", JsonPrimitive(powTs))
+        put("p_pow_nonce", JsonPrimitive(powNonce))
       },
     )
     val rows = json.decodeFromString<List<GateVerifyResult>>(raw)
@@ -507,7 +533,7 @@ class TransportClient(
     val roomId = row.id ?: throw IllegalStateException("Room handshake failed")
     return RoomInfo(
       id = roomId,
-      label = row.label ?: "untitled",
+      label = row.label ?: "sealed",
       genesisHash = row.genesisHash.orEmpty(),
       createdAt = row.createdAt.orEmpty(),
       height = row.height ?: 0L,

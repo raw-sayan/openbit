@@ -100,6 +100,8 @@ data class MainUiState(
   val notice: NoticeBanner? = null,
   val sending: Boolean = false,
   val paySheetInitialTab: String? = null,
+  val defaultTtlSeconds: Int? = 300,
+  val autoRekeyEvery: Int = 20,
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -131,9 +133,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private var expectedPrevHash: String? = null
   private var localBrokenAt: Long? = null
   private var forgedSigCount = 0
+  private var sentSinceRekey = 0
   private var rekeyInFlight = false
   private var pollJob: Job? = null
   private var ttlJob: Job? = null
+
+  companion object {
+    private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack")
+  }
 
   fun onDialDigit(d: String) {
     if (_uiState.value.connecting) return
@@ -202,8 +209,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private fun beginGateEntry(phrase: String, label: String, prefilledPin: String, nick: String) {
     if (_uiState.value.connecting) return
     val cleanPrefill = prefilledPin.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
-    if (cleanPrefill.isNotEmpty() && cleanPrefill.length !in 4..32) {
-      _uiState.update { it.copy(dialStatus = "Passcode must be 4-32 characters.") }
+    if (cleanPrefill.isNotEmpty() && (cleanPrefill.length !in 8..64 || cleanPrefill.toSet().size < 2)) {
+      _uiState.update { it.copy(dialStatus = "Passcode must be 8-64 characters (not all identical).") }
       return
     }
     val settings = _uiState.value.transportSettings
@@ -259,16 +266,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun submitGatePasscode(passcode: String, confirmPasscode: String = "") {
+  fun submitGatePasscode(passcode: String, confirmPasscode: String = "", decoyPasscode: String = "") {
     val prompt = _uiState.value.gatePrompt ?: return
     if (prompt.submitting) return
     val cleanPass = passcode.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
-    if (cleanPass.length !in 4..32) {
+    if (cleanPass.length !in 8..64 || cleanPass.toSet().size < 2) {
       _uiState.update {
-        it.copy(gatePrompt = prompt.copy(error = "Passcode must be 4-32 characters (case-sensitive)"))
+        it.copy(gatePrompt = prompt.copy(error = "Passcode must be 8-64 chars (case-sensitive, not all identical)"))
       }
       return
     }
+    var cleanDecoy = ""
     if (prompt.isNewChannel) {
       val cleanConfirm = confirmPasscode.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
       if (cleanPass != cleanConfirm) {
@@ -276,6 +284,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           it.copy(gatePrompt = prompt.copy(error = "Passcodes did not match — try again"))
         }
         return
+      }
+      val rawDecoy = decoyPasscode.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
+      if (rawDecoy.isNotEmpty()) {
+        if (rawDecoy.length !in 8..64 || rawDecoy.toSet().size < 2) {
+          _uiState.update {
+            it.copy(gatePrompt = prompt.copy(error = "Decoy passcode must be 8-64 chars (not all identical)"))
+          }
+          return
+        }
+        if (rawDecoy == cleanPass) {
+          _uiState.update {
+            it.copy(gatePrompt = prompt.copy(error = "Decoy passcode must differ from primary passcode"))
+          }
+          return
+        }
+        cleanDecoy = rawDecoy
       }
     }
 
@@ -292,6 +316,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         phrase = prompt.phrase,
         label = prompt.label,
         passcode = cleanPass,
+        decoyPasscode = cleanDecoy,
         nick = prompt.nick,
         isNewChannel = prompt.isNewChannel,
         gateSupported = prompt.gateSupported,
@@ -305,6 +330,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     phrase: String,
     label: String,
     passcode: String,
+    decoyPasscode: String = "",
     nick: String,
     isNewChannel: Boolean,
     gateSupported: Boolean,
@@ -314,14 +340,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       val creds = withContext(Dispatchers.Default) {
         CryptoEngine.computeGateCredentials(phrase, passcode)
       }
+      val decoyCreds = if (isNewChannel && decoyPasscode.isNotEmpty()) {
+        withContext(Dispatchers.Default) {
+          CryptoEngine.computeGateCredentials(phrase, decoyPasscode)
+        }
+      } else {
+        null
+      }
       val identity = withContext(Dispatchers.Default) {
         CryptoEngine.createIdentity()
       }
       val room = if (!gateSupported) {
-        client.joinRoom(creds.bundle.fingerprint, label)
+        client.joinRoom(creds.bundle.fingerprint, null)
       } else if (isNewChannel) {
         try {
-          client.claimGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, label)
+          client.claimGateAndJoin(
+            creds.gateId,
+            creds.verifier,
+            creds.bundle.fingerprint,
+            null,
+            decoyVerifier = decoyCreds?.verifier,
+            decoyCodeHash = decoyCreds?.bundle?.fingerprint,
+          )
         } catch (e: Exception) {
           if (Regex("already exists", RegexOption.IGNORE_CASE).containsMatchIn(e.message.orEmpty())) {
             if (fromDialog) {
@@ -336,13 +376,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
               }
               return
             }
-            client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, label)
+            client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, null)
           } else {
             throw e
           }
         }
       } else {
-        client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, label)
+        client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, null)
       }
 
       val alias = nick.trim().replace(Regex("[^\\w-]"), "").take(24)
@@ -358,6 +398,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       expectedPrevHash = room.genesisHash.ifEmpty { null }
       localBrokenAt = null
       forgedSigCount = 0
+      sentSinceRekey = 0
       rekeyInFlight = false
 
       val loadedNwc = withContext(Dispatchers.IO) {
@@ -376,7 +417,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           dialDigits = "",
           dialStatus = null,
           gatePrompt = null,
-          roomLabel = room.label,
+          roomLabel = label,
           fingerprint = creds.bundle.fingerprint,
           epoch = creds.bundle.epoch,
           alias = alias,
@@ -492,6 +533,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           graceKey = decoded.graceKey
           if (decoded.ratcheted) {
             session = active.copy(bundle = decoded.bundle)
+            sentSinceRekey = 0
           }
           for (b in decoded.blocks) {
             if (!b.sigValid) forgedSigCount += 1
@@ -583,10 +625,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(notice = NoticeBanner("Peers (${peers.size}): $summary")) }
       }
       "/verify" -> verifyChainIntegrity()
-      "/rekey" -> triggerRekey()
+      "/ttl" -> {
+        val arg = rest.trim().lowercase(Locale.US)
+        if (arg.isEmpty()) {
+          val cur = _uiState.value.defaultTtlSeconds
+          val txt = if (cur != null) "Default burn TTL: ${cur}s (/ttl <5s..24h|off>)" else "Default burn TTL: off"
+          _uiState.update { it.copy(notice = NoticeBanner(txt)) }
+        } else if (arg == "off" || arg == "0" || arg == "none") {
+          _uiState.update { it.copy(defaultTtlSeconds = null, notice = NoticeBanner("Default message auto-burn disabled")) }
+        } else {
+          val parsedTtl = BtcEngine.parseTtlSeconds(arg) ?: arg.toIntOrNull()?.coerceIn(5, 86400)
+          if (parsedTtl == null || parsedTtl < 5) {
+            _uiState.update { it.copy(notice = NoticeBanner("usage: /ttl <5s..24h|off>", true)) }
+          } else {
+            _uiState.update { it.copy(defaultTtlSeconds = parsedTtl, notice = NoticeBanner("Default burn TTL → ${parsedTtl}s")) }
+          }
+        }
+      }
+      "/rekey" -> {
+        val arg = rest.trim().lowercase(Locale.US)
+        if (arg.startsWith("auto")) {
+          val sub = arg.removePrefix("auto").trim()
+          if (sub.isEmpty()) {
+            val n = _uiState.value.autoRekeyEvery
+            _uiState.update { it.copy(notice = NoticeBanner(if (n > 0) "Auto-rekey: every $n messages" else "Auto-rekey: off")) }
+          } else if (sub == "off" || sub == "0") {
+            _uiState.update { it.copy(autoRekeyEvery = 0, notice = NoticeBanner("Auto-rekey disabled")) }
+          } else {
+            val n = sub.toIntOrNull()
+            if (n == null || n !in 1..1000) {
+              _uiState.update { it.copy(notice = NoticeBanner("usage: /rekey [auto <1..1000|off>]", true)) }
+            } else {
+              _uiState.update { it.copy(autoRekeyEvery = n, notice = NoticeBanner("Auto-rekey → every $n messages")) }
+            }
+          }
+        } else {
+          triggerRekey()
+        }
+      }
       "/help" -> {
         _uiState.update {
-          it.copy(notice = NoticeBanner("Commands: /pay /split /wallet /verifytx /poll /drop /vibe /event /code /location /paniccall /rekey /verify /lock"))
+          it.copy(notice = NoticeBanner("Commands: /pay /split /wallet /verifytx /ttl /drop /rekey /verify /lock /nuke"))
         }
       }
     }
@@ -596,6 +675,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val active = session ?: return
     if (_uiState.value.sending) return
     _uiState.update { it.copy(sending = true) }
+
+    val defaultTtl = _uiState.value.defaultTtlSeconds
+    val effectiveTtl = ttl ?: if (kind !in PERSISTENT_KINDS) defaultTtl else null
 
     viewModelScope.launch {
       try {
@@ -622,7 +704,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             clientSeq = clientSeq,
             clientNonce = pow.nonce,
             clientPow = pow.hash,
-            ttl = ttl,
+            ttl = effectiveTtl,
             epoch = if (active.bundle.epoch > 0) active.bundle.epoch else null,
             meta = meta,
           )
@@ -639,9 +721,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           blindedAlias = CryptoEngine.ephemeralBlockAlias(),
           ciphertext = sealed.ciphertext,
           iv = sealed.iv,
-          ttlSeconds = ttl,
+          ttlSeconds = effectiveTtl,
         )
         pullOnce()
+        _uiState.update { it.copy(sending = false) }
+        if (kind == "rekey") {
+          sentSinceRekey = 0
+        } else {
+          sentSinceRekey += 1
+          val rekeyThreshold = _uiState.value.autoRekeyEvery
+          if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
+            sentSinceRekey = 0
+            triggerRekey("auto")
+          }
+        }
       } catch (e: Exception) {
         _uiState.update { it.copy(notice = NoticeBanner("Rejected: ${e.message ?: "error"}", true)) }
       } finally {
@@ -667,7 +760,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun triggerRekey() {
+  fun triggerRekey(reason: String = "manual") {
     if (session == null || rekeyInFlight) return
     rekeyInFlight = true
     viewModelScope.launch {
@@ -682,7 +775,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           meta = buildJsonObject {
             put("nextEpoch", JsonPrimitive(nextEpoch))
             put("seed", JsonPrimitive(seed))
-            put("reason", JsonPrimitive("manual"))
+            put("reason", JsonPrimitive(reason))
           },
         )
       } finally {
@@ -962,6 +1055,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     expectedPrevHash = null
     localBrokenAt = null
     forgedSigCount = 0
+    sentSinceRekey = 0
     rekeyInFlight = false
     _uiState.update { st ->
       MainUiState(transportSettings = st.transportSettings)

@@ -31,18 +31,98 @@ function sha256(text) {
  * Create an isolated in-memory/file-backed blind ledger engine.
  * Exported for unit testing and standalone execution.
  */
-export function createBlindRelay({ dataFile = null } = {}) {
+export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimits = {} } = {}) {
+  const limits = {
+    probePerIpPerMin: rateLimits.probePerIpPerMin ?? 12,
+    probeGlobalPerMin: rateLimits.probeGlobalPerMin ?? 60,
+    createPerIpPerMin: rateLimits.createPerIpPerMin ?? 5,
+    createGlobalPerMin: rateLimits.createGlobalPerMin ?? 30,
+    verifyPerIpPerMin: rateLimits.verifyPerIpPerMin ?? 10,
+    rpcPerIpPerMin: rateLimits.rpcPerIpPerMin ?? 240,
+  };
+
   /** @type {Map<string, { id: string, code_hash: string, label: string, genesis_hash: string, created_at: string }>} */
   const rooms = new Map();
   /** @type {Map<string, Array<{ id: string, height: number, alias: string, kind: string, ciphertext: string, iv: string, prev_hash: string, hash: string, nonce: number, created_at: string, expires_at: number | null }>>} */
   const blocksByRoom = new Map();
-  /** @type {Map<string, { verifierHash: string, label: string, failCount: number, lockedUntilMs: number | null, createdAt: string }>} */
+  /** @type {Map<string, { verifierHash: string, decoyVerifierHash: string | null, failCount: number, lockCount: number, lockedUntilMs: number | null, createdAt: string }>} */
   const gates = new Map();
+  /** @type {Map<string, number[]>} */
+  const rateWindows = new Map();
+  /** @type {Map<string, number>} */
+  const powReplay = new Map();
 
   function rpcError(message, statusCode = 400) {
     const err = new Error(message);
     err.statusCode = statusCode;
     return err;
+  }
+
+  function consumeRateLimit(bucket, maxHits, windowMs = 60_000, nowMs = Date.now()) {
+    if (!Number.isFinite(maxHits) || maxHits <= 0) return;
+    const cutoff = nowMs - windowMs;
+    const arr = rateWindows.get(bucket) ?? [];
+    const fresh = arr.filter((t) => t > cutoff);
+    if (fresh.length >= maxHits) {
+      rateWindows.set(bucket, fresh);
+      throw rpcError("Rate limit exceeded — retry shortly", 429);
+    }
+    fresh.push(nowMs);
+    rateWindows.set(bucket, fresh);
+  }
+
+  function assertValidPow(op, targetId, powTs, powNonce, nowMs = Date.now()) {
+    if (powDifficulty <= 0) return;
+    const ts = Number(powTs);
+    const nonce = Number(powNonce);
+    if (!Number.isInteger(ts) || !Number.isInteger(nonce) || nonce < 0) {
+      throw rpcError("Valid client proof-of-work (p_pow_ts, p_pow_nonce) required", 400);
+    }
+    const nowSec = Math.floor(nowMs / 1000);
+    if (Math.abs(nowSec - ts) > 180) {
+      throw rpcError("Client proof-of-work expired", 400);
+    }
+    const cleanTarget = String(targetId ?? "").toLowerCase();
+    const digest = sha256(`openbit:pow:v1|${op}|${cleanTarget}|${ts}|${nonce}`);
+    if (!digest.startsWith("0".repeat(powDifficulty))) {
+      throw rpcError("Invalid client proof-of-work", 400);
+    }
+    for (const [k, exp] of powReplay.entries()) {
+      if (exp <= nowMs) powReplay.delete(k);
+    }
+    const replayKey = `${op}|${cleanTarget}|${ts}|${nonce}`;
+    if (powReplay.has(replayKey)) {
+      throw rpcError("Proof-of-work already redeemed", 429);
+    }
+    powReplay.set(replayKey, nowMs + 240_000);
+  }
+
+  function evictStaleRooms(nowMs = Date.now()) {
+    const staleCutoff = nowMs - 24 * 60 * 60 * 1000;
+    let evicted = 0;
+    for (const [fp, room] of rooms.entries()) {
+      const list = blocksByRoom.get(room.id) ?? [];
+      const hasLiveBlock = list.some(
+        (b) => b.ciphertext !== "__shredded__" && (b.expires_at === null || b.expires_at > nowMs),
+      );
+      const createdMs = Date.parse(room.created_at);
+      if (!hasLiveBlock && Number.isFinite(createdMs) && createdMs < staleCutoff) {
+        rooms.delete(fp);
+        blocksByRoom.delete(room.id);
+        evicted += 1;
+        if (rooms.size < MAX_ROOMS) break;
+      }
+    }
+    if (gates.size >= MAX_ROOMS) {
+      for (const [gid, g] of gates.entries()) {
+        const createdMs = Date.parse(g.createdAt);
+        if (Number.isFinite(createdMs) && createdMs < staleCutoff) {
+          gates.delete(gid);
+          if (gates.size < MAX_ROOMS) break;
+        }
+      }
+    }
+    return evicted;
   }
 
   function load() {
@@ -60,7 +140,11 @@ export function createBlindRelay({ dataFile = null } = {}) {
             UUID_RE.test(r.id) &&
             rooms.size < MAX_ROOMS
           ) {
-            rooms.set(r.code_hash.toLowerCase(), r);
+            rooms.set(r.code_hash.toLowerCase(), {
+              ...r,
+              code_hash: r.code_hash.toLowerCase(),
+              label: "sealed",
+            });
           }
         }
       }
@@ -90,8 +174,12 @@ export function createBlindRelay({ dataFile = null } = {}) {
           ) {
             gates.set(g.gate_id.toLowerCase(), {
               verifierHash: g.verifierHash.toLowerCase(),
-              label: typeof g.label === "string" ? g.label.slice(0, 40) : "untitled",
+              decoyVerifierHash:
+                typeof g.decoyVerifierHash === "string" && HEX64_RE.test(g.decoyVerifierHash)
+                  ? g.decoyVerifierHash.toLowerCase()
+                  : null,
               failCount: Number.isInteger(g.failCount) && g.failCount >= 0 ? g.failCount : 0,
+              lockCount: Number.isInteger(g.lockCount) && g.lockCount >= 0 ? g.lockCount : 0,
               lockedUntilMs:
                 typeof g.lockedUntilMs === "number" && Number.isFinite(g.lockedUntilMs)
                   ? g.lockedUntilMs
@@ -133,22 +221,19 @@ export function createBlindRelay({ dataFile = null } = {}) {
     return removed;
   }
 
-  function joinRoom({ p_code_hash, p_label }) {
-    if (typeof p_code_hash !== "string" || !HEX64_RE.test(p_code_hash)) {
-      throw new Error("invalid room fingerprint");
-    }
-    const fp = p_code_hash.toLowerCase();
+  function createOrLoadRoom(fp) {
     let room = rooms.get(fp);
     if (!room) {
       if (rooms.size >= MAX_ROOMS) {
-        throw new Error("relay room capacity reached");
+        evictStaleRooms();
       }
-      const cleanLabel =
-        typeof p_label === "string" && p_label.trim() ? p_label.trim().slice(0, 40) : "untitled";
+      if (rooms.size >= MAX_ROOMS) {
+        throw rpcError("relay room capacity reached", 429);
+      }
       room = {
         id: randomUUID(),
         code_hash: fp,
-        label: cleanLabel,
+        label: "sealed",
         genesis_hash: sha256(`genesis:${fp}`),
         created_at: new Date().toISOString(),
       };
@@ -169,11 +254,29 @@ export function createBlindRelay({ dataFile = null } = {}) {
     ];
   }
 
-  function probeGate({ p_gate_id }) {
+  function joinRoom({ p_code_hash, p_pow_ts, p_pow_nonce }, clientKey = "local") {
+    if (typeof p_code_hash !== "string" || !HEX64_RE.test(p_code_hash)) {
+      throw rpcError("invalid room fingerprint", 400);
+    }
+    const fp = p_code_hash.toLowerCase();
+    assertValidPow("join_room", fp, p_pow_ts, p_pow_nonce);
+    if (!rooms.has(fp)) {
+      consumeRateLimit(`create:ip:${clientKey}`, limits.createPerIpPerMin);
+      consumeRateLimit("create:global", limits.createGlobalPerMin);
+    }
+    return createOrLoadRoom(fp);
+  }
+
+  function probeGate({ p_gate_id, p_pow_ts, p_pow_nonce }, clientKey = "local") {
     if (typeof p_gate_id !== "string" || !HEX64_RE.test(p_gate_id)) {
       throw rpcError("invalid gate id", 400);
     }
-    const gate = gates.get(p_gate_id.toLowerCase());
+    const gateId = p_gate_id.toLowerCase();
+    consumeRateLimit(`probe:ip:${clientKey}`, limits.probePerIpPerMin);
+    consumeRateLimit("probe:global", limits.probeGlobalPerMin);
+    assertValidPow("probe_gate", gateId, p_pow_ts, p_pow_nonce);
+
+    const gate = gates.get(gateId);
     if (!gate) {
       return [{ exists: false, locked_seconds: 0 }];
     }
@@ -185,7 +288,18 @@ export function createBlindRelay({ dataFile = null } = {}) {
     return [{ exists: true, locked_seconds: lockedSeconds }];
   }
 
-  function claimGateAndJoin({ p_gate_id, p_verifier, p_code_hash, p_label }) {
+  function claimGateAndJoin(
+    {
+      p_gate_id,
+      p_verifier,
+      p_code_hash,
+      p_decoy_verifier = null,
+      p_decoy_code_hash = null,
+      p_pow_ts,
+      p_pow_nonce,
+    },
+    clientKey = "local",
+  ) {
     if (typeof p_gate_id !== "string" || !HEX64_RE.test(p_gate_id)) {
       throw rpcError("invalid gate id", 400);
     }
@@ -195,20 +309,48 @@ export function createBlindRelay({ dataFile = null } = {}) {
     if (typeof p_code_hash !== "string" || !HEX64_RE.test(p_code_hash)) {
       throw rpcError("invalid room fingerprint", 400);
     }
+    const hasDecoy = p_decoy_verifier !== null && p_decoy_verifier !== undefined;
+    if (hasDecoy) {
+      if (typeof p_decoy_verifier !== "string" || !HEX64_RE.test(p_decoy_verifier)) {
+        throw rpcError("invalid decoy gate verifier", 400);
+      }
+      if (typeof p_decoy_code_hash !== "string" || !HEX64_RE.test(p_decoy_code_hash)) {
+        throw rpcError("invalid decoy room fingerprint", 400);
+      }
+      if (p_decoy_verifier.toLowerCase() === p_verifier.toLowerCase()) {
+        throw rpcError("decoy passcode must differ from primary passcode", 400);
+      }
+      if (p_decoy_code_hash.toLowerCase() === p_code_hash.toLowerCase()) {
+        throw rpcError("decoy room fingerprint must differ from primary", 400);
+      }
+    }
+
     const gateId = p_gate_id.toLowerCase();
+    consumeRateLimit(`create:ip:${clientKey}`, limits.createPerIpPerMin);
+    consumeRateLimit("create:global", limits.createGlobalPerMin);
+    assertValidPow("claim_gate_and_join", gateId, p_pow_ts, p_pow_nonce);
+
     if (gates.has(gateId)) {
       throw rpcError("channel already exists — enter creator passcode", 409);
     }
     if (gates.size >= MAX_ROOMS) {
+      evictStaleRooms();
+    }
+    if (gates.size >= MAX_ROOMS) {
       throw rpcError("relay room capacity reached", 429);
     }
-    const cleanLabel =
-      typeof p_label === "string" && p_label.trim() ? p_label.trim().slice(0, 40) : "untitled";
-    const joined = joinRoom({ p_code_hash, p_label: cleanLabel });
+
+    const joined = createOrLoadRoom(p_code_hash.toLowerCase());
+    if (hasDecoy) {
+      createOrLoadRoom(p_decoy_code_hash.toLowerCase());
+    }
     gates.set(gateId, {
       verifierHash: sha256(`bitchain-gate:${p_verifier.toLowerCase()}`),
-      label: cleanLabel,
+      decoyVerifierHash: hasDecoy
+        ? sha256(`bitchain-gate:${p_decoy_verifier.toLowerCase()}`)
+        : null,
       failCount: 0,
+      lockCount: 0,
       lockedUntilMs: null,
       createdAt: new Date().toISOString(),
     });
@@ -216,7 +358,10 @@ export function createBlindRelay({ dataFile = null } = {}) {
     return joined;
   }
 
-  function verifyGateAndJoin({ p_gate_id, p_verifier, p_code_hash, p_label }) {
+  function verifyGateAndJoin(
+    { p_gate_id, p_verifier, p_code_hash, p_pow_ts, p_pow_nonce },
+    clientKey = "local",
+  ) {
     if (typeof p_gate_id !== "string" || !HEX64_RE.test(p_gate_id)) {
       throw rpcError("invalid gate id", 400);
     }
@@ -227,6 +372,9 @@ export function createBlindRelay({ dataFile = null } = {}) {
       throw rpcError("invalid room fingerprint", 400);
     }
     const gateId = p_gate_id.toLowerCase();
+    consumeRateLimit(`verify:ip:${clientKey}`, limits.verifyPerIpPerMin);
+    assertValidPow("verify_gate_and_join", gateId, p_pow_ts, p_pow_nonce);
+
     const gate = gates.get(gateId);
     if (!gate) {
       throw rpcError("channel not claimed yet", 404);
@@ -236,26 +384,30 @@ export function createBlindRelay({ dataFile = null } = {}) {
       const waitSec = Math.ceil((gate.lockedUntilMs - now) / 1000);
       throw rpcError(`Too many wrong passcodes — retry in ${waitSec}s`, 429);
     }
-    const candHash = sha256(`bitchain-gate:${p_verifier.toLowerCase()}`);
-    const match = timingSafeEqual(
-      Buffer.from(candHash, "hex"),
-      Buffer.from(gate.verifierHash, "hex"),
-    );
-    if (!match) {
+    const candBuf = Buffer.from(sha256(`bitchain-gate:${p_verifier.toLowerCase()}`), "hex");
+    const primaryMatch = timingSafeEqual(candBuf, Buffer.from(gate.verifierHash, "hex"));
+    const decoyMatch = gate.decoyVerifierHash
+      ? timingSafeEqual(candBuf, Buffer.from(gate.decoyVerifierHash, "hex"))
+      : false;
+    if (!primaryMatch && !decoyMatch) {
       gate.failCount = (gate.failCount || 0) + 1;
       if (gate.failCount % 5 === 0) {
-        gate.lockedUntilMs = now + 60_000;
+        gate.lockCount = (gate.lockCount || 0) + 1;
+        const lockSec = Math.min(60 * 2 ** (gate.lockCount - 1), 3600);
+        gate.lockedUntilMs = now + lockSec * 1000;
       }
       persist();
       if (gate.lockedUntilMs && gate.lockedUntilMs > now) {
-        throw rpcError("Wrong channel passcode — locked for 60s", 429);
+        const waitSec = Math.ceil((gate.lockedUntilMs - now) / 1000);
+        throw rpcError(`Wrong channel passcode — locked for ${waitSec}s`, 429);
       }
       throw rpcError("Wrong channel passcode — access denied", 403);
     }
     gate.failCount = 0;
+    gate.lockCount = 0;
     gate.lockedUntilMs = null;
     persist();
-    return joinRoom({ p_code_hash, p_label });
+    return createOrLoadRoom(p_code_hash.toLowerCase());
   }
 
   function fetchBlocks({ p_code_hash, p_after = 0 }) {
@@ -423,12 +575,14 @@ export function createBlindRelay({ dataFile = null } = {}) {
       chunks.push(chunk);
     }
     try {
+      const clientKey = req.socket?.remoteAddress || "unknown";
+      consumeRateLimit(`rpc:ip:${clientKey}`, limits.rpcPerIpPerMin);
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
       let out;
-      if (op === "join_room") out = joinRoom(body);
-      else if (op === "probe_gate") out = probeGate(body);
-      else if (op === "claim_gate_and_join") out = claimGateAndJoin(body);
-      else if (op === "verify_gate_and_join") out = verifyGateAndJoin(body);
+      if (op === "join_room") out = joinRoom(body, clientKey);
+      else if (op === "probe_gate") out = probeGate(body, clientKey);
+      else if (op === "claim_gate_and_join") out = claimGateAndJoin(body, clientKey);
+      else if (op === "verify_gate_and_join") out = verifyGateAndJoin(body, clientKey);
       else if (op === "fetch_blocks") out = fetchBlocks(body);
       else if (op === "commit_block") out = commitBlock(body);
       else if (op === "verify_chain") out = verifyChain(body);

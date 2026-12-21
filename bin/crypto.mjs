@@ -3,7 +3,7 @@
  * Wire-compatible with bitchain-android (CryptoEngine.kt).
  */
 
-import { webcrypto } from "node:crypto";
+import { createHash, webcrypto } from "node:crypto";
 
 const subtle = webcrypto.subtle;
 const enc = new TextEncoder();
@@ -103,23 +103,80 @@ export function normalizePhrase(phrase) {
 
 export function validateRoomPasscode(raw) {
   const clean = String(raw ?? "").replace(/^[\r\n]+|[\r\n]+$/g, "");
-  if (clean.length < 4 || clean.length > 32) {
-    throw new Error("Room passcode must be 4-32 characters (case-sensitive)");
+  if (clean.length < 8 || clean.length > 64) {
+    throw new Error("Room passcode must be 8-64 characters (case-sensitive)");
+  }
+  if (new Set(clean).size < 2) {
+    throw new Error("Room passcode cannot consist of a single repeated character");
   }
   return clean;
 }
 
 export async function computeGateId(phrase) {
-  return sha256Hex(`bitchain:gate:v1:${normalizePhrase(phrase)}`);
+  const normalized = normalizePhrase(phrase);
+  const base = await subtle.importKey(
+    "raw",
+    enc.encode(`openbit:gate:v2:${normalized}`),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const salt = await subtle.digest("SHA-256", enc.encode(`openbit:gate:v2:salt:${normalized}`));
+  const bits = await subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: 100_000, hash: "SHA-256" },
+    base,
+    256,
+  );
+  return toHex(bits);
 }
 
 export async function computeGateCredentials(phrase, passcode) {
   const cleanPass = validateRoomPasscode(passcode);
   const normalized = normalizePhrase(phrase);
-  const gateId = await computeGateId(normalized);
-  const bundle = await deriveRoomBundle(normalized, { pin: cleanPass, version: "v2" });
-  const verifier = await sha256Hex(`bitchain:gate:verify:${normalized}:${bundle.fingerprint}`);
-  return { gateId, verifier, bundle };
+  const [gateId, bundle] = await Promise.all([
+    computeGateId(normalized),
+    deriveRoomBundle(normalized, { pin: cleanPass, version: "v3" }),
+  ]);
+  return { gateId, verifier: bundle.gateVerifier, bundle };
+}
+
+export function mineGatePow(
+  op,
+  targetId,
+  { tsSec = Math.floor(Date.now() / 1000), difficulty = 4, startNonce } = {},
+) {
+  const cleanTarget = String(targetId ?? "").toLowerCase();
+  const prefix = "0".repeat(difficulty);
+  const baseNonce =
+    Number.isInteger(startNonce) && startNonce >= 0
+      ? startNonce
+      : webcrypto.getRandomValues(new Uint32Array(1))[0] & 0x3fffffff;
+  for (let i = 0; i < 5_000_000; i++) {
+    const nonce = baseNonce + i;
+    const hash = createHash("sha256")
+      .update(`openbit:pow:v1|${op}|${cleanTarget}|${tsSec}|${nonce}`)
+      .digest("hex");
+    if (hash.startsWith(prefix)) {
+      return { ts: tsSec, nonce, hash };
+    }
+  }
+  throw new Error("Failed to mine gate proof-of-work");
+}
+
+export function verifyGatePow(
+  op,
+  targetId,
+  tsSec,
+  nonce,
+  { difficulty = 4, maxSkewSec = 180, nowSec = Math.floor(Date.now() / 1000) } = {},
+) {
+  if (!Number.isInteger(tsSec) || !Number.isInteger(nonce) || nonce < 0) return false;
+  if (Math.abs(nowSec - tsSec) > maxSkewSec) return false;
+  const cleanTarget = String(targetId ?? "").toLowerCase();
+  const hash = createHash("sha256")
+    .update(`openbit:pow:v1|${op}|${cleanTarget}|${tsSec}|${nonce}`)
+    .digest("hex");
+  return hash.startsWith("0".repeat(difficulty));
 }
 
 function keyBytesFromSecret(secretKey) {
@@ -229,37 +286,45 @@ export async function deriveRoomBundle(phrase, { pin = "", version = "v2" } = {}
     return { version, fingerprint: fp, aesKey, tagKey, ratchetKey, epoch: 0 };
   }
 
+  const isV3 = version === "v3";
   const secretInput = pin ? `${normalized}::pin:${pin}` : normalized;
   const base = await subtle.importKey("raw", enc.encode(secretInput), "PBKDF2", false, [
     "deriveBits",
   ]);
   const salt = await subtle.digest(
     "SHA-256",
-    enc.encode(`bitchain::v2::salt::${normalized}::${pin.length}`),
+    enc.encode(
+      isV3
+        ? `openbit::v3::salt::${normalized}::${pin.length}`
+        : `bitchain::v2::salt::${normalized}::${pin.length}`,
+    ),
   );
   const masterBits = await subtle.deriveBits(
-    { name: "PBKDF2", salt, iterations: 310_000, hash: "SHA-256" },
+    { name: "PBKDF2", salt, iterations: isV3 ? 600_000 : 310_000, hash: "SHA-256" },
     base,
     256,
   );
   const master = await subtle.importKey("raw", masterBits, "HKDF", false, ["deriveBits"]);
+  const hkdfSalt = enc.encode(isV3 ? "openbit::hkdf::v3" : "bitchain::hkdf::v2");
   const expand = (info) =>
     subtle.deriveBits(
       {
         name: "HKDF",
         hash: "SHA-256",
-        salt: enc.encode("bitchain::hkdf::v2"),
+        salt: hkdfSalt,
         info: enc.encode(info),
       },
       master,
       256,
     );
 
-  const [authBits, cipherBits, tagBits, ratchetBits] = await Promise.all([
-    expand("bitchain:v2:auth"),
-    expand("bitchain:v2:cipher"),
-    expand("bitchain:v2:tag"),
-    expand("bitchain:v2:ratchet"),
+  const prefix = isV3 ? "openbit:v3" : "bitchain:v2";
+  const [authBits, cipherBits, tagBits, ratchetBits, gateVerifierBits] = await Promise.all([
+    expand(`${prefix}:auth`),
+    expand(`${prefix}:cipher`),
+    expand(`${prefix}:tag`),
+    expand(`${prefix}:ratchet`),
+    isV3 ? expand("openbit:v3:gate-verifier") : Promise.resolve(null),
   ]);
   const [aesKey, tagKey, ratchetKey] = await Promise.all([
     subtle.importKey("raw", cipherBits, { name: "AES-GCM", length: 256 }, false, [
@@ -269,11 +334,19 @@ export async function deriveRoomBundle(phrase, { pin = "", version = "v2" } = {}
     subtle.importKey("raw", tagBits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
     subtle.importKey("raw", ratchetBits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
   ]);
-  return { version, fingerprint: toHex(authBits), aesKey, tagKey, ratchetKey, epoch: 0 };
+  return {
+    version,
+    fingerprint: toHex(authBits),
+    aesKey,
+    tagKey,
+    ratchetKey,
+    epoch: 0,
+    ...(gateVerifierBits ? { gateVerifier: toHex(gateVerifierBits) } : {}),
+  };
 }
 
 export function epochAad(bundle) {
-  if (bundle.version !== "v2") {
+  if (bundle.version === "v1") {
     return bundle.epoch > 0 ? `v1:e${bundle.epoch}` : undefined;
   }
   return bundle.epoch === 0 ? bundle.fingerprint : `${bundle.fingerprint}:e${bundle.epoch}`;

@@ -125,25 +125,34 @@ class NwcCryptoTest {
     }
     assertEquals(4, badCount)
 
-    // Gate credentials match Node 22 vectors for dial 4982 + passcode "INDD"
+    // Gate credentials match Node 22 vectors for dial 4982 + passcode "INDD-4982"
     val phrase = CryptoEngine.dialCodeToPhrase("4982")
     assertEquals("epoch drift flint ember", phrase)
-    val creds = CryptoEngine.computeGateCredentials(phrase, "INDD")
-    assertEquals("bf0a6d2fa750a55d0e47b872b61952548692557710614b54f8b5bbcfa69806a0", creds.gateId)
-    assertEquals("52c5146be0f9c920561dac1dbef425d244411edf1ab8b5b842723f33fe9b46eb", creds.verifier)
-    assertEquals("9c91daa5d0af9299786805a82af98bc1d69effc21ca26e351677aee6ef352662", creds.bundle.fingerprint)
+    val creds = CryptoEngine.computeGateCredentials(phrase, "INDD-4982")
+    assertEquals("bd07f0915f174be445b04e4cdd815d4fea645e531f8f8b964b5b86de377f5e96", creds.gateId)
+    assertEquals("b63046c505e16e310aa6adcb896b1c662472c35cc0b15a97b70471507afb4a40", creds.verifier)
+    assertEquals("8f881434f107194483dc2ae30e88bed8b7ca8027f0cad255b52317e7a2f7d582", creds.bundle.fingerprint)
+    assertNotEquals(creds.verifier, creds.bundle.fingerprint)
 
-    val lowerCreds = CryptoEngine.computeGateCredentials(phrase, "indd")
+    val lowerCreds = CryptoEngine.computeGateCredentials(phrase, "indd-4982")
     assertNotEquals(creds.verifier, lowerCreds.verifier)
     assertNotEquals(creds.bundle.fingerprint, lowerCreds.bundle.fingerprint)
 
     var threwShort = false
     try {
-      CryptoEngine.computeGateCredentials(phrase, "ABC")
+      CryptoEngine.computeGateCredentials(phrase, "ABC1234")
     } catch (_: IllegalArgumentException) {
       threwShort = true
     }
     assertTrue(threwShort)
+
+    var threwRepeated = false
+    try {
+      CryptoEngine.computeGateCredentials(phrase, "aaaaaaaa")
+    } catch (_: IllegalArgumentException) {
+      threwRepeated = true
+    }
+    assertTrue(threwRepeated)
   }
 
   @Test
@@ -176,7 +185,7 @@ class NwcCryptoTest {
             reply(409, """{"error":"channel already exists — enter creator passcode"}""")
           } else {
             gates[gid] = ver
-            reply(200, """[{"id":"room-1","label":"dial-4982","genesis_hash":"g0","created_at":"2026-01-01T00:00:00Z","height":0}]""")
+            reply(200, """[{"id":"room-1","label":"sealed","genesis_hash":"g0","created_at":"2026-01-01T00:00:00Z","height":0}]""")
           }
         }
         "verify_gate_and_join" -> {
@@ -189,7 +198,7 @@ class NwcCryptoTest {
               """[{"verified":false,"error_msg":"Wrong channel passcode — access denied","locked_seconds":0,"id":null,"label":null,"genesis_hash":null,"created_at":null,"height":null}]""",
             )
           } else if (gates[gid] == ver) {
-            reply(200, """[{"id":"room-1","label":"dial-4982","genesis_hash":"g0","created_at":"2026-01-01T00:00:00Z","height":1}]""")
+            reply(200, """[{"id":"room-1","label":"sealed","genesis_hash":"g0","created_at":"2026-01-01T00:00:00Z","height":1}]""")
           } else {
             reply(403, """{"error":"Wrong channel passcode — access denied"}""")
           }
@@ -200,21 +209,21 @@ class NwcCryptoTest {
     server.start()
     try {
       val client = TransportClient(relayUrl = "http://127.0.0.1:${server.address.port}")
-      val creds = CryptoEngine.computeGateCredentials(CryptoEngine.dialCodeToPhrase("4982"), "INDD")
-      val wrong = CryptoEngine.computeGateCredentials(CryptoEngine.dialCodeToPhrase("4982"), "XXXX")
+      val creds = CryptoEngine.computeGateCredentials(CryptoEngine.dialCodeToPhrase("4982"), "INDD-4982")
+      val wrong = CryptoEngine.computeGateCredentials(CryptoEngine.dialCodeToPhrase("4982"), "XXXX-9999")
 
       val probe0 = client.probeGate(creds.gateId)
       assertEquals(false, probe0?.exists)
 
-      val claimed = client.claimGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, "dial-4982")
-      assertEquals("dial-4982", claimed.label)
+      val claimed = client.claimGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, null)
+      assertEquals("sealed", claimed.label)
 
       val probe1 = client.probeGate(creds.gateId)
       assertEquals(true, probe1?.exists)
 
       var duplicateBlocked = false
       try {
-        client.claimGateAndJoin(wrong.gateId, wrong.verifier, wrong.bundle.fingerprint, "dial-4982")
+        client.claimGateAndJoin(wrong.gateId, wrong.verifier, wrong.bundle.fingerprint, null)
       } catch (e: IllegalStateException) {
         duplicateBlocked = e.message.orEmpty().contains("already exists")
       }
@@ -222,13 +231,13 @@ class NwcCryptoTest {
 
       var wrongBlocked = false
       try {
-        client.verifyGateAndJoin(wrong.gateId, wrong.verifier, wrong.bundle.fingerprint, "dial-4982")
+        client.verifyGateAndJoin(wrong.gateId, wrong.verifier, wrong.bundle.fingerprint, null)
       } catch (e: IllegalStateException) {
         wrongBlocked = e.message.orEmpty().contains("Wrong channel passcode")
       }
       assertTrue(wrongBlocked)
 
-      val ok = client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, "dial-4982")
+      val ok = client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, null)
       assertEquals(1L, ok.height)
 
       // Legacy Supabase fallback returns null
@@ -237,7 +246,7 @@ class NwcCryptoTest {
       // Supabase verify_gate_and_join verified=false with null height/id throws gate error instead of SerializationException
       var supabaseWrongErr = ""
       try {
-        client.verifyGateAndJoin("e".repeat(64), wrong.verifier, wrong.bundle.fingerprint, "dial-4982")
+        client.verifyGateAndJoin("e".repeat(64), wrong.verifier, wrong.bundle.fingerprint, null)
       } catch (e: IllegalStateException) {
         supabaseWrongErr = e.message.orEmpty()
       }

@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
             onDisconnectNwc = vm::disconnectNwc,
             onPayWithNwc = vm::payBlockWithNwc,
             onVerifyChain = vm::verifyChainIntegrity,
-            onRekey = vm::triggerRekey,
+            onRekey = { vm.triggerRekey() },
             onPanicLock = vm::panicLock,
             onDismissNotice = vm::dismissNotice,
           )

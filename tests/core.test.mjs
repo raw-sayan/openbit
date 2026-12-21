@@ -17,6 +17,7 @@ import {
   ephemeralBlockAlias,
   epochAad,
   makeAlias,
+  mineGatePow,
   minePow,
   open,
   padPlaintext,
@@ -27,6 +28,7 @@ import {
   signEnvelope,
   unb64,
   verifyEnvelope,
+  verifyGatePow,
 } from "../bin/crypto.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -63,8 +65,33 @@ import {
   validateLightningBlockAmount,
   verifyTxOnMempool,
 } from "../bin/terminal-pay.mjs";
-import { createCliTransport, createSocksFetch, parseProxyUrl } from "../bin/transport.mjs";
+import {
+  createCliTransport,
+  createSocksFetch,
+  detectTorProxy,
+  isLoopbackEndpoint,
+  parseProxyUrl,
+  probeSocks5Port,
+  resolveTorTransport,
+} from "../bin/transport.mjs";
 import { createBlindRelay } from "../relay/server.mjs";
+
+async function withIsolatedCliEnv(fn) {
+  const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-test-cfg-"));
+  const env = {
+    ...process.env,
+    OPENBIT_CONFIG_DIR: cfgDir,
+    OPENBIT_PROXY: "",
+    BITCHAIN_PROXY: "",
+    OPENBIT_RELAY: "",
+    BITCHAIN_RELAY: "",
+  };
+  try {
+    return await fn(env);
+  } finally {
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+  }
+}
 
 function makeBech32String(hrp, dataWords) {
   const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -473,10 +500,17 @@ test("terminal /pay UI helpers: commands, interactive amounts, anti-address-swap
 test("zero-dependency blind relay handles rooms, blocks, verification, and TTL shredding", async () => {
   const relay = createBlindRelay({ dataFile: null });
   const fp = "a".repeat(64);
+  const joinPow = mineGatePow("join_room", fp);
   assert.throws(() => relay.joinRoom({ p_code_hash: "not-hex", p_label: "x" }));
+  assert.throws(() => relay.joinRoom({ p_code_hash: fp, p_label: "stealth-ops" }));
 
-  const joined = relay.joinRoom({ p_code_hash: fp, p_label: "stealth-ops" });
-  assert.equal(joined[0]?.label, "stealth-ops");
+  const joined = relay.joinRoom({
+    p_code_hash: fp,
+    p_label: "stealth-ops",
+    p_pow_ts: joinPow.ts,
+    p_pow_nonce: joinPow.nonce,
+  });
+  assert.equal(joined[0]?.label, "sealed");
   assert.equal(joined[0]?.height, 0);
 
   relay.commitBlock({
@@ -518,9 +552,16 @@ test("zero-dependency blind relay handles rooms, blocks, verification, and TTL s
 
     const transport = createCliTransport({ relayUrl });
     assert.equal(transport.mode, "relay");
-    const j = await transport.rpc("join_room", { p_code_hash: "b".repeat(64), p_label: "r2" });
+    const fp2 = "b".repeat(64);
+    const pow2 = mineGatePow("join_room", fp2);
+    const j = await transport.rpc("join_room", {
+      p_code_hash: fp2,
+      p_label: "r2",
+      p_pow_ts: pow2.ts,
+      p_pow_nonce: pow2.nonce,
+    });
     assert.equal(j.error, null);
-    assert.equal(j.data[0]?.label, "r2");
+    assert.equal(j.data[0]?.label, "sealed");
 
     const bad = await transport.rpc("unknown_op", {});
     assert.ok(bad.error);
@@ -535,7 +576,14 @@ test("relay shred leaves zero ciphertext in JSON snapshot and verifyChain passes
   try {
     const relay = createBlindRelay({ dataFile });
     const fp = "a".repeat(64);
-    relay.joinRoom({ p_code_hash: fp, p_label: "shred-audit" });
+    const pow = mineGatePow("join_room", fp);
+    relay.joinRoom({
+      p_code_hash: fp,
+      p_label: "shred-audit",
+      p_pow_ts: pow.ts,
+      p_pow_nonce: pow.nonce,
+    });
+    assert.equal(fs.readFileSync(dataFile, "utf8").includes("shred-audit"), false);
     const secretCiphertext = "SUPER_SECRET_CIPHERTEXT_MUST_BE_ERASED";
     relay.commitBlock({
       p_code_hash: fp,
@@ -638,12 +686,16 @@ test("SOCKS5h Tor transport resolves hostnames remotely (ATYP=0x03) and decodes 
     const transport = createCliTransport({ relayUrl: onionRelay, proxyUrl });
     assert.equal(transport.mode, "relay+tor");
 
+    const fpC = "c".repeat(64);
+    const powC = mineGatePow("join_room", fpC);
     const res = await transport.rpc("join_room", {
-      p_code_hash: "c".repeat(64),
+      p_code_hash: fpC,
       p_label: "onion-room",
+      p_pow_ts: powC.ts,
+      p_pow_nonce: powC.nonce,
     });
     assert.equal(res.error, null);
-    assert.equal(res.data[0]?.label, "onion-room");
+    assert.equal(res.data[0]?.label, "sealed");
 
     assert.equal(capturedTargets.length, 1);
     assert.equal(capturedTargets[0]?.atyp, 0x03);
@@ -682,13 +734,16 @@ test("openbit CLI --help and terminal-only direct dial (no -c required) with TTL
   assert.doesNotMatch(help.stdout, /--web|Web \+ Phone QR/);
 
   const relay = createBlindRelay({ dataFile: null });
-  const creds = await computeGateCredentials("apex comet halo galaxy", "INDD");
+  const creds = await computeGateCredentials("apex comet halo galaxy", "INDD-4829");
   const bundle = creds.bundle;
+  const claimPow = mineGatePow("claim_gate_and_join", creds.gateId);
   relay.claimGateAndJoin({
     p_gate_id: creds.gateId,
     p_verifier: creds.verifier,
     p_code_hash: bundle.fingerprint,
     p_label: "dial-4829",
+    p_pow_ts: claimPow.ts,
+    p_pow_nonce: claimPow.nonce,
   });
   const senderId = await createIdentity();
   const seq = "seqdrop01";
@@ -733,33 +788,36 @@ test("openbit CLI --help and terminal-only direct dial (no -c required) with TTL
   try {
     const addr = server.address();
     assert.ok(addr && typeof addr === "object");
-    const run = await new Promise((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        [
-          cliPath,
-          "4829",
-          "--relay",
-          `http://127.0.0.1:${addr.port}`,
-          "--pass",
-          "INDD",
-          "--nick",
-          "bob",
-        ],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
-      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
-      child.on("error", reject);
-      const killTimer = setTimeout(() => child.kill("SIGTERM"), 15_000);
-      child.on("exit", (code) => {
-        clearTimeout(killTimer);
-        resolve({ status: code, stdout, stderr });
-      });
-      child.stdin.end("/verify\n/quit\n");
-    });
+    const run = await withIsolatedCliEnv(
+      (cliEnv) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              cliPath,
+              "4829",
+              "--relay",
+              `http://127.0.0.1:${addr.port}`,
+              "--pass",
+              "INDD-4829",
+              "--nick",
+              "bob",
+            ],
+            { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const killTimer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(killTimer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end("/verify\n/quit\n");
+        }),
+    );
     assert.equal(run.status, 0, `CLI stderr: ${run.stderr}`);
     assert.match(run.stdout, /burned locally \(TTL expired\)/);
     assert.doesNotMatch(run.stdout, /burn-after-reading/);
@@ -769,47 +827,73 @@ test("openbit CLI --help and terminal-only direct dial (no -c required) with TTL
   }
 });
 
-test("computeGateCredentials enforces case sensitivity and 4-32 char bounds", async () => {
-  await assert.rejects(() => computeGateCredentials("amber beacon", "ABC"));
-  await assert.rejects(() => computeGateCredentials("amber beacon", "a".repeat(33)));
+test("computeGateCredentials enforces case sensitivity and hardened 8-64 char bounds", async () => {
+  await assert.rejects(() => computeGateCredentials("amber beacon", "ABC1234"));
+  await assert.rejects(() => computeGateCredentials("amber beacon", "aaaaaaaa"));
+  await assert.rejects(() => computeGateCredentials("amber beacon", "a".repeat(65)));
 
-  const cUpper = await computeGateCredentials("4982", "INDD");
-  const cUpper2 = await computeGateCredentials("4982", "INDD\n");
-  const cLower = await computeGateCredentials("4982", "indd");
+  const cUpper = await computeGateCredentials("4982", "INDD-4982");
+  const cUpper2 = await computeGateCredentials("4982", "INDD-4982\n");
+  const cLower = await computeGateCredentials("4982", "indd-4982");
 
   assert.equal(cUpper.gateId, await computeGateId("4982"));
   assert.equal(cUpper.verifier, cUpper2.verifier);
   assert.equal(cUpper.bundle.fingerprint, cUpper2.bundle.fingerprint);
+  assert.notEqual(cUpper.verifier, cUpper.bundle.fingerprint);
   assert.notEqual(cUpper.verifier, cLower.verifier);
   assert.notEqual(cUpper.bundle.fingerprint, cLower.bundle.fingerprint);
 });
 
-test("relay passcode gate enforces creator claim, rejects wrong passcodes, rate-limits 5 fails, and persists", async () => {
+test("relay passcode gate enforces creator claim, PoW, opaque labels, rate-limits 5 fails, and persists", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitchain-gate-relay-"));
   const dataFile = path.join(tmpDir, "relay.json");
   try {
-    const relay = createBlindRelay({ dataFile });
+    const relay = createBlindRelay({
+      dataFile,
+      rateLimits: { probePerIpPerMin: 30, verifyPerIpPerMin: 30 },
+    });
     const phrase = (await dialCodeToPhrase("4982")).phrase;
-    const creator = await computeGateCredentials(phrase, "INDD");
-    const wrong = await computeGateCredentials(phrase, "XXXX");
+    const creator = await computeGateCredentials(phrase, "INDD-4982");
+    const wrong = await computeGateCredentials(phrase, "XXXX-9999");
 
-    assert.deepEqual(relay.probeGate({ p_gate_id: creator.gateId }), [
-      { exists: false, locked_seconds: 0 },
-    ]);
+    // Probe without PoW is rejected
+    assert.throws(() => relay.probeGate({ p_gate_id: creator.gateId }), /proof-of-work/);
 
+    const probe0Pow = mineGatePow("probe_gate", creator.gateId);
+    assert.deepEqual(
+      relay.probeGate({
+        p_gate_id: creator.gateId,
+        p_pow_ts: probe0Pow.ts,
+        p_pow_nonce: probe0Pow.nonce,
+      }),
+      [{ exists: false, locked_seconds: 0 }],
+    );
+
+    const claimPow = mineGatePow("claim_gate_and_join", creator.gateId);
     const claimed = relay.claimGateAndJoin({
       p_gate_id: creator.gateId,
       p_verifier: creator.verifier,
       p_code_hash: creator.bundle.fingerprint,
       p_label: "dial-4982",
+      p_pow_ts: claimPow.ts,
+      p_pow_nonce: claimPow.nonce,
     });
-    assert.equal(claimed[0]?.label, "dial-4982");
+    // Server must NOT store or return readable label
+    assert.equal(claimed[0]?.label, "sealed");
+    assert.equal(fs.readFileSync(dataFile, "utf8").includes("dial-4982"), false);
 
-    assert.deepEqual(relay.probeGate({ p_gate_id: creator.gateId }), [
-      { exists: true, locked_seconds: 0 },
-    ]);
+    const probe1Pow = mineGatePow("probe_gate", creator.gateId);
+    assert.deepEqual(
+      relay.probeGate({
+        p_gate_id: creator.gateId,
+        p_pow_ts: probe1Pow.ts,
+        p_pow_nonce: probe1Pow.nonce,
+      }),
+      [{ exists: true, locked_seconds: 0 }],
+    );
 
     // Duplicate claim rejected (409)
+    const dupPow = mineGatePow("claim_gate_and_join", wrong.gateId);
     assert.throws(
       () =>
         relay.claimGateAndJoin({
@@ -817,133 +901,177 @@ test("relay passcode gate enforces creator claim, rejects wrong passcodes, rate-
           p_verifier: wrong.verifier,
           p_code_hash: wrong.bundle.fingerprint,
           p_label: "dial-4982",
+          p_pow_ts: dupPow.ts,
+          p_pow_nonce: dupPow.nonce,
         }),
       /channel already exists/,
     );
 
     // 4 wrong attempts -> access denied; 5th -> locked for 60s
     for (let i = 1; i <= 4; i++) {
+      const vPow = mineGatePow("verify_gate_and_join", wrong.gateId);
       assert.throws(
         () =>
           relay.verifyGateAndJoin({
             p_gate_id: wrong.gateId,
             p_verifier: wrong.verifier,
             p_code_hash: wrong.bundle.fingerprint,
-            p_label: "dial-4982",
+            p_pow_ts: vPow.ts,
+            p_pow_nonce: vPow.nonce,
           }),
         /Wrong channel passcode/,
       );
     }
+    const v5Pow = mineGatePow("verify_gate_and_join", wrong.gateId);
     assert.throws(
       () =>
         relay.verifyGateAndJoin({
           p_gate_id: wrong.gateId,
           p_verifier: wrong.verifier,
           p_code_hash: wrong.bundle.fingerprint,
-          p_label: "dial-4982",
+          p_pow_ts: v5Pow.ts,
+          p_pow_nonce: v5Pow.nonce,
         }),
       /locked for 60s/,
     );
 
-    const probeLocked = relay.probeGate({ p_gate_id: creator.gateId });
+    const probeLockedPow = mineGatePow("probe_gate", creator.gateId);
+    const probeLocked = relay.probeGate({
+      p_gate_id: creator.gateId,
+      p_pow_ts: probeLockedPow.ts,
+      p_pow_nonce: probeLockedPow.nonce,
+    });
     assert.equal(probeLocked[0]?.exists, true);
     assert.ok((probeLocked[0]?.locked_seconds ?? 0) > 0);
 
     // Even correct passcode must wait during 60s cooldown
+    const vCooldownPow = mineGatePow("verify_gate_and_join", creator.gateId);
     assert.throws(
       () =>
         relay.verifyGateAndJoin({
           p_gate_id: creator.gateId,
           p_verifier: creator.verifier,
           p_code_hash: creator.bundle.fingerprint,
-          p_label: "dial-4982",
+          p_pow_ts: vCooldownPow.ts,
+          p_pow_nonce: vCooldownPow.nonce,
         }),
       /Too many wrong passcodes/,
     );
 
     // Reload from JSON snapshot preserves gate lock
     const reloaded = createBlindRelay({ dataFile });
-    assert.equal(reloaded.probeGate({ p_gate_id: creator.gateId })[0]?.exists, true);
+    const pReloadPow = mineGatePow("probe_gate", creator.gateId);
+    assert.equal(
+      reloaded.probeGate({
+        p_gate_id: creator.gateId,
+        p_pow_ts: pReloadPow.ts,
+        p_pow_nonce: pReloadPow.nonce,
+      })[0]?.exists,
+      true,
+    );
+    const vReloadPow = mineGatePow("verify_gate_and_join", creator.gateId);
     assert.throws(
       () =>
         reloaded.verifyGateAndJoin({
           p_gate_id: creator.gateId,
           p_verifier: creator.verifier,
           p_code_hash: creator.bundle.fingerprint,
-          p_label: "dial-4982",
+          p_pow_ts: vReloadPow.ts,
+          p_pow_nonce: vReloadPow.nonce,
         }),
       /Too many wrong passcodes/,
     );
 
     // Fresh relay allows exact creator passcode and resets failCount
     const relay2 = createBlindRelay({ dataFile: null });
+    const c2Pow = mineGatePow("claim_gate_and_join", creator.gateId);
     relay2.claimGateAndJoin({
       p_gate_id: creator.gateId,
       p_verifier: creator.verifier,
       p_code_hash: creator.bundle.fingerprint,
-      p_label: "dial-4982",
+      p_pow_ts: c2Pow.ts,
+      p_pow_nonce: c2Pow.nonce,
     });
+    const w2Pow = mineGatePow("verify_gate_and_join", wrong.gateId);
     assert.throws(
       () =>
         relay2.verifyGateAndJoin({
           p_gate_id: wrong.gateId,
           p_verifier: wrong.verifier,
           p_code_hash: wrong.bundle.fingerprint,
+          p_pow_ts: w2Pow.ts,
+          p_pow_nonce: w2Pow.nonce,
         }),
       /Wrong channel passcode/,
     );
+    const okPow = mineGatePow("verify_gate_and_join", creator.gateId);
     const verified = relay2.verifyGateAndJoin({
       p_gate_id: creator.gateId,
       p_verifier: creator.verifier,
       p_code_hash: creator.bundle.fingerprint,
+      p_pow_ts: okPow.ts,
+      p_pow_nonce: okPow.nonce,
     });
-    assert.equal(verified[0]?.label, "dial-4982");
+    assert.equal(verified[0]?.label, "sealed");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("CLI end-to-end: openbit 4982 prompts creator passcode, rejects XXXX, unlocks with INDD", async () => {
+test("CLI end-to-end: openbit 4982 prompts creator passcode, rejects XXXX-9999, unlocks with INDD-4982", async () => {
   const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
   const relay = createBlindRelay({ dataFile: null });
   const server = http.createServer((req, res) => void relay.handleHttp(req, res));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 
-  const runCli = (stdinText) =>
-    new Promise((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        [cliPath, "4982", "--relay", `http://127.0.0.1:${server.address().port}`, "--nick", "peer"],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
-      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
-      child.on("error", reject);
-      const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
-      child.on("exit", (code) => {
-        clearTimeout(timer);
-        resolve({ status: code, stdout, stderr });
-      });
-      child.stdin.end(stdinText);
-    });
-
   try {
-    // Creator A: mismatch first, then sets INDD + confirms INDD, runs /verify and /quit
-    const aliceRun = await runCli("INDD\nNOPE\nINDD\nINDD\nhello-from-alice\n/verify\n/quit\n");
-    assert.equal(aliceRun.status, 0, `Alice stderr: ${aliceRun.stderr}`);
-    assert.match(aliceRun.stdout, /set creator passcode/i);
-    assert.match(aliceRun.stdout, /Passcodes did not match/);
-    assert.match(aliceRun.stdout, /chain intact/);
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const runCli = (stdinText) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              cliPath,
+              "4982",
+              "--relay",
+              `http://127.0.0.1:${server.address().port}`,
+              "--nick",
+              "peer",
+            ],
+            { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end(stdinText);
+        });
 
-    // Joiner B: enters wrong passcode XXXX first, rejected, retries INDD, sees Alice's message
-    const bobRun = await runCli("XXXX\nINDD\n/verify\n/quit\n");
-    assert.equal(bobRun.status, 0, `Bob stderr: ${bobRun.stderr}`);
-    assert.match(bobRun.stdout, /locked — enter passcode/i);
-    assert.match(bobRun.stdout, /Wrong channel passcode/);
-    assert.match(bobRun.stdout, /hello-from-alice/);
-    assert.match(bobRun.stdout, /chain intact/);
+      // Creator A: mismatch first, then sets INDD-4982 + confirms INDD-4982, runs /verify and /quit
+      const aliceRun = await runCli(
+        "INDD-4982\nNOPE-4982\nINDD-4982\nINDD-4982\nhello-from-alice\n/verify\n/quit\n",
+      );
+      assert.equal(aliceRun.status, 0, `Alice stderr: ${aliceRun.stderr}`);
+      assert.match(aliceRun.stdout, /set creator passcode/i);
+      assert.match(aliceRun.stdout, /Passcodes did not match/);
+      assert.match(aliceRun.stdout, /\(burn 300s\)/);
+      assert.match(aliceRun.stdout, /chain intact/);
+      assert.ok(aliceRun.stdout.includes("\x1b[2J\x1b[3J\x1b[H"));
+
+      // Joiner B: enters wrong passcode XXXX-9999 first, rejected, retries INDD-4982, sees Alice's message
+      const bobRun = await runCli("XXXX-9999\nINDD-4982\n/verify\n/quit\n");
+      assert.equal(bobRun.status, 0, `Bob stderr: ${bobRun.stderr}`);
+      assert.match(bobRun.stdout, /Room #dial-4982 locked — enter passcode/i);
+      assert.match(bobRun.stdout, /Wrong channel passcode/);
+      assert.match(bobRun.stdout, /hello-from-alice/);
+      assert.match(bobRun.stdout, /chain intact/);
+    });
   } finally {
     await new Promise((resolve) => server.close(() => resolve()));
   }
@@ -1046,7 +1174,12 @@ test("NWC BIP-340 Schnorr vectors, NIP-04, parseNwcUri, and encrypted wallet.enc
     await saveNwcVault(parsed, { vaultDir: tmpVault });
     const rawEnc = fs.readFileSync(path.join(tmpVault, "wallet.enc"), "utf8");
     assert.equal(rawEnc.includes(privA), false);
-    assert.equal(fs.statSync(path.join(tmpVault, "wallet.enc")).mode & 0o777, 0o600);
+    const walletMode = fs.statSync(path.join(tmpVault, "wallet.enc")).mode & 0o777;
+    if (process.platform === "win32") {
+      assert.equal(walletMode & 0o111, 0);
+    } else {
+      assert.equal(walletMode, 0o600);
+    }
 
     const loaded = await loadNwcVault({ vaultDir: tmpVault });
     assert.equal(loaded.exists, true);
@@ -1302,31 +1435,258 @@ test("CLI exits cleanly when piped stdin reaches EOF right after passcode entry"
   const server = http.createServer((req, res) => void relay.handleHttp(req, res));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
-    const run = await new Promise((resolve, reject) => {
-      const child = spawn(
-        process.execPath,
-        [cliPath, "4982", "--relay", `http://127.0.0.1:${server.address().port}`],
-        { stdio: ["pipe", "pipe", "pipe"] },
-      );
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
-      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
-      child.on("error", reject);
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        reject(new Error("CLI hung after piped EOF"));
-      }, 6000);
-      child.on("exit", (code) => {
-        clearTimeout(timer);
-        resolve({ status: code, stdout, stderr });
-      });
-      child.stdin.end("INDD\nINDD\n");
-    });
+    const run = await withIsolatedCliEnv(
+      (cliEnv) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [cliPath, "4982", "--relay", `http://127.0.0.1:${server.address().port}`],
+            { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error("CLI hung after piped EOF"));
+          }, 6000);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end("INDD-4982\nINDD-4982\n");
+        }),
+    );
     assert.equal(run.status, 0, `CLI stderr: ${run.stderr}`);
     assert.match(run.stdout, /dial-4982/);
-    assert.match(run.stdout, /AES-256-GCM/);
+    assert.match(run.stdout, /end-to-end encrypted/);
   } finally {
     await new Promise((resolve) => server.close(() => resolve()));
   }
+});
+
+test("relay anti-flood rate-limits probe_gate and room creation and blocks PoW replay", () => {
+  const relay = createBlindRelay({
+    dataFile: null,
+    rateLimits: { probePerIpPerMin: 2, createPerIpPerMin: 2 },
+  });
+  const gid = "d".repeat(64);
+  const p1 = mineGatePow("probe_gate", gid);
+  assert.equal(verifyGatePow("probe_gate", gid, p1.ts, p1.nonce), true);
+  assert.equal(verifyGatePow("probe_gate", gid, p1.ts, p1.nonce, { nowSec: p1.ts + 500 }), false);
+
+  relay.probeGate({ p_gate_id: gid, p_pow_ts: p1.ts, p_pow_nonce: p1.nonce });
+  // Replaying same PoW is rejected
+  assert.throws(
+    () => relay.probeGate({ p_gate_id: gid, p_pow_ts: p1.ts, p_pow_nonce: p1.nonce }),
+    /already redeemed/,
+  );
+
+  // 3rd probe in same window hits rate limit
+  const p3 = mineGatePow("probe_gate", gid);
+  assert.throws(
+    () => relay.probeGate({ p_gate_id: gid, p_pow_ts: p3.ts, p_pow_nonce: p3.nonce }),
+    /Rate limit exceeded/,
+  );
+
+  // Room creation rate limit
+  const fp1 = "1".repeat(64);
+  const fp2 = "2".repeat(64);
+  const fp3 = "3".repeat(64);
+  const j1 = mineGatePow("join_room", fp1);
+  const j2 = mineGatePow("join_room", fp2);
+  const j3 = mineGatePow("join_room", fp3);
+  relay.joinRoom({ p_code_hash: fp1, p_pow_ts: j1.ts, p_pow_nonce: j1.nonce });
+  relay.joinRoom({ p_code_hash: fp2, p_pow_ts: j2.ts, p_pow_nonce: j2.nonce });
+  assert.throws(
+    () => relay.joinRoom({ p_code_hash: fp3, p_pow_ts: j3.ts, p_pow_nonce: j3.nonce }),
+    /Rate limit exceeded/,
+  );
+});
+
+test("Tor auto-detection, fail-closed --tor/.onion, and direct-fallback prompt", async () => {
+  assert.equal(isLoopbackEndpoint("http://127.0.0.1:8787"), true);
+  assert.equal(isLoopbackEndpoint("http://localhost:8787"), true);
+  assert.equal(isLoopbackEndpoint("https://example.supabase.co"), false);
+
+  const mockSocks = net.createServer((sock) => {
+    sock.once("data", () => {
+      sock.write(Buffer.from([0x05, 0x00]));
+    });
+  });
+  await new Promise((resolve) => mockSocks.listen(0, "127.0.0.1", resolve));
+  const sockPort = mockSocks.address().port;
+
+  try {
+    assert.equal(await probeSocks5Port("127.0.0.1", sockPort), true);
+    const detected = await detectTorProxy({ ports: [sockPort] });
+    assert.equal(detected, `socks5h://127.0.0.1:${sockPort}`);
+
+    // Explicit --tor fails closed when Tor is absent
+    await assert.rejects(
+      () =>
+        resolveTorTransport({
+          explicitTor: true,
+          detectProxy: async () => null,
+          startTor: async () => null,
+        }),
+      /fail-closed/,
+    );
+
+    // .onion relay fails closed when Tor is absent
+    await assert.rejects(
+      () =>
+        resolveTorTransport({
+          relayUrl: "http://abc123.onion:8787",
+          detectProxy: async () => null,
+          startTor: async () => null,
+        }),
+      /fail-closed/,
+    );
+
+    // TTY prompt declining direct fallback aborts safely only when requirePrompt is enabled
+    await assert.rejects(
+      () =>
+        resolveTorTransport({
+          relayUrl: "https://remote.example",
+          isTTY: true,
+          requirePrompt: true,
+          detectProxy: async () => null,
+          startTor: async () => null,
+          promptDirect: async () => false,
+        }),
+      /direct fallback was declined/,
+    );
+
+    // Default UX: smooth non-blocking fallback when Tor isn't installed and --tor wasn't forced
+    const smoothFallback = await resolveTorTransport({
+      relayUrl: "https://remote.example",
+      isTTY: true,
+      detectProxy: async () => null,
+      startTor: async () => null,
+    });
+    assert.equal(smoothFallback.proxyUrl, "");
+    assert.equal(smoothFallback.directFallback, true);
+
+    // Auto-detects running SOCKS5 proxy
+    const autoRes = await resolveTorTransport({
+      relayUrl: "https://remote.example",
+      detectProxy: async () => detected,
+      startTor: async () => null,
+    });
+    assert.equal(autoRes.proxyUrl, detected);
+    assert.equal(autoRes.directFallback, false);
+
+    // CLI --tor with unreachable proxy fails closed with non-zero exit
+    const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+    const torFail = spawnSync(
+      process.execPath,
+      [cliPath, "4982", "--proxy", "socks5h://127.0.0.1:1", "--pass", "INDD-4982"],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(torFail.status, 0);
+    assert.match(torFail.stderr, /fail-closed/i);
+  } finally {
+    await new Promise((resolve) => mockSocks.close(() => resolve()));
+  }
+});
+
+test("Klein-loop decoy passcode, /ttl auto-burn, auto-/rekey, and /lock scrollback wipe", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const relay = createBlindRelay({ dataFile: null });
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  try {
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const runCli = (args, stdinText) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [cliPath, "7331", "--relay", `http://127.0.0.1:${server.address().port}`, ...args],
+            { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end(stdinText);
+        });
+
+      // Creator sets primary passcode + optional decoy passcode, tests /ttl and --rekey-every 2, then /lock
+      const creatorRun = await runCli(
+        [
+          "--pass",
+          "REAL-PASS-7331",
+          "--decoy-pass",
+          "DECOY-PASS-7331",
+          "--rekey-every",
+          "2",
+          "--nick",
+          "alice",
+        ],
+        "real-secret-one\n/ttl\n/ttl 45s\nreal-secret-two\n/lock\n",
+      );
+      assert.equal(creatorRun.status, 0, `Creator stderr: ${creatorRun.stderr}`);
+      assert.match(creatorRun.stdout, /Auto-delete timer:.*300s/);
+      assert.match(creatorRun.stdout, /Auto-delete timer set → 45s/);
+      assert.match(creatorRun.stdout, /\(burn 45s\)/);
+      assert.match(creatorRun.stdout, /Security key refreshed \(e1\)/);
+      assert.match(creatorRun.stdout, /Session locked & screen cleared/);
+      assert.ok(creatorRun.stdout.includes("\x1b[2J\x1b[3J\x1b[H"));
+
+      // Unlocking with decoy passcode opens harmless decoy room without exposing real secrets
+      const decoyRun = await runCli(["--pass", "DECOY-PASS-7331", "--nick", "guest"], "/quit\n");
+      assert.equal(decoyRun.status, 0, `Decoy stderr: ${decoyRun.stderr}`);
+      assert.match(decoyRun.stdout, /running ~10m late for coffee/);
+      assert.doesNotMatch(decoyRun.stdout, /real-secret-one/);
+      assert.doesNotMatch(decoyRun.stdout, /real-secret-two/);
+    });
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("CLI starts local room server automatically when no Supabase or --relay is configured", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const run = await withIsolatedCliEnv(
+    (cliEnv) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [cliPath, "5512"], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: {
+            ...cliEnv,
+            SUPABASE_URL: "",
+            VITE_SUPABASE_URL: "",
+            SUPABASE_PUBLISHABLE_KEY: "",
+            VITE_SUPABASE_PUBLISHABLE_KEY: "",
+          },
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+        child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+        child.on("error", reject);
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error("Zero-setup CLI hung"));
+        }, 12_000);
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          resolve({ status: code, stdout, stderr });
+        });
+        child.stdin.end("ZEROSETUP1\nZEROSETUP1\nhello-zero-setup\n/quit\n");
+      }),
+  );
+  assert.equal(run.status, 0, `Zero-setup stderr: ${run.stderr}`);
+  assert.match(run.stdout, /local room server/i);
+  assert.match(run.stdout, /hello-zero-setup/);
 });

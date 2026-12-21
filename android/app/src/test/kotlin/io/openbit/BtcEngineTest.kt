@@ -110,6 +110,8 @@ class BtcEngineTest {
 
     val vtx = BtcEngine.parseCommand("/verifytx #3 ${"a".repeat(64)}")
     assertEquals(ParsedCommand.VerifyTx(3, "a".repeat(64)), vtx)
+
+    assertEquals(ParsedCommand.Local("/ttl", "5m"), BtcEngine.parseCommand("/ttl 5m"))
   }
 
   @Test

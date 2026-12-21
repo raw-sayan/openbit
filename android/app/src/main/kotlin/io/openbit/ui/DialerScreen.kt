@@ -89,7 +89,7 @@ fun DialerScreen(
   onClear: () -> Unit,
   onCall: (pin: String, nick: String) -> Unit,
   onUnlockPhrase: (phrase: String, pin: String, nick: String) -> Unit,
-  onSubmitGatePasscode: (passcode: String, confirmPasscode: String) -> Unit,
+  onSubmitGatePasscode: (passcode: String, confirmPasscode: String, decoyPasscode: String) -> Unit,
   onDismissGatePrompt: () -> Unit,
   onSaveTransport: (relayUrl: String, torEnabled: Boolean, proxyUrl: String) -> Unit,
 ) {
@@ -321,7 +321,7 @@ fun DialerScreen(
       onDismissRequest = { showOptionsDialog = false },
       containerColor = OpenBitColors.Surface,
       title = {
-        Text("Channel & Tor Transport", color = OpenBitColors.TextPrimary, fontWeight = FontWeight.Bold)
+        Text("Room & Privacy Settings", color = OpenBitColors.TextPrimary, fontWeight = FontWeight.Bold)
       },
       text = {
         Column(
@@ -331,14 +331,14 @@ fun DialerScreen(
           OutlinedTextField(
             value = customPhrase,
             onValueChange = { customPhrase = it },
-            label = { Text("Passphrase (optional, overrides dial code)") },
+            label = { Text("Custom room name (optional)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
           OutlinedTextField(
             value = pin,
             onValueChange = { pin = it },
-            label = { Text("2FA Room PIN (optional)") },
+            label = { Text("Room passcode (optional)") },
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -346,14 +346,14 @@ fun DialerScreen(
           OutlinedTextField(
             value = nick,
             onValueChange = { nick = it },
-            label = { Text("Ephemeral Alias (optional)") },
+            label = { Text("Display name (optional)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
           OutlinedTextField(
             value = relayDraft,
             onValueChange = { relayDraft = it },
-            label = { Text("Blind Relay URL (http://... or .onion)") },
+            label = { Text("Server / Relay URL (http://... or .onion)") },
             placeholder = { Text("http://xxxx.onion:8787") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -363,7 +363,7 @@ fun DialerScreen(
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Column(modifier = Modifier.weight(1f)) {
-              Text("Route via Tor SOCKS5h", color = OpenBitColors.TextPrimary, fontSize = 14.sp)
+              Text("Use Tor privacy", color = OpenBitColors.TextPrimary, fontSize = 14.sp)
               Text("Requires Orbot running on device", color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
             }
             Switch(
@@ -376,7 +376,7 @@ fun DialerScreen(
             OutlinedTextField(
               value = proxyDraft,
               onValueChange = { proxyDraft = it },
-              label = { Text("SOCKS5h Proxy") },
+              label = { Text("Tor proxy address") },
               singleLine = true,
               modifier = Modifier.fillMaxWidth(),
             )
@@ -409,13 +409,15 @@ fun DialerScreen(
   if (gate != null) {
     var passInput by remember(gate.phrase, gate.isNewChannel) { mutableStateOf("") }
     var confirmInput by remember(gate.phrase, gate.isNewChannel) { mutableStateOf("") }
+    var showDecoyOption by remember(gate.phrase, gate.isNewChannel) { mutableStateOf(false) }
+    var decoyInput by remember(gate.phrase, gate.isNewChannel) { mutableStateOf("") }
 
     AlertDialog(
       onDismissRequest = { if (!gate.submitting) onDismissGatePrompt() },
       containerColor = OpenBitColors.Surface,
       title = {
         Text(
-          text = if (gate.isNewChannel) "New Channel #${gate.label}" else "Channel #${gate.label} Locked",
+          text = if (gate.isNewChannel) "New Room #${gate.label}" else "Room #${gate.label} Locked",
           color = OpenBitColors.TextPrimary,
           fontWeight = FontWeight.Bold,
         )
@@ -424,16 +426,16 @@ fun DialerScreen(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text(
             text = if (gate.isNewChannel) {
-              "You are starting this channel. Set a case-sensitive creator passcode (4–32 chars) to share privately with peers."
+              "Set a passcode (8+ characters) and share it privately with people joining this room."
             } else {
-              "Enter the creator passcode for #${gate.label}."
+              "Enter the passcode for room #${gate.label}."
             },
             color = OpenBitColors.TextMuted,
             fontSize = 12.5.sp,
           )
           if (!gate.isNewChannel && gate.lockedSeconds > 0 && gate.error == null) {
             Text(
-              text = "Rate-limited: retry in ${gate.lockedSeconds}s",
+              text = "Too many wrong tries — wait ${gate.lockedSeconds}s",
               color = OpenBitColors.Alert,
               fontSize = 12.sp,
             )
@@ -442,7 +444,7 @@ fun DialerScreen(
             value = passInput,
             onValueChange = { passInput = it },
             label = {
-              Text(if (gate.isNewChannel) "Set creator passcode (4+ chars)" else "Channel passcode")
+              Text(if (gate.isNewChannel) "Set passcode (8+ chars)" else "Room passcode")
             },
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
@@ -459,6 +461,27 @@ fun DialerScreen(
               enabled = !gate.submitting,
               modifier = Modifier.fillMaxWidth(),
             )
+            TextButton(
+              enabled = !gate.submitting,
+              onClick = { showDecoyOption = !showDecoyOption },
+            ) {
+              Text(
+                if (showDecoyOption) "Hide backup decoy passcode" else "+ Optional decoy passcode (opens fake room)",
+                color = OpenBitColors.TextMuted,
+                fontSize = 12.sp,
+              )
+            }
+            if (showDecoyOption) {
+              OutlinedTextField(
+                value = decoyInput,
+                onValueChange = { decoyInput = it },
+                label = { Text("Decoy passcode (8+ chars, optional)") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                enabled = !gate.submitting,
+                modifier = Modifier.fillMaxWidth(),
+              )
+            }
           }
           if (gate.error != null) {
             Text(gate.error, color = OpenBitColors.Alert, fontSize = 12.sp)
@@ -467,9 +490,9 @@ fun DialerScreen(
       },
       confirmButton = {
         Button(
-          enabled = !gate.submitting && passInput.length >= 4,
+          enabled = !gate.submitting && passInput.length >= 8,
           colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
-          onClick = { onSubmitGatePasscode(passInput, confirmInput) },
+          onClick = { onSubmitGatePasscode(passInput, confirmInput, if (showDecoyOption) decoyInput else "") },
         ) {
           if (gate.submitting) {
             CircularProgressIndicator(

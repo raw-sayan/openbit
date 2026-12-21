@@ -11,11 +11,13 @@
 
 import { webcrypto } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
+import { createBlindRelay } from "../relay/server.mjs";
 import {
   computeGateCredentials,
   computeGateId,
@@ -24,6 +26,7 @@ import {
   ephemeralBlockAlias,
   epochAad,
   makeAlias,
+  mineGatePow,
   minePow,
   open,
   ratchetBundle,
@@ -43,7 +46,7 @@ import {
   payNwcInvoice,
   saveNwcVault,
 } from "./nwc.mjs";
-import { createCliTransport } from "./transport.mjs";
+import { createCliTransport, resolveTorTransport } from "./transport.mjs";
 import {
   HIGH_VALUE_THRESHOLD_SATS,
   applyBlockToLedgerState,
@@ -70,6 +73,39 @@ import {
 } from "./terminal-pay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_MESSAGE_TTL_SEC = 300;
+const DEFAULT_AUTO_REKEY_INTERVAL = 20;
+const PERSISTENT_KINDS = new Set([
+  "rekey",
+  "wallet",
+  "pay",
+  "split",
+  "settle",
+  "vote",
+  "rsvp",
+  "ack",
+]);
+
+function wipeTerminalScreenAndScrollback() {
+  process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+}
+
+function parseTtlInput(raw) {
+  const clean = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  if (!clean) return { invalid: true };
+  if (clean === "off" || clean === "none" || clean === "0" || clean === "disable") {
+    return { ttl: null };
+  }
+  const m = /^(\d+)(s|m|h)?$/.exec(clean);
+  if (!m) return { invalid: true };
+  const n = Number(m[1]);
+  const unit = m[2] ?? "s";
+  if (!Number.isFinite(n) || n <= 0) return { invalid: true };
+  const secs = unit === "m" ? n * 60 : unit === "h" ? n * 3600 : n;
+  return { ttl: Math.min(Math.max(Math.round(secs), 5), 86_400) };
+}
 
 const C = {
   reset: "\x1b[0m",
@@ -114,7 +150,7 @@ function startSpinner(text) {
   };
 }
 
-function renderBrandHeader({ roomLabel, fingerprint, alias, pubFp, height, extraLine } = {}) {
+function renderBrandHeader({ roomLabel, alias, pubFp, height, extraLine } = {}) {
   const G = C.green;
   const B = `${C.green}${C.bold}`;
   const R = C.reset;
@@ -131,17 +167,16 @@ function renderBrandHeader({ roomLabel, fingerprint, alias, pubFp, height, extra
   const hairline = `${G}${"─".repeat(ruleWidth)}${R}`;
 
   const info = [
-    `${B}openbit${R}  ${C.greenPill} v2.0 ${R}  ${G}zero-knowledge sidegroup ledger${R}`,
+    `${B}openbit${R}  ${C.greenPill} v2.0 ${R}  ${G}private end-to-end encrypted chat${R}`,
     roomLabel
-      ? `${G}room${R}   ${B}${roomLabel}${R}${
-          fingerprint ? `  ${G}·  fp ${fingerprint.slice(0, 10)}…${R}` : ""
-        }${typeof height === "number" ? `  ${G}·  ${height} block(s)${R}` : ""}`
-      : `${G}mode${R}   ${B}multi-device launcher${R}  ${G}·  PBKDF2 310k + HKDF${R}`,
+      ? `${G}room${R}   ${B}#${roomLabel}${R}${
+          typeof height === "number" ? `  ${G}·  ${height} msg(s)${R}` : ""
+        }`
+      : `${G}mode${R}   ${B}instant private chat${R}  ${G}·  no accounts needed${R}`,
     alias
-      ? `${G}node${R}   ${B}@${alias}${R} ${G}#${pubFp ?? "0000"}  ·  AES-256-GCM · ECDSA P-256${R}`
-      : `${G}cipher${R} ${B}AES-256-GCM${R}  ${G}·  ECDSA P-256  ·  Client PoW${R}`,
-    extraLine ??
-      `${G}cmds${R}   ${B}/pay  /split  /wallet  /qr  /verifytx  /verify  /help  /quit${R}`,
+      ? `${G}you${R}    ${B}@${alias}${R} ${G}#${pubFp ?? "0000"}  ·  end-to-end encrypted${R}`
+      : `${G}lock${R}   ${B}end-to-end encrypted${R}  ${G}·  passcode protected${R}`,
+    extraLine ?? `${G}cmds${R}   ${B}/pay  /ttl  /rekey  /verify  /lock  /nuke  /help  /quit${R}`,
     hairline,
   ];
 
@@ -313,19 +348,171 @@ async function askSecret(promptText) {
   });
 }
 
+async function seedDecoyRoom(transport, decoyBundle) {
+  const decoyId = await createIdentity();
+  const decoyAlias = makeAlias();
+  const samples = [
+    "hey, running ~10m late for coffee",
+    "no worries, grabbing a table by the window",
+  ];
+  for (const text of samples) {
+    const clientSeq = toHex(webcrypto.getRandomValues(new Uint8Array(12)));
+    const canonical = JSON.stringify(["msg", decoyAlias, text, clientSeq, decoyId.pubFp, null]);
+    const [sig, pow] = await Promise.all([
+      signEnvelope(decoyId.signKey, canonical),
+      minePow(clientSeq),
+    ]);
+    const env = {
+      v: 2,
+      kind: "msg",
+      t: text,
+      alias: decoyAlias,
+      pub: decoyId.pub,
+      pubFp: decoyId.pubFp,
+      sig,
+      clientSeq,
+      clientNonce: pow.nonce,
+      clientPow: pow.hash,
+    };
+    const sealed = await seal(decoyBundle.aesKey, env, epochAad(decoyBundle));
+    await transport.rpc("commit_block", {
+      p_code_hash: decoyBundle.fingerprint,
+      p_alias: ephemeralBlockAlias(),
+      p_ciphertext: sealed.ciphertext,
+      p_iv: sealed.iv,
+      p_kind: "msg",
+    });
+  }
+}
+
+async function checkLocalRelayHealth(baseUrl, timeoutMs = 400) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch(`${baseUrl}/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return false;
+    const data = await res.json();
+    return Boolean(data?.ok);
+  } catch {
+    return false;
+  }
+}
+
+async function startEmbeddedRelay() {
+  const defaultBase = "http://127.0.0.1:8787";
+  if (await checkLocalRelayHealth(defaultBase)) {
+    return { relayUrl: defaultBase, close: null, reused: true };
+  }
+  const relay = createBlindRelay({ dataFile: null });
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  const listenOn = (port) =>
+    new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve(server.address().port);
+      });
+    });
+
+  let boundPort;
+  try {
+    boundPort = await listenOn(8787);
+  } catch {
+    boundPort = await listenOn(0);
+  }
+  return {
+    relayUrl: `http://127.0.0.1:${boundPort}`,
+    reused: false,
+    close: () => {
+      try {
+        server.closeAllConnections?.();
+        server.close();
+      } catch {
+        /* ignore */
+      }
+    },
+  };
+}
+
 async function startTerminalChat(
   phrase,
-  { pin = "", version = "v2", nick = "", label = "", relayUrl = "", proxyUrl = "" } = {},
+  {
+    pin = "",
+    decoyPin = "",
+    duress = false,
+    version = "v2",
+    nick = "",
+    label = "",
+    relayUrl = "",
+    proxyUrl = "",
+    explicitTor = false,
+    allowDirect = false,
+    defaultTtl = DEFAULT_MESSAGE_TTL_SEC,
+    autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL,
+  } = {},
 ) {
   loadEnv();
   const cfg = loadCliConfig();
   const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
   const key =
     process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || "";
-  const resolvedRelay =
+  let resolvedRelay =
     relayUrl || process.env.OPENBIT_RELAY || process.env.BITCHAIN_RELAY || cfg.relayUrl || "";
-  const resolvedProxy =
-    proxyUrl || process.env.OPENBIT_PROXY || process.env.BITCHAIN_PROXY || cfg.proxyUrl || "";
+  const configuredProxy =
+    proxyUrl ||
+    process.env.OPENBIT_PROXY ||
+    process.env.BITCHAIN_PROXY ||
+    (allowDirect ? "" : cfg.proxyUrl || "");
+  const effectiveExplicitTor = explicitTor || Boolean(cfg.preferTor && !allowDirect);
+
+  let embeddedRelay = null;
+  if (!resolvedRelay && (!url || !key)) {
+    embeddedRelay = await startEmbeddedRelay();
+    resolvedRelay = embeddedRelay.relayUrl;
+    if (embeddedRelay.reused) {
+      console.log(`${C.dim}Connected to local room server (${resolvedRelay})${C.reset}`);
+    } else {
+      console.log(
+        `${C.dim}Started local room server (${resolvedRelay}) — run "openbit setup" to chat across devices.${C.reset}`,
+      );
+    }
+  }
+
+  let torResolution;
+  try {
+    torResolution = await resolveTorTransport({
+      relayUrl: resolvedRelay,
+      proxyUrl: configuredProxy,
+      explicitTor: effectiveExplicitTor,
+      allowDirect,
+      onStatus: (msg) => {
+        if (msg.startsWith("WARNING:")) {
+          console.log(`${C.amber}⚠ ${msg.slice("WARNING:".length).trim()}${C.reset}`);
+        } else {
+          console.log(`${C.green}✓ ${msg}${C.reset}`);
+        }
+      },
+    });
+  } catch (err) {
+    embeddedRelay?.close?.();
+    console.error(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+    process.exit(1);
+  }
+  const resolvedProxy = torResolution.proxyUrl;
+  const stopManagedTor = () => {
+    try {
+      torResolution.managedTor?.stop();
+    } catch {
+      /* ignore */
+    }
+    try {
+      embeddedRelay?.close?.();
+    } catch {
+      /* ignore */
+    }
+  };
+  process.once("exit", stopManagedTor);
 
   let transport;
   try {
@@ -336,6 +523,7 @@ async function startTerminalChat(
       proxyUrl: resolvedProxy,
     });
   } catch (err) {
+    stopManagedTor();
     console.error(`${C.alert}${err instanceof Error ? err.message : String(err)}${C.reset}`);
     process.exit(1);
   }
@@ -345,26 +533,44 @@ async function startTerminalChat(
     try {
       cliPin = validateRoomPasscode(pin);
     } catch (err) {
+      stopManagedTor();
+      console.error(`${C.alert}${err instanceof Error ? err.message : String(err)}${C.reset}`);
+      process.exit(1);
+    }
+  }
+  let cliDecoyPin = "";
+  if (decoyPin) {
+    try {
+      cliDecoyPin = validateRoomPasscode(decoyPin);
+      if (cliPin && cliDecoyPin === cliPin) {
+        throw new Error("Decoy passcode must differ from primary passcode");
+      }
+    } catch (err) {
+      stopManagedTor();
       console.error(`${C.alert}${err instanceof Error ? err.message : String(err)}${C.reset}`);
       process.exit(1);
     }
   }
 
-  const roomLabel = label || phrase.split(" ")[0];
+  // Keep human-readable room label strictly local — NEVER send to server/relay
+  const localRoomLabel = label || phrase.split(" ")[0];
   let alias = nick ? nick.slice(0, 24) : makeAlias();
 
-  const gateId = await computeGateId(phrase);
-  const probeSpin = startSpinner(`Checking channel #${roomLabel} (${transport.mode})…`);
-  const [{ data: probeRows, error: probeErr }, identity] = await Promise.all([
-    transport.rpc("probe_gate", { p_gate_id: gateId }),
-    createIdentity(),
-  ]);
+  const probeSpin = startSpinner(`Opening room #${localRoomLabel}…`);
+  const [gateId, identity] = await Promise.all([computeGateId(phrase), createIdentity()]);
+  const probePow = mineGatePow("probe_gate", gateId);
+  const { data: probeRows, error: probeErr } = await transport.rpc("probe_gate", {
+    p_gate_id: gateId,
+    p_pow_ts: probePow.ts,
+    p_pow_nonce: probePow.nonce,
+  });
   probeSpin.stop();
 
   const gateSupported =
     !probeErr || !/Could not find the function|PGRST202|Unknown RPC/i.test(probeErr.message ?? "");
 
   if (probeErr && gateSupported) {
+    stopManagedTor();
     console.error(`${C.alert}Could not connect: ${probeErr.message}${C.reset}`);
     process.exit(1);
   }
@@ -377,24 +583,31 @@ async function startTerminalChat(
     let activePin = cliPin;
     while (!activePin) {
       const entered = await askSecret(
-        `${C.bold}Channel #${roomLabel} — enter passcode (4-32 chars): ${C.reset}`,
+        `${C.bold}Room #${localRoomLabel} — enter passcode (8+ chars): ${C.reset}`,
       );
-      if (entered === null) process.exit(1);
+      if (entered === null) {
+        stopManagedTor();
+        process.exit(1);
+      }
       try {
         activePin = validateRoomPasscode(entered);
       } catch (err) {
         console.log(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
       }
     }
-    const spin = startSpinner(`Deriving ${version} keys (${transport.mode})…`);
+    const spin = startSpinner(`Preparing room keys…`);
     bundle = await deriveRoomBundle(phrase, { pin: activePin, version });
-    spin.update(`Handshaking via ${transport.mode}…`);
+    const joinPow = mineGatePow("join_room", bundle.fingerprint);
+    spin.update(`Joining room…`);
     const { data, error: joinErr } = await transport.rpc("join_room", {
       p_code_hash: bundle.fingerprint,
-      p_label: roomLabel,
+      p_label: null,
+      p_pow_ts: joinPow.ts,
+      p_pow_nonce: joinPow.nonce,
     });
     spin.stop();
     if (joinErr || !data?.[0]) {
+      stopManagedTor();
       console.error(`${C.alert}Could not connect: ${joinErr?.message ?? "unknown"}${C.reset}`);
       process.exit(1);
     }
@@ -405,14 +618,18 @@ async function startTerminalChat(
 
     while (!roomRows) {
       let activePin = "";
+      let activeDecoyPin = "";
       if (isNewChannel) {
         if (cliPin) {
           activePin = cliPin;
         } else {
           const p1 = await askSecret(
-            `${C.bold}New channel #${roomLabel} — set creator passcode (4-32 chars): ${C.reset}`,
+            `${C.bold}New room #${localRoomLabel} — set creator passcode (8+ chars): ${C.reset}`,
           );
-          if (p1 === null) process.exit(1);
+          if (p1 === null) {
+            stopManagedTor();
+            process.exit(1);
+          }
           let clean1;
           try {
             clean1 = validateRoomPasscode(p1);
@@ -423,7 +640,10 @@ async function startTerminalChat(
             continue;
           }
           const p2 = await askSecret(`${C.bold}Confirm passcode: ${C.reset}`);
-          if (p2 === null) process.exit(1);
+          if (p2 === null) {
+            stopManagedTor();
+            process.exit(1);
+          }
           const clean2 = String(p2).replace(/^[\r\n]+|[\r\n]+$/g, "");
           if (clean1 !== clean2) {
             console.log(`${C.alert}✗ Passcodes did not match — try again.${C.reset}`);
@@ -432,14 +652,72 @@ async function startTerminalChat(
           activePin = clean1;
         }
 
-        const spin = startSpinner(`Claiming channel #${roomLabel}…`);
+        if (cliDecoyPin) {
+          if (cliDecoyPin === activePin) {
+            console.log(`${C.alert}✗ Decoy passcode must differ from primary passcode.${C.reset}`);
+            stopManagedTor();
+            process.exit(1);
+          }
+          activeDecoyPin = cliDecoyPin;
+        } else if (duress) {
+          while (!activeDecoyPin) {
+            const d1 = await askSecret(
+              `${C.bold}Optional backup decoy passcode (8+ chars, Enter to skip): ${C.reset}`,
+            );
+            if (d1 === null) {
+              stopManagedTor();
+              process.exit(1);
+            }
+            const trimmedD1 = d1.replace(/^[\r\n]+|[\r\n]+$/g, "");
+            if (!trimmedD1) break;
+            let cleanD;
+            try {
+              cleanD = validateRoomPasscode(trimmedD1);
+              if (cleanD === activePin) {
+                throw new Error("Decoy passcode must differ from primary passcode");
+              }
+            } catch (err) {
+              console.log(
+                `${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`,
+              );
+              continue;
+            }
+            const d2 = await askSecret(`${C.bold}Confirm decoy passcode: ${C.reset}`);
+            if (d2 === null) {
+              stopManagedTor();
+              process.exit(1);
+            }
+            if (cleanD !== String(d2).replace(/^[\r\n]+|[\r\n]+$/g, "")) {
+              console.log(`${C.alert}✗ Decoy passcodes did not match — try again.${C.reset}`);
+              continue;
+            }
+            activeDecoyPin = cleanD;
+          }
+        }
+
+        const spin = startSpinner(`Creating room #${localRoomLabel}…`);
         const creds = await computeGateCredentials(phrase, activePin);
+        const decoyCreds = activeDecoyPin
+          ? await computeGateCredentials(phrase, activeDecoyPin)
+          : null;
+        const claimPow = mineGatePow("claim_gate_and_join", creds.gateId);
         const { data, error } = await transport.rpc("claim_gate_and_join", {
           p_gate_id: creds.gateId,
           p_verifier: creds.verifier,
           p_code_hash: creds.bundle.fingerprint,
-          p_label: roomLabel,
+          p_label: null,
+          ...(decoyCreds
+            ? {
+                p_decoy_verifier: decoyCreds.verifier,
+                p_decoy_code_hash: decoyCreds.bundle.fingerprint,
+              }
+            : {}),
+          p_pow_ts: claimPow.ts,
+          p_pow_nonce: claimPow.nonce,
         });
+        if (!error && data?.[0] && decoyCreds) {
+          await seedDecoyRoom(transport, decoyCreds.bundle).catch(() => {});
+        }
         spin.stop();
 
         if (!error && data?.[0]) {
@@ -450,19 +728,22 @@ async function startTerminalChat(
         const errMsg = error?.message ?? "Failed to claim channel";
         if (/already exists/i.test(errMsg)) {
           console.log(
-            `${C.amber}Channel #${roomLabel} was just claimed — enter creator passcode.${C.reset}`,
+            `${C.amber}Channel #${localRoomLabel} was just claimed — enter creator passcode.${C.reset}`,
           );
           isNewChannel = false;
           continue;
         }
         console.error(`${C.alert}✗ ${errMsg}${C.reset}`);
-        if (cliPin) process.exit(1);
+        if (cliPin) {
+          stopManagedTor();
+          process.exit(1);
+        }
         continue;
       }
 
       if (lockedSeconds > 0 && !cliPin) {
         console.log(
-          `${C.alert}Channel #${roomLabel} is temporarily rate-limited (${lockedSeconds}s cooldown).${C.reset}`,
+          `${C.alert}Channel #${localRoomLabel} is temporarily rate-limited (${lockedSeconds}s cooldown).${C.reset}`,
         );
         lockedSeconds = 0;
       }
@@ -471,9 +752,12 @@ async function startTerminalChat(
         activePin = cliPin;
       } else {
         const entered = await askSecret(
-          `${C.bold}Channel #${roomLabel} locked — enter passcode: ${C.reset}`,
+          `${C.bold}Room #${localRoomLabel} locked — enter passcode: ${C.reset}`,
         );
-        if (entered === null) process.exit(1);
+        if (entered === null) {
+          stopManagedTor();
+          process.exit(1);
+        }
         try {
           activePin = validateRoomPasscode(entered);
         } catch (err) {
@@ -482,13 +766,16 @@ async function startTerminalChat(
         }
       }
 
-      const spin = startSpinner(`Verifying passcode (${transport.mode})…`);
+      const spin = startSpinner(`Unlocking room…`);
       const creds = await computeGateCredentials(phrase, activePin);
+      const verifyPow = mineGatePow("verify_gate_and_join", creds.gateId);
       const { data, error } = await transport.rpc("verify_gate_and_join", {
         p_gate_id: creds.gateId,
         p_verifier: creds.verifier,
         p_code_hash: creds.bundle.fingerprint,
-        p_label: roomLabel,
+        p_label: null,
+        p_pow_ts: verifyPow.ts,
+        p_pow_nonce: verifyPow.nonce,
       });
       spin.stop();
 
@@ -497,7 +784,10 @@ async function startTerminalChat(
       if (error || !row || rejectedByRow) {
         const errMsg = error?.message ?? row?.error_msg ?? "Wrong channel passcode — access denied";
         console.log(`${C.alert}✗ ${errMsg}${C.reset}`);
-        if (cliPin) process.exit(1);
+        if (cliPin) {
+          stopManagedTor();
+          process.exit(1);
+        }
         continue;
       }
 
@@ -510,8 +800,8 @@ async function startTerminalChat(
   const printHeader = () =>
     console.log(
       renderBrandHeader({
-        roomLabel: room.label,
-        fingerprint: bundle.fingerprint,
+        roomLabel: localRoomLabel,
+        fingerprint: bundle?.fingerprint ?? "",
         alias,
         pubFp: identity.pubFp.slice(0, 4),
         height: Number(room.height ?? 0),
@@ -520,6 +810,10 @@ async function startTerminalChat(
 
   printHeader();
 
+  let defaultTtlSec = defaultTtl;
+  let autoRekeyEveryVal = autoRekeyEvery;
+  let sentSinceRekey = 0;
+  let rekeyInFlight = false;
   let lastHeight = 0;
   let expectedPrevHash = room.genesis_hash ?? null;
   let localBrokenAt = null;
@@ -705,8 +999,9 @@ async function startTerminalChat(
         ) {
           graceKey = { aesKey: bundle.aesKey, aad: currentAad, expiresAt: Date.now() + 30_000 };
           bundle = await ratchetBundle(bundle, payload.meta.nextEpoch, payload.meta.seed);
+          sentSinceRekey = 0;
           logLine(
-            `${C.dim}[${time}]${C.reset} ${C.green}↻ epoch ratcheted → e${bundle.epoch}${C.reset}`,
+            `${C.dim}[${time}]${C.reset} ${C.green}↻ Security key refreshed (e${bundle.epoch})${C.reset}`,
           );
           continue;
         }
@@ -922,6 +1217,13 @@ async function startTerminalChat(
 
   async function sendEnvelope(kind, t, meta, ttl) {
     try {
+      if (!bundle) return { ok: false, error: "Session locked" };
+      const effectiveTtl =
+        ttl !== undefined
+          ? ttl
+          : !PERSISTENT_KINDS.has(kind) && defaultTtlSec
+            ? defaultTtlSec
+            : undefined;
       const clientSeq = toHex(webcrypto.getRandomValues(new Uint8Array(12)));
       const canonical = JSON.stringify([kind, alias, t, clientSeq, identity.pubFp, meta ?? null]);
       const [sig, pow] = await Promise.all([
@@ -940,7 +1242,7 @@ async function startTerminalChat(
         clientNonce: pow.nonce,
         clientPow: pow.hash,
         ...(bundle.epoch > 0 ? { epoch: bundle.epoch } : {}),
-        ...(ttl ? { ttl } : {}),
+        ...(effectiveTtl ? { ttl: effectiveTtl } : {}),
         ...(meta ? { meta } : {}),
       };
       const sealed = await seal(bundle.aesKey, env, epochAad(bundle));
@@ -954,12 +1256,14 @@ async function startTerminalChat(
       };
       let { data: commitRows, error } = await transport.rpc(
         "commit_block",
-        ttl && ttl > 0 ? { ...baseArgs, p_ttl_seconds: Math.round(ttl) } : baseArgs,
+        effectiveTtl && effectiveTtl > 0
+          ? { ...baseArgs, p_ttl_seconds: Math.round(effectiveTtl) }
+          : baseArgs,
       );
       if (
         error &&
-        ttl &&
-        ttl > 0 &&
+        effectiveTtl &&
+        effectiveTtl > 0 &&
         /p_ttl_seconds|Could not find the function/i.test(error.message)
       ) {
         ({ data: commitRows, error } = await transport.rpc("commit_block", baseArgs));
@@ -969,6 +1273,31 @@ async function startTerminalChat(
         return { ok: false, error: error.message };
       }
       await pull();
+      if (kind === "rekey") {
+        sentSinceRekey = 0;
+      } else {
+        sentSinceRekey += 1;
+        if (
+          autoRekeyEveryVal > 0 &&
+          sentSinceRekey >= autoRekeyEveryVal &&
+          !rekeyInFlight &&
+          bundle
+        ) {
+          rekeyInFlight = true;
+          sentSinceRekey = 0;
+          try {
+            const nextEpoch = bundle.epoch + 1;
+            const seed = toHex(webcrypto.getRandomValues(new Uint8Array(16)));
+            await sendEnvelope("rekey", `auto forward-secret ratchet → e${nextEpoch}`, {
+              nextEpoch,
+              seed,
+              reason: "auto",
+            });
+          } finally {
+            rekeyInFlight = false;
+          }
+        }
+      }
       const committedHeight = Number(commitRows?.[0]?.height ?? 0) || null;
       return { ok: true, height: committedHeight };
     } catch (err) {
@@ -1717,6 +2046,41 @@ async function startTerminalChat(
     rl.prompt();
   }
 
+  function wipeSessionAndExit({ nukeVault = false, message = "" } = {}) {
+    clearInterval(timer);
+    rlClosed = true;
+    try {
+      rl?.close();
+    } catch {
+      /* ignore */
+    }
+    bundle = null;
+    graceKey = null;
+    nwcConfig = null;
+    seenIds.clear();
+    ledgerState.peers.clear();
+    ledgerState.wallets.clear();
+    ledgerState.payBlocks.clear();
+    ledgerState.payOrder.length = 0;
+    ledgerState.settlements.clear();
+    if (nukeVault) {
+      try {
+        clearNwcVault();
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (fs.existsSync(CLI_CONFIG_FILE)) fs.unlinkSync(CLI_CONFIG_FILE);
+      } catch {
+        /* ignore */
+      }
+    }
+    stopManagedTor();
+    wipeTerminalScreenAndScrollback();
+    if (message) console.log(message);
+    process.exit(0);
+  }
+
   rl.on("SIGINT", () => {
     if (inModal) {
       modalAborted = true;
@@ -1729,11 +2093,7 @@ async function startTerminalChat(
       }
       return;
     }
-    process.stdout.write("\n");
-    clearInterval(timer);
-    rlClosed = true;
-    rl.close();
-    process.exit(0);
+    wipeSessionAndExit();
   });
 
   rl.on("close", () => {
@@ -1750,14 +2110,48 @@ async function startTerminalChat(
     const text = line.trim();
     if (!text) return;
     if (text === "/quit" || text === "/exit") {
-      clearInterval(timer);
-      rlClosed = true;
-      rl.close();
-      process.exit(0);
+      wipeSessionAndExit();
+      return;
+    }
+    if (text === "/lock") {
+      wipeSessionAndExit({
+        message: `${C.dim}[openbit] Session locked & screen cleared.${C.reset}`,
+      });
+      return;
+    }
+    if (text === "/nuke") {
+      wipeSessionAndExit({
+        nukeVault: true,
+        message: `${C.alert}[openbit] Session nuked, saved wallet cleared & screen wiped.${C.reset}`,
+      });
+      return;
     }
     if (text === "/clear") {
-      console.clear();
+      wipeTerminalScreenAndScrollback();
       printHeader();
+      return;
+    }
+    if (text === "/ttl" || text.startsWith("/ttl ")) {
+      const arg = text.slice(4).trim();
+      if (!arg) {
+        logLine(
+          defaultTtlSec
+            ? `${C.green}Auto-delete timer:${C.reset} ${C.bold}${defaultTtlSec}s${C.reset} ${C.dim}(change with /ttl <5s..24h|off>)${C.reset}`
+            : `${C.amber}Auto-delete timer:${C.reset} off ${C.dim}(turn on with /ttl <5s..24h>)${C.reset}`,
+        );
+        return;
+      }
+      const parsed = parseTtlInput(arg);
+      if (parsed.invalid) {
+        logLine(`${C.alert}usage: /ttl <5s..24h|off> (e.g. /ttl 5m, /ttl 60s, /ttl off)${C.reset}`);
+        return;
+      }
+      defaultTtlSec = parsed.ttl;
+      logLine(
+        defaultTtlSec
+          ? `${C.green}✓ Auto-delete timer set → ${defaultTtlSec}s${C.reset}`
+          : `${C.amber}✓ Auto-delete timer turned off${C.reset}`,
+      );
       return;
     }
     if (text === "/help") {
@@ -1778,14 +2172,15 @@ ${C.green}${C.bold}Bitcoin & Payments (BTC-only):${C.reset}
   ${C.bold}/settle${C.reset} [block#]             Mark a Lightning payment as paid
 
 ${C.green}${C.bold}Chat & Security:${C.reset}
+  ${C.bold}/ttl${C.reset} [5s..24h|off]           View or set default message auto-burn (default 300s)
+  ${C.bold}/drop${C.reset} [30s|5m|1h] <msg>      Send a self-destructing message (default 30s)
+  ${C.bold}/rekey${C.reset} [auto <N|off>]        Ratchet room key now, or set auto-rekey (default 20 msgs)
   ${C.bold}/poll${C.reset} <q> | <a1> | <a2>      Start a room poll
-  ${C.bold}/drop${C.reset} <message>              Send a self-destructing message (30s)
   ${C.bold}/vibe${C.reset} <status>               Set your status
   ${C.bold}/nick${C.reset} <name>                 Change your display name
   ${C.bold}/who${C.reset}                         List active peers & signed wallets
   ${C.bold}/verify${C.reset}                      Check message chain integrity
-  ${C.bold}/rekey${C.reset}                       Refresh room encryption key
-  ${C.bold}/clear${C.reset}  ${C.bold}/quit${C.reset}                Clear screen / exit`);
+  ${C.bold}/clear${C.reset}  ${C.bold}/lock${C.reset}  ${C.bold}/nuke${C.reset}  ${C.bold}/quit${C.reset}  Wipe scrollback / lock / nuke vault / exit`);
       return;
     }
     if (text === "/who") {
@@ -2175,7 +2570,32 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
       }
       return;
     }
-    if (text === "/rekey") {
+    if (text === "/rekey" || text.startsWith("/rekey ")) {
+      const rest = text.slice(6).trim();
+      if (rest.toLowerCase().startsWith("auto")) {
+        const arg = rest.slice(4).trim().toLowerCase();
+        if (!arg) {
+          logLine(
+            autoRekeyEveryVal > 0
+              ? `${C.green}Auto-rekey interval:${C.reset} every ${autoRekeyEveryVal} message(s)`
+              : `${C.amber}Auto-rekey interval:${C.reset} off`,
+          );
+          return;
+        }
+        if (arg === "off" || arg === "0" || arg === "none") {
+          autoRekeyEveryVal = 0;
+          logLine(`${C.amber}✓ Automatic /rekey disabled${C.reset}`);
+          return;
+        }
+        const n = Number(arg);
+        if (!Number.isInteger(n) || n < 1 || n > 1000) {
+          logLine(`${C.alert}usage: /rekey [auto <1..1000|off>]${C.reset}`);
+          return;
+        }
+        autoRekeyEveryVal = n;
+        logLine(`${C.green}✓ Auto-rekey interval set → every ${n} message(s)${C.reset}`);
+        return;
+      }
       const nextEpoch = bundle.epoch + 1;
       const seed = toHex(webcrypto.getRandomValues(new Uint8Array(16)));
       await sendEnvelope("rekey", `forward-secret ratchet → e${nextEpoch}`, {
@@ -2238,7 +2658,8 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
   });
 }
 
-const CLI_CONFIG_DIR = path.join(os.homedir(), ".openbit");
+const CLI_CONFIG_DIR =
+  process.env.OPENBIT_CONFIG_DIR?.trim() || path.join(os.homedir(), ".openbit");
 const CLI_CONFIG_FILE = path.join(CLI_CONFIG_DIR, "config.json");
 
 function loadCliConfig() {
@@ -2264,29 +2685,34 @@ async function runSetupWizard() {
   const prev = loadCliConfig();
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   console.log(
-    `${C.green}${C.bold}openbit transport setup${C.reset} ${C.dim}(phrases are NEVER saved)${C.reset}\n`,
+    `${C.green}${C.bold}openbit quick setup${C.reset} ${C.dim}(passcodes & room names are NEVER saved)${C.reset}\n`,
   );
   const relayInput = await ask(
     rl,
-    `${C.bold}Custom blind relay URL${C.reset} ${C.dim}(Enter = default Supabase, or http://...onion:8787)${C.reset}: `,
+    `${C.bold}Server / Relay URL${C.reset} ${C.dim}(Enter = automatic, or http://...onion:8787)${C.reset}: `,
   );
   const torInput = await ask(
     rl,
-    `${C.bold}Route via Tor SOCKS5 proxy?${C.reset} ${C.dim}[y/N or host:port]${C.reset}: `,
+    `${C.bold}Always require Tor privacy?${C.reset} ${C.dim}[y/N, or custom host:port — by default Tor is used automatically whenever running]${C.reset}: `,
   );
   rl.close();
 
   const relayUrl = relayInput.trim() || prev.relayUrl || "";
   const torClean = torInput.trim();
-  let proxyUrl = prev.proxyUrl || "";
-  if (/^n(o)?$/i.test(torClean)) proxyUrl = "";
-  else if (/^y(es)?$/i.test(torClean)) proxyUrl = "socks5h://127.0.0.1:9050";
-  else if (torClean) proxyUrl = torClean.includes("://") ? torClean : `socks5h://${torClean}`;
+  let proxyUrl = "";
+  let preferTor = false;
+  if (/^n(o)?$/i.test(torClean) || !torClean) {
+    proxyUrl = "";
+    preferTor = false;
+  } else if (/^y(es)?$/i.test(torClean)) {
+    proxyUrl = "";
+    preferTor = true;
+  } else {
+    proxyUrl = torClean.includes("://") ? torClean : `socks5h://${torClean}`;
+  }
 
-  saveCliConfig({ relayUrl, proxyUrl });
-  console.log(
-    `\n${C.green}✓ Saved transport config to ${CLI_CONFIG_FILE} (mode 0600).${C.reset}\n`,
-  );
+  saveCliConfig({ relayUrl, proxyUrl, preferTor });
+  console.log(`\n${C.green}✓ Saved settings to ${CLI_CONFIG_FILE}.${C.reset}\n`);
 }
 
 async function interactiveWizard() {
@@ -2295,14 +2721,14 @@ async function interactiveWizard() {
   let raw = "";
   if (!process.stdin.isTTY) {
     process.stdout.write(
-      `${C.bold}Room phrase or 4-digit code${C.reset} ${C.dim}(Enter = random)${C.reset}: `,
+      `${C.bold}Room number or phrase${C.reset} ${C.dim}(press Enter for a random room)${C.reset}: `,
     );
     raw = (await readPipedLine()) ?? "";
   } else {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     raw = await ask(
       rl,
-      `${C.bold}Room phrase or 4-digit code${C.reset} ${C.dim}(Enter = random)${C.reset}: `,
+      `${C.bold}Room number or phrase${C.reset} ${C.dim}(press Enter for a random room)${C.reset}: `,
     );
     rl.close();
   }
@@ -2329,24 +2755,31 @@ async function main() {
   }
   if (first === "help" || first === "--help" || first === "-h") {
     console.log(`
-${C.green}${C.bold}openbit${C.reset} — zero-website terminal & Tor E2EE chat
+${C.green}${C.bold}openbit${C.reset} — private encrypted terminal chat
 
 ${C.bold}Quick start:${C.reset}
-  openbit                         Interactive launcher (Enter = random room)
-  openbit <code|phrase>           Encrypted terminal chat (e.g. openbit 4829)
-  openbit 4829 --pass <code>      Supply room passcode non-interactively
-  openbit 4829 --tor              Route traffic through Tor (socks5h://127.0.0.1:9050)
-  openbit 4829 --relay <url>      Use self-hosted blind relay (or .onion)
-  openbit setup                   Configure default Tor proxy & blind relay
+  openbit                         Start a random room (or enter a room number)
+  openbit 4829                    Create or join encrypted room #4829
+  openbit 4829 --tor              Require Tor privacy (blocks if Tor is off)
+  openbit 4829 --relay <url>      Connect through your own server or .onion URL
+  openbit 4829 --duress           Set an optional decoy passcode (fake room)
+  openbit 4829 --ttl <5s..off>    Set auto-delete timer (default 300s)
+  openbit setup                   Save default server or Tor preference
 `);
     return;
   }
 
-  // Extract flags: --tor / --proxy / --relay / --pin / --pass / --nick (keep -c/--chat as optional aliases)
+  // Extract flags: --tor / --direct / --duress / --decoy-pass / --proxy / --relay / --pin / --pass / --nick / --ttl / --rekey-every
   let pin = "";
+  let decoyPin = "";
+  let duress = false;
   let nick = "";
   let relayUrl = "";
   let proxyUrl = "";
+  let explicitTor = false;
+  let allowDirect = false;
+  let defaultTtl = DEFAULT_MESSAGE_TTL_SEC;
+  let autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL;
   const words = [];
 
   for (let i = 0; i < rawArgs.length; i++) {
@@ -2358,7 +2791,14 @@ ${C.bold}Quick start:${C.reset}
     ) {
       continue;
     } else if (a === "--tor") {
-      proxyUrl = "socks5h://127.0.0.1:9050";
+      explicitTor = true;
+    } else if (a === "--direct") {
+      allowDirect = true;
+    } else if (a === "--duress") {
+      duress = true;
+    } else if (a === "--decoy-pass" && rawArgs[i + 1]) {
+      decoyPin = rawArgs[++i];
+      duress = true;
     } else if (a === "--proxy" && rawArgs[i + 1]) {
       proxyUrl = rawArgs[++i];
     } else if (a === "--relay" && rawArgs[i + 1]) {
@@ -2367,6 +2807,15 @@ ${C.bold}Quick start:${C.reset}
       pin = rawArgs[++i];
     } else if (a === "--nick" && rawArgs[i + 1]) {
       nick = rawArgs[++i];
+    } else if (a === "--ttl" && rawArgs[i + 1]) {
+      const parsedTtl = parseTtlInput(rawArgs[++i]);
+      if (!parsedTtl.invalid) defaultTtl = parsedTtl.ttl;
+    } else if (a === "--rekey-every" && rawArgs[i + 1]) {
+      const rawN = rawArgs[++i].trim().toLowerCase();
+      if (rawN === "off" || rawN === "0") autoRekeyEvery = 0;
+      else if (/^\d+$/.test(rawN) && Number(rawN) >= 1 && Number(rawN) <= 1000) {
+        autoRekeyEvery = Number(rawN);
+      }
     } else {
       words.push(a);
     }
@@ -2381,10 +2830,16 @@ ${C.bold}Quick start:${C.reset}
 
   await startTerminalChat(target.phrase, {
     pin,
+    decoyPin,
+    duress,
     nick,
     label: target.label,
     relayUrl,
     proxyUrl,
+    explicitTor,
+    allowDirect,
+    defaultTtl,
+    autoRekeyEvery,
   });
 }
 
