@@ -84,12 +84,14 @@ import io.openbit.btc.BtcAddressResult
 import io.openbit.btc.BtcEngine
 import io.openbit.btc.HIGH_VALUE_THRESHOLD_SATS
 import io.openbit.btc.LightningResult
+import io.openbit.btc.SettlementState
 import io.openbit.state.ChainEngine
 import io.openbit.state.DecodedBlock
 import io.openbit.state.FoldedChainState
 import io.openbit.ui.theme.OpenBitColors
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -117,12 +119,10 @@ fun ChatScreen(
   val context = LocalContext.current
   val activity = context as? Activity
 
-  // Enforce FLAG_SECURE on Chat / Wallet UI so screenshots, recordings, and task switcher previews are blocked.
+  // Enforce FLAG_SECURE on Chat / Wallet UI (never clear on dispose so Dialer stays protected after /lock).
   DisposableEffect(activity) {
     activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    onDispose {
-      activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    }
+    onDispose {}
   }
 
   var composerText by remember { mutableStateOf("") }
@@ -252,7 +252,7 @@ fun ChatScreen(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Column(modifier = Modifier.padding(16.dp)) {
-              Text("Zero-Knowledge Ledger Ready", color = OpenBitColors.Green, fontWeight = FontWeight.Bold)
+              Text("Encrypted Ledger Ready", color = OpenBitColors.Green, fontWeight = FontWeight.Bold)
               Spacer(modifier = Modifier.height(4.dp))
               Text(
                 text = "Type a message, tap ₿ for Bitcoin /pay, or type / for encrypted commands (/drop, /poll, /wallet, /rekey, /lock).",
@@ -701,14 +701,16 @@ private fun BlockCard(
           val settlements = state.settlements[block.height]?.values.orEmpty()
           for (s in settlements) {
             val txt = when {
-              s.replayBlocked -> "⚠ ${s.alias}: TxID replay blocked"
-              s.verifiedOnChain -> "✓ ${s.alias}: verified on-chain (${s.confirmations ?: 0} conf)"
+              s.replayBlocked || s.state == SettlementState.REPLAY_BLOCKED -> "⚠ ${s.alias}: TxID replay blocked"
+              s.verifiedOnChain -> "✓ ${s.alias}: verified (${s.confirmations ?: 0} conf)"
+              s.state == SettlementState.CLAIMED_UNVERIFIED && s.txid != null ->
+                "⏳ ${s.alias}: claimed txid ${s.txid.take(8)}… (unverified locally)"
               s.settledVia == "nwc" -> "⚡ ${s.alias}: Paid via NWC${if (s.paidSats != null) " (${BtcEngine.formatSats(s.paidSats)})" else ""}"
               else -> "⚡ ${s.alias}: marked paid"
             }
             Text(
               text = txt,
-              color = if (s.replayBlocked) OpenBitColors.Alert else OpenBitColors.Green,
+              color = if (s.replayBlocked) OpenBitColors.Alert else if (s.verifiedOnChain || s.settledVia == "nwc") OpenBitColors.Green else OpenBitColors.Amber,
               fontFamily = FontFamily.Monospace,
               fontSize = 11.5.sp,
             )
@@ -1071,6 +1073,8 @@ private fun PaySheetDialog(
                 }
               }
               val note = noteInput.trim().ifEmpty { "Bitcoin group split" }
+              val (snapParticipants, snapCount, snapPerPeer) =
+                ChainEngine.createSplitSnapshot(state.folded, sats, state.pubFp)
               onSendEnvelope(
                 "split",
                 note,
@@ -1078,6 +1082,9 @@ private fun PaySheetDialog(
                   put("sats", JsonPrimitive(sats))
                   put("btc", JsonPrimitive(BtcEngine.satsToBtc(sats)))
                   put("asset", JsonPrimitive("BTC"))
+                  put("participants", buildJsonArray { snapParticipants.forEach { add(JsonPrimitive(it)) } })
+                  put("participantCount", JsonPrimitive(snapCount))
+                  put("perPeerSats", JsonPrimitive(snapPerPeer))
                   if (addr != null) put("address", JsonPrimitive(addr))
                 },
                 null,

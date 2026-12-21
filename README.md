@@ -1,9 +1,9 @@
 # openbit (Open Bit)
 
-**Zero-knowledge encrypted sidegroup ledger & Bitcoin-only settlement CLI + Stealth Android APK.**  
+**End-to-end encrypted sidegroup ledger & Bitcoin-only settlement CLI + Stealth Android APK.**  
 MIT Licensed. No public website. No app store. Distributed directly via GitHub source & signed GitHub Releases.
 
-Every PC terminal (`bin/openbit.mjs`) and native Android phone (`android/`) speaks the exact same wire-level **PayloadV2** cryptography so terminals and phones communicate and settle BTC seamlessly.
+Every PC terminal (`bin/openbit.mjs`) and native Android phone (`android/`) speaks the exact same wire-level **PayloadV3 / PayloadV2** cryptography so terminals and phones communicate and settle BTC seamlessly.
 
 ---
 
@@ -33,25 +33,28 @@ openbit 4829 --tor
 # Use a self-hosted blind relay (including Tor .onion hidden services)
 openbit 4829 --relay http://yourhiddenservice.onion:8787 --tor
 
+# Optional durable identity (default is ephemeral per-session identity)
+openbit 4829 --durable-id
+
 # Configure default Tor proxy / custom relay in ~/.openbit/config.json (mode 0600)
 openbit setup
 ```
 
-- **Creator Passcode Gate**: Starting a fresh room (`openbit 4982`) prompts the creator to set and confirm a 4–32 character case-sensitive passcode; subsequent peers must match it (5 wrong tries lock for 60s).
+- **Creator Passcode Gate (`v4` Argon2id)**: Starting a fresh room (`openbit 4982`) prompts the creator to set and confirm an 8–64 character case-sensitive passcode; subsequent peers must match it (exponential rate-limited cooldown after 5 wrong tries).
 - **1-Click NWC Wallet Linking**: Pair your external Lightning wallet (`Alby Hub`, `Phoenixd`, `Zeus`, `Mutiny`, `Umbrel`) via `/wallet connect nostr+walletconnect://...` (stored AES-256-GCM encrypted in `~/.openbit/wallet.enc`, mode `0600`), or launch `bitcoin:` desktop wallet URIs.
 
 ---
 
 ## 2. Native Android Stealth APK (`android/`)
 
-Distributed strictly via **GitHub Releases** (or built from source with `./gradlew assembleDebug`).
+Distributed strictly via **signed GitHub Releases** (or built from source with `./gradlew assembleDebug`).
 
 ### Stealth & Hardening Features
 - **Disguised Dialer Launcher**: Appears as a clean dark `Dialer` app with a monochrome keypad icon. Dialing a 4–12 digit channel code (e.g., `4829` + Call) derives keys and enters the encrypted ledger; short or carrier test codes (`*#06#`) display `"Connection problem or invalid MMI code."`
 - **Stock Dialer Secret Code**: Registers `android.provider.Telephony.SECRET_CODE` (`*#*#2482#*#*`) on ROMs that permit broadcast activity launches.
-- **Channel & Tor Options**: Long-press `*` (or tap `⋮`) in the Dialer for optional 2FA PIN, custom passphrase, custom blind relay URL, and **Tor SOCKS5h (`127.0.0.1:9050` via Orbot)**.
-- **Screenshot & Recording Block**: Enforces `WindowManager.LayoutParams.FLAG_SECURE` on the active chat/wallet screen and sets `android:allowBackup="false"`.
-- **Instant Panic Lock**: One-tap lock or `/lock` / `/nuke` zeros in-memory AES/HMAC key bytes and returns immediately to the disguised Dialer.
+- **Channel & Tor Options**: Long-press `*` (or tap `⋮`) in the Dialer for optional passcode, custom room name, custom HTTPS/`.onion` blind relay URL, and **Tor SOCKS5h (`127.0.0.1:9050` via Orbot)**. Cleartext `http://` is blocked for non-loopback non-onion endpoints, and `.onion` fails closed without Tor.
+- **Screenshot & Background Auto-Lock**: Enforces `WindowManager.LayoutParams.FLAG_SECURE` across the entire app, sets `android:allowBackup="false"`, and auto-locks active sessions after backgrounding.
+- **Instant Panic Lock & `/nuke`**: `/lock` wipes in-memory keys and returns to the disguised Dialer; `/nuke` also deletes the `AndroidKeyStore` NWC alias and local preferences.
 - **Zero Dangerous Permissions**: Requests only `android.permission.INTERNET`.
 
 ### Verify APK Checksum
@@ -72,29 +75,29 @@ cd android
 
 ## 3. Self-Hosted Blind Relay (`relay/server.mjs`)
 
-Run a zero-dependency blind append-only relay on any VPS or Tor Hidden Service (`.onion`) with zero cloud accounts:
+Run a zero-dependency blind append-only storage relay on any VPS or Tor Hidden Service (`.onion`) with zero cloud accounts:
 
 ```sh
 # RAM-only ephemeral mode (zero disk writes)
 node relay/server.mjs --host 127.0.0.1 --port 8787 --ephemeral
 
-# Or with JSON persistence (mode 0600)
+# Or with atomic JSON persistence (mode 0600)
 node relay/server.mjs --host 127.0.0.1 --port 8787 --data ./openbit-relay.json
 ```
 
-The relay stores **only** opaque 64-hex room fingerprints, unlinkable `nd_<14hex>` per-block aliases, and padded AES-256-GCM ciphertexts.
+The relay is a single untrusted append-only store (not a decentralized consensus system) holding **only** opaque 64-hex room fingerprints, unlinkable `nd_<14hex>` per-block aliases, and padded AES-256-GCM ciphertexts.
 
 ---
 
 ## 4. Cryptographic Architecture & Bitcoin `/pay` Parity
 
-- **Key Derivation (`v2`)**: `PBKDF2-HMAC-SHA256` (310,000 iterations) + `HKDF-SHA256` domain separation (`bitchain:v2:auth`, `cipher`, `presence`, `tag`, `ratchet`). Room phrases and PINs never leave the client.
+- **Key Derivation (`v4` / `v3` / `v2`)**: New gated rooms use **Argon2id** (`m=32768 KiB, t=2, p=1`) with a random 128-bit per-room salt + `HKDF-SHA256` domain separation (`openbit:v4:auth`, `cipher`, `presence`, `tag`, `ratchet`, `gate-verifier`). Legacy `v3` (`PBKDF2 600k`) and `v2` (`PBKDF2 310k`) rooms remain compatible.
 - **Authenticated Encryption**: `AES-256-GCM` with `epochAad` (`<fingerprint>` / `<fingerprint>:e<N>`) and fixed-bucket RFC 8259 trailing-space padding (`1024`, `4096`, `14400` bytes).
-- **Sender Authentication**: Ephemeral `ECDSA P-256` (`secp256r1`) keypair per session (`64-byte IEEE P1363` wire signatures, converted cleanly via `derToP1363` / `p1363ToDer` on Android) + client PoW (`00` prefix).
-- **Forward-Secret Ratchet (`/rekey`)**: One-way `HMAC-SHA256` epoch key ratcheting with a 30-second grace key for in-flight blocks.
+- **Sender Authentication (`v3`)**: `ECDSA P-256` (`secp256r1`) keypair (`64-byte IEEE P1363` wire signatures), full 256-bit `pubFp` derived independently from received pubkey, deterministic canonical signed envelopes covering version/kind/alias/pubFp/seq/text/meta/ttl/epoch/roomFp, and `(pubFp, clientSeq)` replay protection.
+- **Epoch Key Rotation (`/rekey`)**: Legacy symmetric `HMAC-SHA256` PSK epoch key rotation (isolates epoch keys by AAD; **not** MLS RFC 9420 TreeKEM post-compromise forward secrecy — see [SECURITY.md](SECURITY.md)).
 - **Bitcoin-Only Settlement**:
-  - Mainnet Bech32/Bech32m (`bc1q` / `bc1p`) and BOLT-11 (`lnbc...`) validation — testnet, regtest, legacy `1.../3...`, and non-BTC tickers are blocked.
-  - Exact integer satoshi math (`1 BTC = 100,000,000 sats`), visual edge highlighting (`first 8 · middle · last 6`), BIP-21 QR & native wallet intent (`bitcoin:...` / `lightning:...`), Mempool `txid` verification (`/verifytx`), and anti-replay protection.
+  - Mainnet Bech32/Bech32m (`bc1q` / `bc1p`) and full BOLT-11 (`lnbc...` with signature, expiry, `payment_hash`, and amount checks) — testnet, regtest, legacy `1.../3...`, and non-BTC tickers are blocked.
+  - Explicit settlement states (`REQUESTED` → `MEMPOOL_SEEN` → `CONFIRMING` → `CONFIRMED` → `FINAL` / `REORGED` / `INVALID`), confirmation policy (`--min-conf`, default 1), immutable split participant snapshots, TxID replay protection, NIP-44 v2 NWC with explicit NIP-04 fallback, and `SHA-256(preimage) == payment_hash` checks.
 
 ---
 
@@ -103,10 +106,11 @@ The relay stores **only** opaque 64-hex room fingerprints, unlinkable `nd_<14hex
 ```sh
 npm test
 npm run lint
-cd android && ./gradlew testDebugUnitTest assembleDebug
+npm run format:check
+cd android && ./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
 
 ## 6. License & Security
 
 - Licensed under the [MIT License](LICENSE).
-- See [SECURITY.md](SECURITY.md) for responsible disclosure.
+- See [SECURITY.md](SECURITY.md) for responsible disclosure and threat model details.

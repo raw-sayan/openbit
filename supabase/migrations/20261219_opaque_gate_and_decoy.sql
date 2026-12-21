@@ -1,7 +1,7 @@
--- Klein-Bottle security hardening migration for Supabase:
+-- Opaque room gate, client PoW, and dual-branch decoy verifier migration for Supabase:
 --  1. Opaque room labels ('sealed') — stops leaking dial codes or phrase words to rooms.label.
 --  2. Client PoW + sliding-window rate limiting + replay cache on probe_gate / join_room / claim_gate_and_join / verify_gate_and_join.
---  3. Optional Klein-loop decoy/duress verifier hash on room_gates + exponential lockout escalation.
+--  3. Optional dual-branch decoy/duress verifier hash on room_gates + exponential lockout escalation.
 
 CREATE SCHEMA IF NOT EXISTS openbit_internal;
 REVOKE ALL ON SCHEMA openbit_internal FROM PUBLIC;

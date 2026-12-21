@@ -353,10 +353,19 @@ fun DialerScreen(
           OutlinedTextField(
             value = relayDraft,
             onValueChange = { relayDraft = it },
-            label = { Text("Server / Relay URL (http://... or .onion)") },
-            placeholder = { Text("http://xxxx.onion:8787") },
+            label = { Text("Server / Relay URL (https:// or .onion)") },
+            placeholder = { Text("https://relay.example or http://xxxx.onion:8787") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
+          )
+          Text(
+            text = if (torDraft) {
+              "Tor active: IP hidden from relay. Relay still sees room fingerprint, block count, timing & bucket size."
+            } else {
+              "Direct mode: your IP address and timing metadata are visible to the relay/Mempool servers."
+            },
+            color = if (torDraft) OpenBitColors.TextMuted else OpenBitColors.Amber,
+            fontSize = 11.sp,
           )
           Row(
             modifier = Modifier.fillMaxWidth(),

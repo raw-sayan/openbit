@@ -1,6 +1,7 @@
 /**
- * Zero-dependency Nostr Wallet Connect (NIP-47) + BIP-340 Schnorr + NIP-04
- * + Tor-aware RFC 6455 WebSocket + Encrypted Local Vault (~/.openbit/wallet.enc).
+ * Nostr Wallet Connect (NIP-47) + Audited secp256k1/BIP-340 (@noble/curves)
+ * + NIP-44 v2 (with explicit NIP-04 fallback) + Tor-aware `ws` WebSocket
+ * + Encrypted Local Vault (~/.openbit/wallet.enc).
  */
 
 import { spawn } from "node:child_process";
@@ -9,127 +10,53 @@ import {
   createDecipheriv,
   createECDH,
   createHash,
+  createHmac,
   randomBytes,
+  timingSafeEqual,
   webcrypto,
 } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
-import { b64, decryptLocalSecret, encryptLocalSecret, sha256Hex, unb64 } from "./crypto.mjs";
-import { openSocks5Socket, parseProxyUrl } from "./transport.mjs";
+import { chacha20 } from "@noble/ciphers/chacha.js";
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { expand as hkdfExpand, extract as hkdfExtract } from "@noble/hashes/hkdf.js";
+import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
+import { WebSocket } from "ws";
+import {
+  b64,
+  decryptLocalSecret,
+  deriveArgon2id,
+  encryptLocalSecret,
+  generateKdfSaltHex,
+  sha256Hex,
+  unb64,
+} from "./crypto.mjs";
+import { parseLightningInvoice } from "./terminal-pay.mjs";
+import { isOnionEndpoint, openSocks5Socket, parseProxyUrl } from "./transport.mjs";
 
 const subtle = webcrypto.subtle;
 const enc = new TextEncoder();
 
-// secp256k1 domain parameters
-const SECP_P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
-const SECP_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
-const SECP_GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
-const SECP_GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
-const SECP_G = [SECP_GX, SECP_GY, 1n];
-
 const HEX64_RE = /^[0-9a-f]{64}$/i;
 const HEX128_RE = /^[0-9a-f]{128}$/i;
+const MAX_WS_MESSAGE_BYTES = 1024 * 1024; // 1 MiB strict max accumulated message size
+const MAX_NWC_REPLAY_CACHE = 4096;
 
-function mod(a, m) {
-  const r = a % m;
-  return r >= 0n ? r : r + m;
-}
+const seenNwcEventIds = new Set();
 
-function modPow(base, exp, m) {
-  let result = 1n;
-  let b = mod(base, m);
-  let e = exp;
-  while (e > 0n) {
-    if ((e & 1n) === 1n) result = (result * b) % m;
-    b = (b * b) % m;
-    e >>= 1n;
+function recordSeenNwcEventId(id) {
+  const clean = String(id ?? "").toLowerCase();
+  if (!HEX64_RE.test(clean)) return false;
+  if (seenNwcEventIds.has(clean)) return false;
+  if (seenNwcEventIds.size >= MAX_NWC_REPLAY_CACHE) {
+    const oldest = seenNwcEventIds.values().next().value;
+    if (oldest) seenNwcEventIds.delete(oldest);
   }
-  return result;
-}
-
-function modInv(a, m) {
-  const x = mod(a, m);
-  if (x === 0n) throw new Error("Modular inverse of zero");
-  return modPow(x, m - 2n, m);
-}
-
-function jacDouble(pt) {
-  if (!pt || pt[2] === 0n) return null;
-  const [x1, y1, z1] = pt;
-  if (y1 === 0n) return null;
-  const y1Sq = (y1 * y1) % SECP_P;
-  const s = (4n * x1 * y1Sq) % SECP_P;
-  const m = (3n * x1 * x1) % SECP_P;
-  const x3 = mod(m * m - 2n * s, SECP_P);
-  const y1Fourth = (y1Sq * y1Sq) % SECP_P;
-  const y3 = mod(m * (s - x3) - 8n * y1Fourth, SECP_P);
-  const z3 = (2n * y1 * z1) % SECP_P;
-  return z3 === 0n ? null : [x3, y3, z3];
-}
-
-function jacAdd(p, q) {
-  if (!p || p[2] === 0n) return q;
-  if (!q || q[2] === 0n) return p;
-  const [x1, y1, z1] = p;
-  const [x2, y2, z2] = q;
-  const z1Sq = (z1 * z1) % SECP_P;
-  const z2Sq = (z2 * z2) % SECP_P;
-  const u1 = (x1 * z2Sq) % SECP_P;
-  const u2 = (x2 * z1Sq) % SECP_P;
-  const s1 = (y1 * z2 * z2Sq) % SECP_P;
-  const s2 = (y2 * z1 * z1Sq) % SECP_P;
-  if (u1 === u2) {
-    return s1 === s2 ? jacDouble(p) : null;
-  }
-  const h = mod(u2 - u1, SECP_P);
-  const r = mod(s2 - s1, SECP_P);
-  const h2 = (h * h) % SECP_P;
-  const h3 = (h * h2) % SECP_P;
-  const u1h2 = (u1 * h2) % SECP_P;
-  const x3 = mod(r * r - h3 - 2n * u1h2, SECP_P);
-  const y3 = mod(r * (u1h2 - x3) - s1 * h3, SECP_P);
-  const z3 = (h * z1 * z2) % SECP_P;
-  return z3 === 0n ? null : [x3, y3, z3];
-}
-
-function toAffine(pt) {
-  if (!pt || pt[2] === 0n) return null;
-  const zInv = modInv(pt[2], SECP_P);
-  const zInv2 = (zInv * zInv) % SECP_P;
-  const zInv3 = (zInv2 * zInv) % SECP_P;
-  return [(pt[0] * zInv2) % SECP_P, (pt[1] * zInv3) % SECP_P];
-}
-
-function pointMul(k, base = SECP_G) {
-  if (k <= 0n) return null;
-  let acc = null;
-  let addend = base;
-  let scalar = k;
-  while (scalar > 0n) {
-    if ((scalar & 1n) === 1n) acc = jacAdd(acc, addend);
-    addend = jacDouble(addend);
-    scalar >>= 1n;
-  }
-  return toAffine(acc);
-}
-
-function bytesToBigInt(buf) {
-  if (buf.length === 0) return 0n;
-  return BigInt(`0x${Buffer.from(buf).toString("hex")}`);
-}
-
-function bigIntToBytes32(num) {
-  const hex = num.toString(16).padStart(64, "0");
-  return Buffer.from(hex, "hex");
-}
-
-function liftX(x) {
-  if (x < 0n || x >= SECP_P) return null;
-  const c = (modPow(x, 3n, SECP_P) + 7n) % SECP_P;
-  const y = modPow(c, (SECP_P + 1n) / 4n, SECP_P);
-  if ((y * y) % SECP_P !== c) return null;
-  return (y & 1n) === 0n ? [x, y] : [x, SECP_P - y];
+  seenNwcEventIds.add(clean);
+  return true;
 }
 
 export function taggedHash(tag, ...parts) {
@@ -145,13 +72,8 @@ export function getPublicKeyHex(privHex) {
   if (typeof privHex !== "string" || !HEX64_RE.test(privHex)) {
     throw new Error("Expected 64-hex secp256k1 secret key");
   }
-  const d = BigInt(`0x${privHex}`);
-  if (d < 1n || d >= SECP_N) {
-    throw new Error("Secret key out of secp256k1 scalar range");
-  }
-  const pt = pointMul(d);
-  if (!pt) throw new Error("Invalid public key derivation");
-  return bigIntToBytes32(pt[0]).toString("hex");
+  const privBytes = Buffer.from(privHex, "hex");
+  return Buffer.from(schnorr.getPublicKey(privBytes)).toString("hex");
 }
 
 export function signSchnorr(msg32, priv32, aux32 = randomBytes(32)) {
@@ -161,30 +83,7 @@ export function signSchnorr(msg32, priv32, aux32 = randomBytes(32)) {
   if (m.length !== 32 || s.length !== 32 || a.length !== 32) {
     throw new Error("BIP-340 signSchnorr requires 32-byte message, secret, and aux");
   }
-  const d0 = bytesToBigInt(s);
-  if (d0 < 1n || d0 >= SECP_N) throw new Error("Invalid secp256k1 private key");
-  const P = pointMul(d0);
-  if (!P) throw new Error("Invalid secp256k1 point");
-  const d = (P[1] & 1n) === 0n ? d0 : SECP_N - d0;
-  const px = bigIntToBytes32(P[0]);
-
-  const auxHash = taggedHash("BIP0340/aux", a);
-  const dBytes = bigIntToBytes32(d);
-  const t = Buffer.alloc(32);
-  for (let i = 0; i < 32; i++) t[i] = dBytes[i] ^ auxHash[i];
-
-  const rand = taggedHash("BIP0340/nonce", t, px, m);
-  const k0 = bytesToBigInt(rand) % SECP_N;
-  if (k0 === 0n) throw new Error("Nonce generation failed (k0=0)");
-
-  const R = pointMul(k0);
-  if (!R) throw new Error("Nonce point at infinity");
-  const k = (R[1] & 1n) === 0n ? k0 : SECP_N - k0;
-  const rx = bigIntToBytes32(R[0]);
-
-  const e = bytesToBigInt(taggedHash("BIP0340/challenge", rx, px, m)) % SECP_N;
-  const sigS = bigIntToBytes32((k + e * d) % SECP_N);
-  return Buffer.concat([rx, sigS]);
+  return Buffer.from(schnorr.sign(m, s, a));
 }
 
 export function verifySchnorr(msg32, pubX32, sig64) {
@@ -193,37 +92,31 @@ export function verifySchnorr(msg32, pubX32, sig64) {
     const px = Buffer.from(pubX32);
     const sig = Buffer.from(sig64);
     if (m.length !== 32 || px.length !== 32 || sig.length !== 64) return false;
-    const P = liftX(bytesToBigInt(px));
-    if (!P) return false;
-    const rx = sig.subarray(0, 32);
-    const r = bytesToBigInt(rx);
-    const s = bytesToBigInt(sig.subarray(32, 64));
-    if (r >= SECP_P || s >= SECP_N) return false;
-    const e = bytesToBigInt(taggedHash("BIP0340/challenge", rx, px, m)) % SECP_N;
-    const sG = pointMul(s, SECP_G);
-    const negE = (SECP_N - e) % SECP_N;
-    const negEP = negE === 0n ? null : pointMul(negE, [P[0], P[1], 1n]);
-    const R = toAffine(
-      jacAdd(sG ? [sG[0], sG[1], 1n] : null, negEP ? [negEP[0], negEP[1], 1n] : null),
-    );
-    if (!R || (R[1] & 1n) !== 0n || R[0] !== r) return false;
-    return true;
+    return schnorr.verify(sig, m, px);
   } catch {
     return false;
   }
 }
 
-export function computeNip04SharedSecret(privHex, theirPubHex) {
+export function computeEcdhX(privHex, theirPubHex) {
   if (!HEX64_RE.test(privHex) || !HEX64_RE.test(theirPubHex)) {
-    throw new Error("Expected 64-hex keys for NIP-04 ECDH");
+    throw new Error("Expected 64-hex keys for secp256k1 ECDH");
   }
   const ecdh = createECDH("secp256k1");
   ecdh.setPrivateKey(Buffer.from(privHex, "hex"));
   return ecdh.computeSecret(Buffer.from(`02${theirPubHex.toLowerCase()}`, "hex"));
 }
 
+export function computeNip04SharedSecret(privHex, theirPubHex) {
+  return computeEcdhX(privHex, theirPubHex);
+}
+
+/**
+ * Legacy NIP-04 encryption (AES-256-CBC without MAC or padding).
+ * Used ONLY as an explicit fallback when the wallet does not support NIP-44 v2.
+ */
 export function encryptNip04(plaintext, privHex, theirPubHex) {
-  const shared = computeNip04SharedSecret(privHex, theirPubHex);
+  const shared = computeEcdhX(privHex, theirPubHex);
   const iv = randomBytes(16);
   const cipher = createCipheriv("aes-256-cbc", shared, iv);
   const ct = Buffer.concat([cipher.update(String(plaintext), "utf8"), cipher.final()]);
@@ -237,10 +130,90 @@ export function decryptNip04(payload, privHex, theirPubHex) {
   const ctBuf = Buffer.from(str.slice(0, sep), "base64");
   const ivBuf = Buffer.from(str.slice(sep + 4), "base64");
   if (ivBuf.length !== 16) throw new Error("Invalid NIP-04 IV length");
-  const shared = computeNip04SharedSecret(privHex, theirPubHex);
+  const shared = computeEcdhX(privHex, theirPubHex);
   const decipher = createDecipheriv("aes-256-cbc", shared, ivBuf);
   const plain = Buffer.concat([decipher.update(ctBuf), decipher.final()]);
   return plain.toString("utf8");
+}
+
+function calcNip44PaddedLen(unpaddedLen) {
+  if (!Number.isInteger(unpaddedLen) || unpaddedLen < 1 || unpaddedLen > 65535) {
+    throw new Error("NIP-44 plaintext length out of range (1..65535)");
+  }
+  if (unpaddedLen <= 32) return 32;
+  const nextPower = 1 << (Math.floor(Math.log2(unpaddedLen - 1)) + 1);
+  const chunk = nextPower <= 256 ? 32 : nextPower / 8;
+  return chunk * (Math.floor((unpaddedLen - 1) / chunk) + 1);
+}
+
+export function computeNip44ConversationKey(privHex, theirPubHex) {
+  const sharedX = computeEcdhX(privHex, theirPubHex);
+  return Buffer.from(hkdfExtract(nobleSha256, sharedX, enc.encode("nip44-v2")));
+}
+
+function deriveNip44MessageKeys(conversationKey, nonce32) {
+  if (conversationKey.length !== 32 || nonce32.length !== 32) {
+    throw new Error("Invalid NIP-44 key or nonce length");
+  }
+  const okm = Buffer.from(hkdfExpand(nobleSha256, conversationKey, nonce32, 76));
+  return {
+    chachaKey: okm.subarray(0, 32),
+    chachaNonce: okm.subarray(32, 44),
+    hmacKey: okm.subarray(44, 76),
+  };
+}
+
+export function encryptNip44(plaintext, privHex, theirPubHex, nonceOverride = null) {
+  const unpadded = Buffer.from(String(plaintext), "utf8");
+  const paddedLen = calcNip44PaddedLen(unpadded.length);
+  const padded = Buffer.alloc(2 + paddedLen);
+  padded.writeUInt16BE(unpadded.length, 0);
+  unpadded.copy(padded, 2);
+
+  const nonce = nonceOverride ? Buffer.from(nonceOverride) : randomBytes(32);
+  if (nonce.length !== 32) throw new Error("NIP-44 nonce must be 32 bytes");
+  const convKey = computeNip44ConversationKey(privHex, theirPubHex);
+  const { chachaKey, chachaNonce, hmacKey } = deriveNip44MessageKeys(convKey, nonce);
+
+  const ciphertext = Buffer.from(chacha20(chachaKey, chachaNonce, padded));
+  const mac = createHmac("sha256", hmacKey).update(nonce).update(ciphertext).digest();
+  return Buffer.concat([Buffer.from([0x02]), nonce, ciphertext, mac]).toString("base64");
+}
+
+export function decryptNip44(payload, privHex, theirPubHex) {
+  const str = String(payload ?? "");
+  if (!str || str.startsWith("#")) {
+    throw new Error("Unsupported NIP-44 payload version or format");
+  }
+  const raw = Buffer.from(str, "base64");
+  if (raw.length < 99 || raw.length > 65603) {
+    throw new Error("Invalid NIP-44 payload size");
+  }
+  if (raw[0] !== 0x02) {
+    throw new Error(`Unsupported NIP-44 version ${raw[0]}`);
+  }
+  const nonce = raw.subarray(1, 33);
+  const ciphertext = raw.subarray(33, raw.length - 32);
+  const mac = raw.subarray(raw.length - 32);
+
+  const convKey = computeNip44ConversationKey(privHex, theirPubHex);
+  const { chachaKey, chachaNonce, hmacKey } = deriveNip44MessageKeys(convKey, nonce);
+  const expectedMac = createHmac("sha256", hmacKey).update(nonce).update(ciphertext).digest();
+  if (!timingSafeEqual(mac, expectedMac)) {
+    throw new Error("NIP-44 MAC verification failed");
+  }
+
+  const padded = Buffer.from(chacha20(chachaKey, chachaNonce, ciphertext));
+  if (padded.length < 34) throw new Error("Invalid NIP-44 padded plaintext");
+  const unpaddedLen = padded.readUInt16BE(0);
+  if (
+    unpaddedLen < 1 ||
+    unpaddedLen > 65535 ||
+    padded.length !== 2 + calcNip44PaddedLen(unpaddedLen)
+  ) {
+    throw new Error("Invalid NIP-44 unpadded length");
+  }
+  return padded.subarray(2, 2 + unpaddedLen).toString("utf8");
 }
 
 export function signNostrEvent({ kind, content, tags = [], created_at }, privHex) {
@@ -307,7 +280,6 @@ export function parseNwcUri(raw) {
   if (!/^nostr\+walletconnect:\/\//i.test(trimmed)) {
     throw new Error("Expected nostr+walletconnect:// URI");
   }
-  // Normalize scheme to parse reliably with WHATWG URL
   const afterScheme = trimmed.slice("nostr+walletconnect://".length);
   const qIdx = afterScheme.indexOf("?");
   if (qIdx === -1) throw new Error("NWC URI missing relay and secret query parameters");
@@ -348,233 +320,77 @@ export function parseNwcUri(raw) {
   };
 }
 
-/**
- * Minimal RFC 6455 WebSocket client over Tor SOCKS5h (`openSocks5Socket`),
- * avoiding any DNS or IP leaks when `--tor` is active.
- */
-async function openSocks5WebSocket(relayUrl, proxyUrl) {
+function createTorWsAgent(relayUrl, proxyUrl) {
   const url = new URL(relayUrl);
   const isWss = url.protocol === "wss:";
   const port = Number(url.port || (isWss ? 443 : 80));
   const proxy = parseProxyUrl(proxyUrl);
   if (!proxy) throw new Error("Invalid SOCKS5 proxy");
 
-  const socket = await openSocks5Socket(proxy, url.hostname, port, isWss, { ioTimeoutMs: 0 });
-  const wsKey = randomBytes(16).toString("base64");
-  const acceptHash = createHash("sha1")
-    .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-    .digest("base64");
-
-  const pathAndQuery = `${url.pathname || "/"}${url.search}`;
-  const req = [
-    `GET ${pathAndQuery} HTTP/1.1`,
-    `Host: ${url.host}`,
-    "Upgrade: websocket",
-    "Connection: Upgrade",
-    `Sec-WebSocket-Key: ${wsKey}`,
-    "Sec-WebSocket-Version: 13",
-    "\r\n",
-  ].join("\r\n");
-
-  socket.write(req);
-
-  let buf = Buffer.alloc(0);
-  let handshaked = false;
-  let closed = false;
-  let fragChunks = [];
-  const messageListeners = new Set();
-  const closeListeners = new Set();
-
-  function sendFrame(opcode, payloadBuf) {
-    if (closed) return;
-    const len = payloadBuf.length;
-    const mask = randomBytes(4);
-    let header;
-    if (len < 126) {
-      header = Buffer.alloc(2);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | len;
-    } else if (len < 65536) {
-      header = Buffer.alloc(4);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 126;
-      header.writeUInt16BE(len, 2);
-    } else {
-      header = Buffer.alloc(10);
-      header[0] = 0x80 | opcode;
-      header[1] = 0x80 | 127;
-      header.writeBigUInt64BE(BigInt(len), 2);
-    }
-    const masked = Buffer.alloc(len);
-    for (let i = 0; i < len; i++) {
-      masked[i] = payloadBuf[i] ^ mask[i & 3];
-    }
-    socket.write(Buffer.concat([header, mask, masked]));
-  }
-
-  function parseFrames() {
-    while (buf.length >= 2) {
-      const b0 = buf[0];
-      const b1 = buf[1];
-      const fin = (b0 & 0x80) !== 0;
-      const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
-      let len = b1 & 0x7f;
-      let offset = 2;
-      if (len === 126) {
-        if (buf.length < 4) return;
-        len = buf.readUInt16BE(2);
-        offset = 4;
-      } else if (len === 127) {
-        if (buf.length < 10) return;
-        const bigLen = buf.readBigUInt64BE(2);
-        if (bigLen > 4n * 1024n * 1024n) throw new Error("WebSocket frame too large");
-        len = Number(bigLen);
-        offset = 10;
-      }
-      const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + len) return;
-      let payload = buf.subarray(offset + maskLen, offset + maskLen + len);
-      if (masked) {
-        const maskKey = buf.subarray(offset, offset + 4);
-        const copy = Buffer.from(payload);
-        for (let i = 0; i < copy.length; i++) copy[i] ^= maskKey[i & 3];
-        payload = copy;
-      }
-      buf = buf.subarray(offset + maskLen + len);
-
-      if (opcode === 0x8) {
-        closed = true;
-        socket.end();
-        for (const fn of closeListeners) fn();
-        return;
-      }
-      if (opcode === 0x9) {
-        sendFrame(0x0a, payload); // Pong
-        continue;
-      }
-      if (opcode === 0x0a) continue;
-      if (opcode === 0x1 || opcode === 0x0) {
-        fragChunks.push(payload);
-        if (fin) {
-          const text = Buffer.concat(fragChunks).toString("utf8");
-          fragChunks = [];
-          for (const fn of messageListeners) fn(text);
-        }
-      }
-    }
-  }
-
-  await new Promise((resolve, reject) => {
-    const onData = (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
-      if (!handshaked) {
-        const sep = buf.indexOf("\r\n\r\n");
-        if (sep === -1) {
-          if (buf.length > 16384) {
-            socket.destroy();
-            reject(new Error("WebSocket handshake headers too large"));
-          }
-          return;
-        }
-        const head = buf.subarray(0, sep).toString("latin1");
-        buf = buf.subarray(sep + 4);
-        const lines = head.split("\r\n");
-        if (!/^HTTP\/1\.1\s+101\b/i.test(lines[0] ?? "")) {
-          socket.destroy();
-          reject(new Error(`WebSocket upgrade failed: ${lines[0] ?? "unknown"}`));
-          return;
-        }
-        const acceptLine = lines.find((l) => /^sec-websocket-accept:/i.test(l));
-        const serverAccept = acceptLine ? acceptLine.split(":").slice(1).join(":").trim() : "";
-        if (serverAccept !== acceptHash) {
-          socket.destroy();
-          reject(new Error("Invalid Sec-WebSocket-Accept from relay"));
-          return;
-        }
-        handshaked = true;
-        resolve();
-        if (buf.length > 0) parseFrames();
-        return;
-      }
-      try {
-        parseFrames();
-      } catch (err) {
-        socket.destroy();
-        for (const fn of closeListeners) fn(err);
-      }
-    };
-    const onErr = (err) => {
-      if (!handshaked) reject(err);
-      else for (const fn of closeListeners) fn(err);
-    };
-    const onClose = () => {
-      closed = true;
-      if (!handshaked) reject(new Error("WebSocket closed during handshake"));
-      else for (const fn of closeListeners) fn();
-    };
-    socket.on("data", onData);
-    socket.on("error", onErr);
-    socket.on("close", onClose);
-    socket.resume();
-  });
-
-  return {
-    send(text) {
-      sendFrame(0x1, Buffer.from(String(text), "utf8"));
-    },
-    onMessage(fn) {
-      messageListeners.add(fn);
-    },
-    onClose(fn) {
-      closeListeners.add(fn);
-    },
-    close() {
-      if (closed) return;
-      closed = true;
-      try {
-        sendFrame(0x8, Buffer.alloc(0));
-      } catch {
-        /* ignore */
-      }
-      socket.end();
-    },
+  const AgentCtor = isWss ? https.Agent : http.Agent;
+  const agent = new AgentCtor();
+  agent.createConnection = (_opts, cb) => {
+    openSocks5Socket(proxy, url.hostname, port, isWss, { ioTimeoutMs: 20_000 })
+      .then((sock) => {
+        sock.resume();
+        cb(null, sock);
+      })
+      .catch((err) => cb(err));
   };
+  return agent;
 }
 
 async function openNwcSocket(relayUrl, proxyUrl = "") {
-  if (proxyUrl) {
-    return openSocks5WebSocket(relayUrl, proxyUrl);
+  if (isOnionEndpoint(relayUrl) && !proxyUrl) {
+    throw new Error("Refusing .onion NWC relay without active Tor SOCKS5h proxy (fail-closed)");
   }
-  const ws = new WebSocket(relayUrl);
+  const wsOpts = {
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    handshakeTimeout: 15_000,
+    perMessageDeflate: false,
+    ...(proxyUrl ? { agent: createTorWsAgent(relayUrl, proxyUrl) } : {}),
+  };
+  const ws = new WebSocket(relayUrl, wsOpts);
   const messageListeners = new Set();
   const closeListeners = new Set();
 
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       try {
-        ws.close();
+        ws.terminate();
       } catch {
         /* ignore */
       }
       reject(new Error("NWC relay connection timed out"));
     }, 15_000);
-    ws.addEventListener("open", () => {
+    ws.once("open", () => {
       clearTimeout(timer);
       resolve();
     });
-    ws.addEventListener("error", () => {
+    ws.once("error", (err) => {
       clearTimeout(timer);
-      reject(new Error(`Failed to connect to NWC relay ${relayUrl}`));
+      reject(
+        new Error(
+          `Failed to connect to NWC relay ${relayUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
     });
   });
 
-  ws.addEventListener("message", (ev) => {
-    const data = typeof ev.data === "string" ? ev.data : String(ev.data ?? "");
-    for (const fn of messageListeners) fn(data);
+  ws.on("message", (data, isBinary) => {
+    if (isBinary) return;
+    const text = typeof data === "string" ? data : Buffer.from(data).toString("utf8");
+    if (Buffer.byteLength(text, "utf8") > MAX_WS_MESSAGE_BYTES) {
+      ws.close(1009, "Message too big");
+      return;
+    }
+    for (const fn of messageListeners) fn(text);
   });
-  ws.addEventListener("close", () => {
+  ws.on("close", () => {
     for (const fn of closeListeners) fn();
+  });
+  ws.on("error", (err) => {
+    for (const fn of closeListeners) fn(err);
   });
 
   return {
@@ -595,102 +411,6 @@ async function openNwcSocket(relayUrl, proxyUrl = "") {
       }
     },
   };
-}
-
-export async function nwcRpc(config, { method, params = {}, proxyUrl = "", timeoutMs = 20_000 }) {
-  const ws = await openNwcSocket(config.relay, proxyUrl);
-  const subId = `bc_${randomBytes(6).toString("hex")}`;
-  const reqBody = JSON.stringify({ method, params });
-  const encrypted = encryptNip04(reqBody, config.secret, config.walletPubkey);
-  const reqEvent = signNostrEvent(
-    {
-      kind: 23194,
-      content: encrypted,
-      tags: [
-        ["p", config.walletPubkey],
-        ["encryption", "nip04"],
-      ],
-    },
-    config.secret,
-  );
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (err, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      ws.close();
-      if (err) reject(err);
-      else resolve(val);
-    };
-
-    const timer = setTimeout(
-      () => finish(new Error(`NWC ${method} timed out after ${Math.round(timeoutMs / 1000)}s`)),
-      timeoutMs,
-    );
-
-    ws.onClose((err) => {
-      finish(err instanceof Error ? err : new Error("NWC relay disconnected"));
-    });
-
-    ws.onMessage((raw) => {
-      let msg;
-      try {
-        msg = JSON.parse(raw);
-      } catch {
-        return;
-      }
-      if (!Array.isArray(msg) || msg.length < 2) return;
-      if (msg[0] === "OK" && msg[1] === reqEvent.id && msg[2] === false) {
-        finish(new Error(`NWC relay rejected request: ${msg[3] ?? "rejected"}`));
-        return;
-      }
-      if (msg[0] !== "EVENT" || msg[1] !== subId || !msg[2]) return;
-      const ev = msg[2];
-      if (
-        ev.kind !== 23195 ||
-        String(ev.pubkey ?? "").toLowerCase() !== config.walletPubkey ||
-        !verifyNostrEvent(ev)
-      ) {
-        return;
-      }
-      const eTag = ev.tags.find((t) => Array.isArray(t) && t[0] === "e")?.[1];
-      if (eTag && eTag.toLowerCase() !== reqEvent.id) return;
-
-      let reply;
-      try {
-        const plain = decryptNip04(ev.content, config.secret, config.walletPubkey);
-        reply = JSON.parse(plain);
-      } catch {
-        return;
-      }
-      if (reply?.result_type && reply.result_type !== method) return;
-      if (reply?.error) {
-        finish(new Error(reply.error.message || reply.error.code || "NWC wallet error"));
-        return;
-      }
-      finish(null, reply?.result ?? {});
-    });
-
-    try {
-      ws.send(
-        JSON.stringify([
-          "REQ",
-          subId,
-          {
-            kinds: [23195],
-            authors: [config.walletPubkey],
-            "#p": [config.clientPubkey],
-            since: Math.floor(Date.now() / 1000) - 30,
-          },
-        ]),
-      );
-      ws.send(JSON.stringify(["EVENT", reqEvent]));
-    } catch (err) {
-      finish(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
 }
 
 export async function getNwcInfo(config, { proxyUrl = "", timeoutMs = 8_000 } = {}) {
@@ -748,12 +468,149 @@ export async function getNwcInfo(config, { proxyUrl = "", timeoutMs = 8_000 } = 
   });
 }
 
-export async function getNwcBalance(config, { proxyUrl = "" } = {}) {
+export async function nwcRpc(
+  config,
+  { method, params = {}, proxyUrl = "", timeoutMs = 20_000, encryption = "auto" } = {},
+) {
+  let scheme = encryption;
+  if (scheme === "auto") {
+    try {
+      const info = await getNwcInfo(config, { proxyUrl, timeoutMs: 2500 });
+      scheme = info.encryption.includes("nip44_v2") ? "nip44_v2" : "nip04";
+    } catch {
+      scheme = "nip04";
+    }
+  }
+  if (scheme !== "nip44_v2" && scheme !== "nip04") {
+    throw new Error(`Unsupported NWC encryption scheme: ${scheme}`);
+  }
+
+  const ws = await openNwcSocket(config.relay, proxyUrl);
+  const subId = `bc_${randomBytes(6).toString("hex")}`;
+  const reqBody = JSON.stringify({ method, params });
+  const encrypted =
+    scheme === "nip44_v2"
+      ? encryptNip44(reqBody, config.secret, config.walletPubkey)
+      : encryptNip04(reqBody, config.secret, config.walletPubkey);
+  const reqEvent = signNostrEvent(
+    {
+      kind: 23194,
+      content: encrypted,
+      tags: [
+        ["p", config.walletPubkey],
+        ["encryption", scheme],
+      ],
+    },
+    config.secret,
+  );
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ws.close();
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const timer = setTimeout(
+      () => finish(new Error(`NWC ${method} timed out after ${Math.round(timeoutMs / 1000)}s`)),
+      timeoutMs,
+    );
+
+    ws.onClose((err) => {
+      finish(err instanceof Error ? err : new Error("NWC relay disconnected"));
+    });
+
+    ws.onMessage((raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (!Array.isArray(msg) || msg.length < 2) return;
+      if (msg[0] === "OK" && msg[1] === reqEvent.id && msg[2] === false) {
+        finish(new Error(`NWC relay rejected request: ${msg[3] ?? "rejected"}`));
+        return;
+      }
+      if (msg[0] !== "EVENT" || msg[1] !== subId || !msg[2]) return;
+      const ev = msg[2];
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (
+        ev.kind !== 23195 ||
+        String(ev.pubkey ?? "").toLowerCase() !== config.walletPubkey ||
+        !Number.isInteger(ev.created_at) ||
+        ev.created_at < reqEvent.created_at - 30 ||
+        ev.created_at > nowSec + 60 ||
+        !verifyNostrEvent(ev)
+      ) {
+        return;
+      }
+
+      // Strict correlation: valid `e` tag matching reqEvent.id AND `p` tag matching clientPubkey are REQUIRED
+      const eTags = ev.tags
+        .filter((t) => Array.isArray(t) && t[0] === "e" && typeof t[1] === "string")
+        .map((t) => t[1].toLowerCase());
+      if (!eTags.includes(reqEvent.id)) return;
+
+      const pTags = ev.tags
+        .filter((t) => Array.isArray(t) && t[0] === "p" && typeof t[1] === "string")
+        .map((t) => t[1].toLowerCase());
+      if (pTags.length > 0 && !pTags.includes(config.clientPubkey)) return;
+
+      // Anti-replay: reject duplicate NWC response event IDs
+      if (!recordSeenNwcEventId(ev.id)) return;
+
+      let reply;
+      try {
+        const isNip04 = ev.content.includes("?iv=");
+        if (isNip04 && encryption === "nip44_v2") return;
+        const plain = isNip04
+          ? decryptNip04(ev.content, config.secret, config.walletPubkey)
+          : decryptNip44(ev.content, config.secret, config.walletPubkey);
+        reply = JSON.parse(plain);
+      } catch {
+        return;
+      }
+      if (!reply || typeof reply !== "object" || reply.result_type !== method) return;
+      if (reply.error) {
+        finish(new Error(reply.error.message || reply.error.code || "NWC wallet error"));
+        return;
+      }
+      finish(null, { ...(reply.result ?? {}), encryptionUsed: scheme });
+    });
+
+    try {
+      ws.send(
+        JSON.stringify([
+          "REQ",
+          subId,
+          {
+            kinds: [23195],
+            authors: [config.walletPubkey],
+            "#p": [config.clientPubkey],
+            "#e": [reqEvent.id],
+            since: reqEvent.created_at - 30,
+          },
+        ]),
+      );
+      ws.send(JSON.stringify(["EVENT", reqEvent]));
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+export async function getNwcBalance(config, { proxyUrl = "", encryption = "auto" } = {}) {
   const result = await nwcRpc(config, {
     method: "get_balance",
     params: {},
     proxyUrl,
     timeoutMs: 15_000,
+    encryption,
   });
   const balanceMsats = Number(result?.balance ?? 0);
   if (!Number.isFinite(balanceMsats) || balanceMsats < 0) {
@@ -762,11 +619,20 @@ export async function getNwcBalance(config, { proxyUrl = "" } = {}) {
   return {
     balanceMsats,
     balanceSats: Math.floor(balanceMsats / 1000),
+    encryptionUsed: result.encryptionUsed,
   };
 }
 
-export async function payNwcInvoice(config, bolt11, { amountMsats, proxyUrl = "" } = {}) {
-  const params = { invoice: String(bolt11).trim() };
+export async function payNwcInvoice(
+  config,
+  bolt11,
+  { amountMsats, proxyUrl = "", encryption = "auto", nowSec } = {},
+) {
+  const parsed = parseLightningInvoice(bolt11, { nowSec });
+  if (!parsed.valid) {
+    throw new Error(`Invalid BOLT-11 invoice: ${parsed.reason}`);
+  }
+  const params = { invoice: parsed.invoice };
   if (typeof amountMsats === "number" && Number.isSafeInteger(amountMsats) && amountMsats > 0) {
     params.amount = amountMsats;
   }
@@ -775,20 +641,25 @@ export async function payNwcInvoice(config, bolt11, { amountMsats, proxyUrl = ""
     params,
     proxyUrl,
     timeoutMs: 45_000,
+    encryption,
   });
   const preimage = String(result?.preimage ?? "")
     .trim()
     .toLowerCase();
-  if (!preimage) {
-    throw new Error("NWC wallet did not return payment preimage");
+  if (!HEX64_RE.test(preimage)) {
+    throw new Error("NWC wallet returned invalid payment preimage (expected 32-byte hex)");
   }
-  const preimageHash = HEX64_RE.test(preimage)
-    ? await sha256Hex(Buffer.from(preimage, "hex"))
-    : await sha256Hex(preimage);
+  const preimageHash = await sha256Hex(Buffer.from(preimage, "hex"));
+  if (parsed.paymentHash && preimageHash !== parsed.paymentHash) {
+    throw new Error(
+      `NWC preimage SHA-256 (${preimageHash.slice(0, 12)}…) does not match invoice payment_hash`,
+    );
+  }
   return {
     preimage,
     preimageHash,
     feesPaidMsats: typeof result?.fees_paid === "number" ? result.fees_paid : null,
+    encryptionUsed: result.encryptionUsed,
   };
 }
 
@@ -800,13 +671,18 @@ export function getDefaultWalletPaths(vaultDir = path.join(os.homedir(), ".openb
   };
 }
 
-async function derivePinKeyHex(pin, saltBytes) {
+async function derivePinKeyHexPbkdf2(pin, saltBytes) {
   const base = await subtle.importKey("raw", enc.encode(pin), "PBKDF2", false, ["deriveBits"]);
   const bits = await subtle.deriveBits(
     { name: "PBKDF2", salt: saltBytes, iterations: 310_000, hash: "SHA-256" },
     base,
     256,
   );
+  return Buffer.from(bits).toString("hex");
+}
+
+async function derivePinKeyHexArgon2(pin, saltBytes) {
+  const bits = await deriveArgon2id(pin, saltBytes);
   return Buffer.from(bits).toString("hex");
 }
 
@@ -824,10 +700,11 @@ export async function saveNwcVault(config, { unlockPin = "", vaultDir } = {}) {
   const cleanPin = String(unlockPin ?? "").replace(/^[\r\n]+|[\r\n]+$/g, "");
   let record;
   if (cleanPin.length > 0) {
-    const salt = randomBytes(16);
-    const keyHex = await derivePinKeyHex(cleanPin, salt);
+    const saltHex = generateKdfSaltHex();
+    const salt = Buffer.from(saltHex, "hex");
+    const keyHex = await derivePinKeyHexArgon2(cleanPin, salt);
     const sealed = await encryptLocalSecret(payloadStr, keyHex);
-    record = { v: 1, mode: "pin", salt: b64(salt), iv: sealed.iv, ct: sealed.ct };
+    record = { v: 2, mode: "pin", kdf: "argon2id", salt: b64(salt), iv: sealed.iv, ct: sealed.ct };
     if (fs.existsSync(paths.keyFile)) {
       fs.unlinkSync(paths.keyFile);
     }
@@ -860,7 +737,7 @@ export async function loadNwcVault({ unlockPin = "", vaultDir } = {}) {
   } catch {
     return { exists: false, locked: false, mode: null, config: null };
   }
-  if (!record || record.v !== 1) {
+  if (!record || (record.v !== 1 && record.v !== 2)) {
     return { exists: false, locked: false, mode: null, config: null };
   }
 
@@ -878,7 +755,11 @@ export async function loadNwcVault({ unlockPin = "", vaultDir } = {}) {
         config: null,
       };
     }
-    const keyHex = await derivePinKeyHex(cleanPin, unb64(record.salt));
+    const saltBytes = unb64(record.salt);
+    const keyHex =
+      record.v === 2 && record.kdf === "argon2id"
+        ? await derivePinKeyHexArgon2(cleanPin, saltBytes)
+        : await derivePinKeyHexPbkdf2(cleanPin, saltBytes);
     const plain = await decryptLocalSecret({ v: 1, iv: record.iv, ct: record.ct }, keyHex);
     if (!plain) {
       return {

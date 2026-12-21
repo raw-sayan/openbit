@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * OpenBit zero-cloud blind relay server (Node 22, zero dependencies).
+ * OpenBit zero-cloud blind relay server (Node 22+, zero external dependencies).
  *
- * Stores ONLY opaque room fingerprints, blinded per-block tags, and
- * AES-256-GCM ciphertexts. Ideal for self-hosting on a VPS or Tor .onion
- * hidden service with `--ephemeral` (RAM-only) or JSON file persistence.
+ * NOTE: This is a single untrusted/blind append-only storage relay — NOT a
+ * decentralized consensus network. It stores ONLY opaque room fingerprints,
+ * blinded per-block tags, and AES-256-GCM ciphertexts.
  *
  * Usage:
- *   node relay/server.mjs [--port 8787] [--host 127.0.0.1] [--ephemeral] [--data ./openbit-relay.json]
+ *   node relay/server.mjs [--port 8787] [--host 127.0.0.1] [--ephemeral] [--data ./openbit-relay.json] [--trust-proxy 127.0.0.1]
  */
 
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -16,41 +16,108 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const VALID_KINDS = new Set(["msg", "pay", "location", "event", "panic", "system"]);
-const MAX_ROOMS = 2000;
-const MAX_BLOCKS_PER_ROOM = 10000;
+const VALID_KINDS = new Set(["msg", "pay", "location", "event", "panic", "system", "rekey"]);
+const DEFAULT_MAX_ROOMS = 2000;
+const DEFAULT_MAX_BLOCKS_PER_ROOM = 10000;
+const DEFAULT_MAX_TOTAL_BLOCKS = 50000;
+const DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+const MAX_CIPHERTEXT_CHARS = 32768;
+const MAX_HTTP_BODY_BYTES = 65536;
+const MAX_RATE_BUCKETS = 10000;
+const MAX_POW_REPLAY = 20000;
+const MAX_COMMIT_REPLAY = 10000;
+const MIN_TTL_SEC = 1;
+const MAX_TTL_SEC = 86400;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX64_RE = /^[0-9a-f]{64}$/i;
+const HEX32_RE = /^[0-9a-f]{32}$/i;
 
 function sha256(text) {
   return createHash("sha256").update(text).digest("hex");
+}
+
+function hasForbiddenKeys(val, depth = 0) {
+  if (depth > 8 || val === null || typeof val !== "object") return false;
+  if (Array.isArray(val)) {
+    return val.some((item) => hasForbiddenKeys(item, depth + 1));
+  }
+  for (const key of Object.getOwnPropertyNames(val)) {
+    if (FORBIDDEN_KEYS.has(key)) return true;
+    if (hasForbiddenKeys(val[key], depth + 1)) return true;
+  }
+  return false;
+}
+
+function normalizeIp(raw) {
+  const s = String(raw ?? "").trim();
+  if (s.startsWith("::ffff:")) return s.slice(7);
+  return s || "unknown";
+}
+
+function blockByteEstimate(b) {
+  if (!b || typeof b !== "object") return 0;
+  return (
+    String(b.ciphertext ?? "").length +
+    String(b.iv ?? "").length +
+    String(b.alias ?? "").length +
+    256
+  );
 }
 
 /**
  * Create an isolated in-memory/file-backed blind ledger engine.
  * Exported for unit testing and standalone execution.
  */
-export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimits = {} } = {}) {
+export function createBlindRelay({
+  dataFile = null,
+  powDifficulty = 4,
+  rateLimits = {},
+  quotas = {},
+  trustedProxies = [],
+} = {}) {
   const limits = {
     probePerIpPerMin: rateLimits.probePerIpPerMin ?? 12,
     probeGlobalPerMin: rateLimits.probeGlobalPerMin ?? 60,
     createPerIpPerMin: rateLimits.createPerIpPerMin ?? 5,
     createGlobalPerMin: rateLimits.createGlobalPerMin ?? 30,
     verifyPerIpPerMin: rateLimits.verifyPerIpPerMin ?? 10,
+    verifyGlobalPerMin: rateLimits.verifyGlobalPerMin ?? 120,
+    fetchPerIpPerMin: rateLimits.fetchPerIpPerMin ?? 180,
+    fetchGlobalPerMin: rateLimits.fetchGlobalPerMin ?? 1000,
+    commitPerIpPerMin: rateLimits.commitPerIpPerMin ?? 60,
+    commitPerRoomPerMin: rateLimits.commitPerRoomPerMin ?? 120,
+    commitGlobalPerMin: rateLimits.commitGlobalPerMin ?? 600,
+    verifyChainPerIpPerMin: rateLimits.verifyChainPerIpPerMin ?? 30,
     rpcPerIpPerMin: rateLimits.rpcPerIpPerMin ?? 240,
   };
 
+  const quota = {
+    maxRooms: quotas.maxRooms ?? DEFAULT_MAX_ROOMS,
+    maxBlocksPerRoom: quotas.maxBlocksPerRoom ?? DEFAULT_MAX_BLOCKS_PER_ROOM,
+    maxTotalBlocks: quotas.maxTotalBlocks ?? DEFAULT_MAX_TOTAL_BLOCKS,
+    maxTotalBytes: quotas.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES,
+  };
+
+  const trustedProxySet = new Set(trustedProxies.map((ip) => normalizeIp(ip)).filter(Boolean));
+
   /** @type {Map<string, { id: string, code_hash: string, label: string, genesis_hash: string, created_at: string }>} */
   const rooms = new Map();
-  /** @type {Map<string, Array<{ id: string, height: number, alias: string, kind: string, ciphertext: string, iv: string, prev_hash: string, hash: string, nonce: number, created_at: string, expires_at: number | null }>>} */
+  /** @type {Map<string, Array<any>>} */
   const blocksByRoom = new Map();
-  /** @type {Map<string, { verifierHash: string, decoyVerifierHash: string | null, failCount: number, lockCount: number, lockedUntilMs: number | null, createdAt: string }>} */
+  /** @type {Map<string, { verifierHash: string, decoyVerifierHash: string | null, primaryCodeHash: string | null, decoyCodeHash: string | null, kdfVersion: number, kdfSalt: string | null, failCount: number, lockCount: number, lockedUntilMs: number | null, createdAt: string }>} */
   const gates = new Map();
+  /** @type {Set<string>} */
+  const gatedCodeHashes = new Set();
   /** @type {Map<string, number[]>} */
   const rateWindows = new Map();
   /** @type {Map<string, number>} */
   const powReplay = new Map();
+  /** @type {Map<string, number>} */
+  const commitReplay = new Map();
+
+  let totalBlocks = 0;
+  let totalBytes = 0;
 
   function rpcError(message, statusCode = 400) {
     const err = new Error(message);
@@ -58,9 +125,32 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     return err;
   }
 
+  function pruneBoundedMap(map, nowMs, maxSize) {
+    for (const [k, exp] of map.entries()) {
+      if (exp <= nowMs) map.delete(k);
+    }
+    while (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
   function consumeRateLimit(bucket, maxHits, windowMs = 60_000, nowMs = Date.now()) {
     if (!Number.isFinite(maxHits) || maxHits <= 0) return;
     const cutoff = nowMs - windowMs;
+    if (!rateWindows.has(bucket) && rateWindows.size >= MAX_RATE_BUCKETS) {
+      for (const [k, timestamps] of rateWindows.entries()) {
+        const freshList = timestamps.filter((t) => t > cutoff);
+        if (freshList.length === 0) rateWindows.delete(k);
+        else rateWindows.set(k, freshList);
+        if (rateWindows.size < MAX_RATE_BUCKETS) break;
+      }
+      if (rateWindows.size >= MAX_RATE_BUCKETS) {
+        const oldestKey = rateWindows.keys().next().value;
+        if (oldestKey !== undefined) rateWindows.delete(oldestKey);
+      }
+    }
     const arr = rateWindows.get(bucket) ?? [];
     const fresh = arr.filter((t) => t > cutoff);
     if (fresh.length >= maxHits) {
@@ -87,14 +177,25 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     if (!digest.startsWith("0".repeat(powDifficulty))) {
       throw rpcError("Invalid client proof-of-work", 400);
     }
-    for (const [k, exp] of powReplay.entries()) {
-      if (exp <= nowMs) powReplay.delete(k);
-    }
+    pruneBoundedMap(powReplay, nowMs, MAX_POW_REPLAY);
     const replayKey = `${op}|${cleanTarget}|${ts}|${nonce}`;
     if (powReplay.has(replayKey)) {
       throw rpcError("Proof-of-work already redeemed", 429);
     }
     powReplay.set(replayKey, nowMs + 240_000);
+  }
+
+  function recomputeStorageAccounting() {
+    let blocks = 0;
+    let bytes = 0;
+    for (const list of blocksByRoom.values()) {
+      blocks += list.length;
+      for (const b of list) {
+        bytes += blockByteEstimate(b);
+      }
+    }
+    totalBlocks = blocks;
+    totalBytes = bytes;
   }
 
   function evictStaleRooms(nowMs = Date.now()) {
@@ -107,21 +208,50 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       );
       const createdMs = Date.parse(room.created_at);
       if (!hasLiveBlock && Number.isFinite(createdMs) && createdMs < staleCutoff) {
-        rooms.delete(fp);
-        blocksByRoom.delete(room.id);
-        evicted += 1;
-        if (rooms.size < MAX_ROOMS) break;
+        if (gatedCodeHashes.has(fp)) {
+          for (const [gid, g] of gates.entries()) {
+            if (g.primaryCodeHash === fp || g.decoyCodeHash === fp) {
+              const gCreated = Date.parse(g.createdAt);
+              if (Number.isFinite(gCreated) && gCreated < staleCutoff) {
+                for (const branchFp of [g.primaryCodeHash, g.decoyCodeHash]) {
+                  if (!branchFp) continue;
+                  const branchRoom = rooms.get(branchFp);
+                  if (branchRoom) blocksByRoom.delete(branchRoom.id);
+                  rooms.delete(branchFp);
+                  gatedCodeHashes.delete(branchFp);
+                }
+                gates.delete(gid);
+                evicted += 1;
+              }
+              break;
+            }
+          }
+        } else {
+          rooms.delete(fp);
+          blocksByRoom.delete(room.id);
+          evicted += 1;
+        }
+        if (rooms.size < quota.maxRooms) break;
       }
     }
-    if (gates.size >= MAX_ROOMS) {
+    if (gates.size >= quota.maxRooms) {
       for (const [gid, g] of gates.entries()) {
         const createdMs = Date.parse(g.createdAt);
         if (Number.isFinite(createdMs) && createdMs < staleCutoff) {
+          for (const branchFp of [g.primaryCodeHash, g.decoyCodeHash]) {
+            if (!branchFp) continue;
+            const branchRoom = rooms.get(branchFp);
+            if (branchRoom) blocksByRoom.delete(branchRoom.id);
+            rooms.delete(branchFp);
+            gatedCodeHashes.delete(branchFp);
+          }
           gates.delete(gid);
-          if (gates.size < MAX_ROOMS) break;
+          evicted += 1;
+          if (gates.size < quota.maxRooms) break;
         }
       }
     }
+    if (evicted > 0) recomputeStorageAccounting();
     return evicted;
   }
 
@@ -129,6 +259,7 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     if (!dataFile || !fs.existsSync(dataFile)) return;
     try {
       const parsed = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+      if (hasForbiddenKeys(parsed)) return;
       if (Array.isArray(parsed?.rooms)) {
         for (const r of parsed.rooms) {
           if (
@@ -138,12 +269,17 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
             HEX64_RE.test(r.code_hash) &&
             typeof r.id === "string" &&
             UUID_RE.test(r.id) &&
-            rooms.size < MAX_ROOMS
+            typeof r.genesis_hash === "string" &&
+            HEX64_RE.test(r.genesis_hash) &&
+            rooms.size < quota.maxRooms
           ) {
             rooms.set(r.code_hash.toLowerCase(), {
-              ...r,
+              id: r.id,
               code_hash: r.code_hash.toLowerCase(),
               label: "sealed",
+              genesis_hash: r.genesis_hash.toLowerCase(),
+              created_at:
+                typeof r.created_at === "string" ? r.created_at : new Date().toISOString(),
             });
           }
         }
@@ -151,13 +287,34 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       if (parsed?.blocks && typeof parsed.blocks === "object" && !Array.isArray(parsed.blocks)) {
         for (const [k, list] of Object.entries(parsed.blocks)) {
           if (FORBIDDEN_KEYS.has(k) || !UUID_RE.test(k) || !Array.isArray(list)) continue;
-          const sanitized = list.slice(0, MAX_BLOCKS_PER_ROOM).map((b) => {
-            if (!b || typeof b !== "object") return b;
-            const copy = { ...b };
-            // Strip legacy _seed fields from pre-patch snapshots so shredded ciphertexts cannot linger
-            delete copy._seed;
-            return copy;
-          });
+          const sanitized = [];
+          for (const b of list.slice(0, quota.maxBlocksPerRoom)) {
+            if (!b || typeof b !== "object") continue;
+            if (totalBlocks >= quota.maxTotalBlocks || totalBytes >= quota.maxTotalBytes) break;
+            const copy = {
+              id: typeof b.id === "string" ? b.id : randomUUID(),
+              height: Number.isInteger(b.height) ? b.height : sanitized.length + 1,
+              alias: typeof b.alias === "string" ? b.alias.slice(0, 32) : "sealed",
+              kind: typeof b.kind === "string" && VALID_KINDS.has(b.kind) ? b.kind : "msg",
+              ciphertext: typeof b.ciphertext === "string" ? b.ciphertext : "",
+              iv: typeof b.iv === "string" ? b.iv : "",
+              prev_hash: typeof b.prev_hash === "string" ? b.prev_hash : "",
+              hash: typeof b.hash === "string" ? b.hash : "",
+              nonce: Number.isInteger(b.nonce) ? b.nonce : 0,
+              created_at:
+                typeof b.created_at === "string" ? b.created_at : new Date().toISOString(),
+              expires_at:
+                typeof b.expires_at === "number" && Number.isFinite(b.expires_at)
+                  ? b.expires_at
+                  : null,
+              hash_version: Number.isInteger(b.hash_version) ? b.hash_version : 1,
+              ...(typeof b._ts === "string" ? { _ts: b._ts } : {}),
+              ...(typeof b._ts_ms === "number" ? { _ts_ms: b._ts_ms } : {}),
+            };
+            totalBlocks += 1;
+            totalBytes += blockByteEstimate(copy);
+            sanitized.push(copy);
+          }
           blocksByRoom.set(k, sanitized);
         }
       }
@@ -170,14 +327,28 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
             HEX64_RE.test(g.gate_id) &&
             typeof g.verifierHash === "string" &&
             HEX64_RE.test(g.verifierHash) &&
-            gates.size < MAX_ROOMS
+            gates.size < quota.maxRooms
           ) {
+            const pHash =
+              typeof g.primaryCodeHash === "string" && HEX64_RE.test(g.primaryCodeHash)
+                ? g.primaryCodeHash.toLowerCase()
+                : null;
+            const dHash =
+              typeof g.decoyCodeHash === "string" && HEX64_RE.test(g.decoyCodeHash)
+                ? g.decoyCodeHash.toLowerCase()
+                : null;
+            if (pHash) gatedCodeHashes.add(pHash);
+            if (dHash) gatedCodeHashes.add(dHash);
             gates.set(g.gate_id.toLowerCase(), {
               verifierHash: g.verifierHash.toLowerCase(),
               decoyVerifierHash:
                 typeof g.decoyVerifierHash === "string" && HEX64_RE.test(g.decoyVerifierHash)
                   ? g.decoyVerifierHash.toLowerCase()
                   : null,
+              primaryCodeHash: pHash,
+              decoyCodeHash: dHash,
+              kdfVersion: Number.isInteger(g.kdfVersion) ? g.kdfVersion : 3,
+              kdfSalt: typeof g.kdfSalt === "string" && HEX32_RE.test(g.kdfSalt) ? g.kdfSalt : null,
               failCount: Number.isInteger(g.failCount) && g.failCount >= 0 ? g.failCount : 0,
               lockCount: Number.isInteger(g.lockCount) && g.lockCount >= 0 ? g.lockCount : 0,
               lockedUntilMs:
@@ -196,12 +367,23 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
 
   function persist() {
     if (!dataFile) return;
+    const dir = path.dirname(dataFile);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const obj = {
+      v: 2,
       rooms: Array.from(rooms.values()),
       blocks: Object.fromEntries(blocksByRoom.entries()),
       gates: Array.from(gates.entries()).map(([gate_id, g]) => ({ gate_id, ...g })),
     };
-    fs.writeFileSync(dataFile, JSON.stringify(obj), { mode: 0o600 });
+    const tmpFile = `${dataFile}.tmp.${process.pid}.${Date.now()}`;
+    const fd = fs.openSync(tmpFile, "w", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(obj), "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpFile, dataFile);
   }
 
   function purgeExpired(nowMs = Date.now()) {
@@ -209,9 +391,12 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     for (const [roomId, list] of blocksByRoom.entries()) {
       for (const b of list) {
         if (b.expires_at !== null && b.expires_at <= nowMs && b.ciphertext !== "__shredded__") {
+          const oldBytes = blockByteEstimate(b);
           b.ciphertext = "__shredded__";
           b.iv = "";
+          b.alias = "shredded";
           delete b._seed;
+          totalBytes = Math.max(0, totalBytes - oldBytes + blockByteEstimate(b));
           removed += 1;
         }
       }
@@ -224,10 +409,10 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
   function createOrLoadRoom(fp) {
     let room = rooms.get(fp);
     if (!room) {
-      if (rooms.size >= MAX_ROOMS) {
+      if (rooms.size >= quota.maxRooms) {
         evictStaleRooms();
       }
-      if (rooms.size >= MAX_ROOMS) {
+      if (rooms.size >= quota.maxRooms) {
         throw rpcError("relay room capacity reached", 429);
       }
       room = {
@@ -260,6 +445,9 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     }
     const fp = p_code_hash.toLowerCase();
     assertValidPow("join_room", fp, p_pow_ts, p_pow_nonce);
+    if (gatedCodeHashes.has(fp)) {
+      throw rpcError("Channel is passcode-protected — use verify_gate_and_join", 403);
+    }
     if (!rooms.has(fp)) {
       consumeRateLimit(`create:ip:${clientKey}`, limits.createPerIpPerMin);
       consumeRateLimit("create:global", limits.createGlobalPerMin);
@@ -278,14 +466,21 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
 
     const gate = gates.get(gateId);
     if (!gate) {
-      return [{ exists: false, locked_seconds: 0 }];
+      return [{ exists: false, locked_seconds: 0, kdf_version: 4, kdf_salt: null }];
     }
     const now = Date.now();
     const lockedSeconds =
       gate.lockedUntilMs && gate.lockedUntilMs > now
         ? Math.ceil((gate.lockedUntilMs - now) / 1000)
         : 0;
-    return [{ exists: true, locked_seconds: lockedSeconds }];
+    return [
+      {
+        exists: true,
+        locked_seconds: lockedSeconds,
+        kdf_version: gate.kdfVersion ?? 3,
+        kdf_salt: gate.kdfSalt ?? null,
+      },
+    ];
   }
 
   function claimGateAndJoin(
@@ -295,6 +490,8 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       p_code_hash,
       p_decoy_verifier = null,
       p_decoy_code_hash = null,
+      p_kdf_version = 3,
+      p_kdf_salt = null,
       p_pow_ts,
       p_pow_nonce,
     },
@@ -309,6 +506,16 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     if (typeof p_code_hash !== "string" || !HEX64_RE.test(p_code_hash)) {
       throw rpcError("invalid room fingerprint", 400);
     }
+    const kdfVersion = p_kdf_version === 4 ? 4 : 3;
+    const kdfSalt =
+      kdfVersion === 4
+        ? typeof p_kdf_salt === "string" && HEX32_RE.test(p_kdf_salt)
+          ? p_kdf_salt.toLowerCase()
+          : (() => {
+              throw rpcError("invalid kdf salt for v4 gate", 400);
+            })()
+        : null;
+
     const hasDecoy = p_decoy_verifier !== null && p_decoy_verifier !== undefined;
     if (hasDecoy) {
       if (typeof p_decoy_verifier !== "string" || !HEX64_RE.test(p_decoy_verifier)) {
@@ -326,6 +533,9 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     }
 
     const gateId = p_gate_id.toLowerCase();
+    const primaryFp = p_code_hash.toLowerCase();
+    const decoyFp = hasDecoy ? p_decoy_code_hash.toLowerCase() : null;
+
     consumeRateLimit(`create:ip:${clientKey}`, limits.createPerIpPerMin);
     consumeRateLimit("create:global", limits.createGlobalPerMin);
     assertValidPow("claim_gate_and_join", gateId, p_pow_ts, p_pow_nonce);
@@ -333,22 +543,31 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     if (gates.has(gateId)) {
       throw rpcError("channel already exists — enter creator passcode", 409);
     }
-    if (gates.size >= MAX_ROOMS) {
+    if (rooms.has(primaryFp) || (decoyFp && rooms.has(decoyFp))) {
+      throw rpcError("room fingerprint already bound", 409);
+    }
+    if (gates.size >= quota.maxRooms) {
       evictStaleRooms();
     }
-    if (gates.size >= MAX_ROOMS) {
+    if (gates.size >= quota.maxRooms) {
       throw rpcError("relay room capacity reached", 429);
     }
 
-    const joined = createOrLoadRoom(p_code_hash.toLowerCase());
-    if (hasDecoy) {
-      createOrLoadRoom(p_decoy_code_hash.toLowerCase());
+    const joined = createOrLoadRoom(primaryFp);
+    gatedCodeHashes.add(primaryFp);
+    if (decoyFp) {
+      createOrLoadRoom(decoyFp);
+      gatedCodeHashes.add(decoyFp);
     }
     gates.set(gateId, {
       verifierHash: sha256(`bitchain-gate:${p_verifier.toLowerCase()}`),
       decoyVerifierHash: hasDecoy
         ? sha256(`bitchain-gate:${p_decoy_verifier.toLowerCase()}`)
         : null,
+      primaryCodeHash: primaryFp,
+      decoyCodeHash: decoyFp,
+      kdfVersion,
+      kdfSalt,
       failCount: 0,
       lockCount: 0,
       lockedUntilMs: null,
@@ -372,24 +591,34 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       throw rpcError("invalid room fingerprint", 400);
     }
     const gateId = p_gate_id.toLowerCase();
+    const candidateFp = p_code_hash.toLowerCase();
     consumeRateLimit(`verify:ip:${clientKey}`, limits.verifyPerIpPerMin);
+    consumeRateLimit("verify:global", limits.verifyGlobalPerMin);
     assertValidPow("verify_gate_and_join", gateId, p_pow_ts, p_pow_nonce);
 
     const gate = gates.get(gateId);
     if (!gate) {
-      throw rpcError("channel not claimed yet", 404);
+      // Uniform auth failure so callers cannot distinguish unclaimed vs wrong passcode via verify endpoint
+      throw rpcError("Wrong channel passcode — access denied", 403);
     }
     const now = Date.now();
     if (gate.lockedUntilMs && gate.lockedUntilMs > now) {
       const waitSec = Math.ceil((gate.lockedUntilMs - now) / 1000);
       throw rpcError(`Too many wrong passcodes — retry in ${waitSec}s`, 429);
     }
+
     const candBuf = Buffer.from(sha256(`bitchain-gate:${p_verifier.toLowerCase()}`), "hex");
     const primaryMatch = timingSafeEqual(candBuf, Buffer.from(gate.verifierHash, "hex"));
     const decoyMatch = gate.decoyVerifierHash
       ? timingSafeEqual(candBuf, Buffer.from(gate.decoyVerifierHash, "hex"))
       : false;
-    if (!primaryMatch && !decoyMatch) {
+
+    // Server-enforced gate-to-room binding: client cannot inject arbitrary p_code_hash
+    const boundPrimaryOk = !gate.primaryCodeHash || candidateFp === gate.primaryCodeHash;
+    const boundDecoyOk = !gate.decoyCodeHash || candidateFp === gate.decoyCodeHash;
+    const validBranch = (primaryMatch && boundPrimaryOk) || (decoyMatch && boundDecoyOk);
+
+    if (!validBranch) {
       gate.failCount = (gate.failCount || 0) + 1;
       if (gate.failCount % 5 === 0) {
         gate.lockCount = (gate.lockCount || 0) + 1;
@@ -403,18 +632,26 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       }
       throw rpcError("Wrong channel passcode — access denied", 403);
     }
+
     gate.failCount = 0;
     gate.lockCount = 0;
     gate.lockedUntilMs = null;
     persist();
-    return createOrLoadRoom(p_code_hash.toLowerCase());
+
+    const targetFp = primaryMatch
+      ? (gate.primaryCodeHash ?? candidateFp)
+      : (gate.decoyCodeHash ?? candidateFp);
+    return createOrLoadRoom(targetFp);
   }
 
-  function fetchBlocks({ p_code_hash, p_after = 0 }) {
+  function fetchBlocks({ p_code_hash, p_after = 0 }, clientKey = "local") {
+    consumeRateLimit(`fetch:ip:${clientKey}`, limits.fetchPerIpPerMin);
+    consumeRateLimit("fetch:global", limits.fetchGlobalPerMin);
     purgeExpired();
     const fp = String(p_code_hash ?? "").toLowerCase();
+    if (!HEX64_RE.test(fp)) throw rpcError("invalid room fingerprint", 400);
     const room = rooms.get(fp);
-    if (!room) throw new Error("room not found");
+    if (!room) throw rpcError("room not found", 404);
     const parsedAfter = Number(p_after ?? 0);
     const after = Number.isFinite(parsedAfter) && parsedAfter >= 0 ? Math.floor(parsedAfter) : 0;
     const list = blocksByRoom.get(room.id) ?? [];
@@ -432,30 +669,44 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
         hash: b.hash,
         nonce: b.nonce,
         created_at: b.created_at,
+        hash_version: b.hash_version ?? 1,
         shredded: b.ciphertext === "__shredded__",
       }));
   }
 
-  function commitBlock({
-    p_code_hash,
-    p_alias,
-    p_ciphertext,
-    p_iv,
-    p_kind = "msg",
-    p_ttl_seconds = null,
-  }) {
+  function commitBlock(
+    {
+      p_code_hash,
+      p_alias,
+      p_ciphertext,
+      p_iv,
+      p_kind = "msg",
+      p_ttl_seconds = null,
+      p_expected_height = null,
+    },
+    clientKey = "local",
+  ) {
+    const fp = String(p_code_hash ?? "").toLowerCase();
+    if (!HEX64_RE.test(fp)) {
+      throw rpcError("invalid room fingerprint", 400);
+    }
+    consumeRateLimit(`commit:ip:${clientKey}`, limits.commitPerIpPerMin);
+    consumeRateLimit(`commit:room:${fp}`, limits.commitPerRoomPerMin);
+    consumeRateLimit("commit:global", limits.commitGlobalPerMin);
+
     if (
       typeof p_ciphertext !== "string" ||
       p_ciphertext.length === 0 ||
-      p_ciphertext.length > 32768
+      p_ciphertext.length > MAX_CIPHERTEXT_CHARS ||
+      p_ciphertext === "__shredded__"
     ) {
-      throw new Error("invalid payload");
+      throw rpcError("invalid payload", 400);
     }
     if (typeof p_alias !== "string" || p_alias.length === 0 || p_alias.length > 32) {
-      throw new Error("invalid alias");
+      throw rpcError("invalid alias", 400);
     }
     if (!VALID_KINDS.has(p_kind)) {
-      throw new Error("invalid block kind");
+      throw rpcError("invalid block kind", 400);
     }
     if (
       typeof p_iv !== "string" ||
@@ -463,29 +714,54 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       p_iv.length > 128 ||
       !/^[A-Za-z0-9+/=_-]+$/.test(p_iv)
     ) {
-      throw new Error("invalid iv");
+      throw rpcError("invalid iv", 400);
     }
-    if (
-      p_ttl_seconds !== null &&
-      p_ttl_seconds !== undefined &&
-      typeof p_ttl_seconds !== "number"
-    ) {
-      throw new Error("invalid ttl");
+    if (p_ttl_seconds !== null && p_ttl_seconds !== undefined) {
+      if (
+        typeof p_ttl_seconds !== "number" ||
+        !Number.isFinite(p_ttl_seconds) ||
+        p_ttl_seconds < MIN_TTL_SEC ||
+        p_ttl_seconds > MAX_TTL_SEC
+      ) {
+        throw rpcError("invalid ttl", 400);
+      }
     }
-    const fp = String(p_code_hash ?? "").toLowerCase();
+
     const room = rooms.get(fp);
-    if (!room) throw new Error("room not found");
+    if (!room) throw rpcError("room not found", 404);
+
+    const nowMs = Date.now();
+    purgeExpired(nowMs);
+    pruneBoundedMap(commitReplay, nowMs, MAX_COMMIT_REPLAY);
+    const replayHash = sha256(`${fp}|${p_ciphertext}|${p_iv}`);
+    if (commitReplay.has(replayHash)) {
+      throw rpcError("duplicate block commit rejected", 409);
+    }
 
     const list = blocksByRoom.get(room.id) ?? [];
-    if (list.length >= MAX_BLOCKS_PER_ROOM) {
-      throw new Error("room block limit reached");
+    if (list.length >= quota.maxBlocksPerRoom) {
+      throw rpcError("room block limit reached", 429);
     }
+    if (totalBlocks >= quota.maxTotalBlocks || totalBytes >= quota.maxTotalBytes) {
+      evictStaleRooms(nowMs);
+      if (totalBlocks >= quota.maxTotalBlocks || totalBytes >= quota.maxTotalBytes) {
+        throw rpcError("relay storage quota reached", 429);
+      }
+    }
+
     const prev = list.length > 0 ? list[list.length - 1] : null;
-    const height = prev ? prev.height + 1 : 1;
+    const currentHeight = prev ? prev.height : 0;
+    if (p_expected_height !== null && p_expected_height !== undefined) {
+      if (!Number.isInteger(p_expected_height) || p_expected_height !== currentHeight) {
+        throw rpcError("chain height conflict — refresh before committing", 409);
+      }
+    }
+
+    const height = currentHeight + 1;
     const prevHash = prev ? prev.hash : room.genesis_hash;
-    const createdAt = new Date().toISOString();
-    const epochSec = (Date.parse(createdAt) / 1000).toFixed(3);
-    const seed = `${prevHash}|${height}|${p_alias}|${p_kind}|${p_ciphertext}|${p_iv}|${epochSec}`;
+    const createdMs = nowMs;
+    const createdAt = new Date(createdMs).toISOString();
+    const seed = `openbit:block:v2|${prevHash}|${height}|${p_alias}|${p_kind}|${p_ciphertext}|${p_iv}|${createdMs}`;
 
     let nonce = 0;
     let hash = "";
@@ -497,7 +773,7 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
 
     const ttlSec =
       typeof p_ttl_seconds === "number" && Number.isFinite(p_ttl_seconds) && p_ttl_seconds > 0
-        ? Math.min(Math.round(p_ttl_seconds), 86400)
+        ? Math.min(Math.max(Math.round(p_ttl_seconds), MIN_TTL_SEC), MAX_TTL_SEC)
         : null;
 
     const row = {
@@ -511,35 +787,46 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       hash,
       nonce,
       created_at: createdAt,
-      expires_at: ttlSec ? Date.now() + ttlSec * 1000 : null,
-      _ts: epochSec,
+      expires_at: ttlSec ? createdMs + ttlSec * 1000 : null,
+      hash_version: 2,
+      _ts_ms: createdMs,
     };
     list.push(row);
     blocksByRoom.set(room.id, list);
+    totalBlocks += 1;
+    totalBytes += blockByteEstimate(row);
+    commitReplay.set(replayHash, nowMs + 60_000);
     persist();
     return [{ id: row.id, height, hash, prev_hash: prevHash, nonce, created_at: createdAt }];
   }
 
-  function verifyChain({ p_code_hash }) {
+  function verifyChain({ p_code_hash }, clientKey = "local") {
+    consumeRateLimit(`verify_chain:ip:${clientKey}`, limits.verifyChainPerIpPerMin);
     const fp = String(p_code_hash ?? "").toLowerCase();
+    if (!HEX64_RE.test(fp)) throw rpcError("invalid room fingerprint", 400);
     const room = rooms.get(fp);
-    if (!room) throw new Error("room not found");
+    if (!room) throw rpcError("room not found", 404);
     const list = blocksByRoom.get(room.id) ?? [];
     let prev = room.genesis_hash;
     let count = 0;
     for (const b of list) {
       count += 1;
-      if (b.prev_hash !== prev) {
+      if (b.prev_hash !== prev || b.height !== count) {
         return [{ valid: false, blocks: count, broken_at: b.height }];
       }
-      if (b.ciphertext === "__shredded__") {
+      if (b.ciphertext === "__shredded__" || !b.ciphertext) {
         if (!HEX64_RE.test(String(b.hash ?? ""))) {
           return [{ valid: false, blocks: count, broken_at: b.height }];
         }
+      } else if ((b.hash_version ?? 1) === 2) {
+        const tsMs = Number.isFinite(b._ts_ms) ? b._ts_ms : Date.parse(b.created_at);
+        const seed = `openbit:block:v2|${b.prev_hash}|${b.height}|${b.alias}|${b.kind}|${b.ciphertext}|${b.iv}|${tsMs}|${b.nonce}`;
+        if (sha256(seed) !== b.hash) {
+          return [{ valid: false, blocks: count, broken_at: b.height }];
+        }
       } else if (typeof b._ts === "string") {
-        const seed = `${b.prev_hash}|${b.height}|${b.alias}|${b.kind}|${b.ciphertext}|${b.iv}|${b._ts}`;
-        const expected = sha256(`${seed}|${b.nonce}`);
-        if (expected !== b.hash) {
+        const seed = `${b.prev_hash}|${b.height}|${b.alias}|${b.kind}|${b.ciphertext}|${b.iv}|${b._ts}|${b.nonce}`;
+        if (sha256(seed) !== b.hash) {
           return [{ valid: false, blocks: count, broken_at: b.height }];
         }
       }
@@ -548,13 +835,42 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     return [{ valid: true, blocks: count, broken_at: null }];
   }
 
+  function resolveClientIp(req) {
+    const remoteIp = normalizeIp(req.socket?.remoteAddress);
+    if (trustedProxySet.size > 0 && trustedProxySet.has(remoteIp)) {
+      const xff = req.headers["x-forwarded-for"];
+      const xffStr = Array.isArray(xff) ? xff[0] : xff;
+      if (typeof xffStr === "string" && xffStr.trim()) {
+        const hops = xffStr
+          .split(",")
+          .map((s) => normalizeIp(s))
+          .filter(Boolean);
+        for (let i = hops.length - 1; i >= 0; i--) {
+          if (!trustedProxySet.has(hops[i])) {
+            return hops[i];
+          }
+        }
+        return hops[0] || remoteIp;
+      }
+    }
+    return remoteIp;
+  }
+
   load();
 
   async function handleHttp(req, res) {
-    const url = new URL(req.url ?? "/", "http://localhost");
+    let url;
+    try {
+      url = new URL(req.url ?? "/", "http://localhost");
+    } catch {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Invalid request URL" }));
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, rooms: rooms.size }));
+      res.end(JSON.stringify({ ok: true, rooms: rooms.size, blocks: totalBlocks }));
       return;
     }
     if (req.method !== "POST" || !url.pathname.startsWith("/rpc/")) {
@@ -562,30 +878,57 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       res.end(JSON.stringify({ error: "Not found" }));
       return;
     }
+
     const op = url.pathname.slice("/rpc/".length);
     const chunks = [];
     let size = 0;
-    for await (const chunk of req) {
-      size += chunk.length;
-      if (size > 65536) {
-        res.writeHead(413, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "Payload too large" }));
-        return;
+    const bodyTimer = setTimeout(() => {
+      try {
+        req.destroy(new Error("Request body timeout"));
+      } catch {
+        /* ignore */
       }
-      chunks.push(chunk);
-    }
+    }, 10_000);
+
     try {
-      const clientKey = req.socket?.remoteAddress || "unknown";
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_HTTP_BODY_BYTES) {
+          clearTimeout(bodyTimer);
+          res.writeHead(413, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Payload too large" }));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      }
+      clearTimeout(bodyTimer);
+    } catch {
+      clearTimeout(bodyTimer);
+      if (!res.headersSent) {
+        res.writeHead(408, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Request timeout" }));
+      }
+      return;
+    }
+
+    try {
+      const clientKey = resolveClientIp(req);
       consumeRateLimit(`rpc:ip:${clientKey}`, limits.rpcPerIpPerMin);
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      const rawBody = Buffer.concat(chunks).toString("utf8") || "{}";
+      const body = JSON.parse(rawBody);
+      if (!body || typeof body !== "object" || Array.isArray(body) || hasForbiddenKeys(body)) {
+        throw rpcError("Invalid JSON request body", 400);
+      }
+
       let out;
       if (op === "join_room") out = joinRoom(body, clientKey);
       else if (op === "probe_gate") out = probeGate(body, clientKey);
       else if (op === "claim_gate_and_join") out = claimGateAndJoin(body, clientKey);
       else if (op === "verify_gate_and_join") out = verifyGateAndJoin(body, clientKey);
-      else if (op === "fetch_blocks") out = fetchBlocks(body);
-      else if (op === "commit_block") out = commitBlock(body);
-      else if (op === "verify_chain") out = verifyChain(body);
+      else if (op === "fetch_blocks") out = fetchBlocks(body, clientKey);
+      else if (op === "commit_block") out = commitBlock(body, clientKey);
+      else if (op === "verify_chain") out = verifyChain(body, clientKey);
       else {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: `Unknown RPC: ${op}` }));
@@ -594,12 +937,18 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(out));
     } catch (err) {
-      const status =
-        err && typeof err === "object" && "statusCode" in err && Number.isInteger(err.statusCode)
-          ? err.statusCode
-          : 400;
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Bad request" }));
+      const isControlled =
+        err && typeof err === "object" && "statusCode" in err && Number.isInteger(err.statusCode);
+      const status = isControlled ? err.statusCode : err instanceof SyntaxError ? 400 : 500;
+      const msg = isControlled
+        ? err.message
+        : err instanceof SyntaxError
+          ? "Malformed JSON body"
+          : "Internal server error";
+      if (!res.headersSent) {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: msg }));
+      }
     }
   }
 
@@ -612,6 +961,9 @@ export function createBlindRelay({ dataFile = null, powDifficulty = 4, rateLimit
     commitBlock,
     verifyChain,
     purgeExpired,
+    persist,
+    resolveClientIp,
+    getStats: () => ({ rooms: rooms.size, totalBlocks, totalBytes, gates: gates.size }),
     handleHttp,
   };
 }
@@ -627,17 +979,46 @@ if (isDirectEntry) {
   let host = "127.0.0.1";
   let ephemeral = false;
   let dataFile = "./openbit-relay.json";
+  const trustedProxies = (process.env.OPENBIT_TRUSTED_PROXIES ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--port" && args[i + 1]) port = Number(args[++i]);
     else if (args[i] === "--host" && args[i + 1]) host = args[++i];
     else if (args[i] === "--ephemeral") ephemeral = true;
     else if (args[i] === "--data" && args[i + 1]) dataFile = args[++i];
+    else if (args[i] === "--trust-proxy" && args[i + 1]) trustedProxies.push(args[++i]);
   }
 
-  const relay = createBlindRelay({ dataFile: ephemeral ? null : dataFile });
-  setInterval(() => relay.purgeExpired(), 30_000).unref();
+  const relay = createBlindRelay({
+    dataFile: ephemeral ? null : dataFile,
+    trustedProxies,
+  });
+  const purgeTimer = setInterval(() => relay.purgeExpired(), 30_000);
+  purgeTimer.unref();
+
   const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  server.requestTimeout = 10_000;
+  server.headersTimeout = 5_000;
+  server.keepAliveTimeout = 5_000;
+  server.maxHeadersCount = 40;
+  server.maxConnections = 256;
+
+  const shutdown = () => {
+    clearInterval(purgeTimer);
+    try {
+      relay.persist();
+    } catch {
+      /* ignore */
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
   server.listen(port, host, () => {
     console.log(
       `openbit blind relay listening on http://${host}:${port} (${ephemeral ? "RAM-only" : dataFile})`,

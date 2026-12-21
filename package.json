@@ -17,11 +17,19 @@
     "relay": "node ./relay/server.mjs",
     "lint": "eslint bin relay tests",
     "format": "prettier --write bin relay tests",
-    "test": "node --test tests/core.test.mjs"
+    "format:check": "prettier --check bin relay tests",
+    "test": "node --test tests/core.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage tests/core.test.mjs",
+    "audit:deps": "npm audit --audit-level=high"
   },
   "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.1",
+    "@noble/hashes": "^2.5.1",
     "@supabase/supabase-js": "^2.112.0",
-    "qrcode": "^1.5.4"
+    "light-bolt11-decoder": "^3.2.0",
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@eslint/js": "^9.32.0",

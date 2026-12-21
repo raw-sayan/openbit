@@ -35,6 +35,7 @@ android {
   packaging {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
+      excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"
     }
   }
 }
@@ -59,6 +60,9 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.kotlinx.serialization.json)
+  implementation(libs.bouncycastle.prov)
+  implementation(libs.secp256k1.kmp)
+  implementation(libs.secp256k1.kmp.jni.android)
   implementation(libs.zxing.core)
 
   debugImplementation(libs.androidx.compose.ui.tooling)
@@ -67,6 +71,7 @@ dependencies {
 
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
+  testImplementation(libs.secp256k1.kmp.jni.jvm)
 
   androidTestImplementation(libs.androidx.test.core)
   androidTestImplementation(libs.androidx.test.ext.junit)

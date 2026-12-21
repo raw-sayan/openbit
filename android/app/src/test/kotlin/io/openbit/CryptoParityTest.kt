@@ -91,12 +91,77 @@ class CryptoParityTest {
   }
 
   @Test
+  fun v3CanonicalEnvelopeArgon2V4AndBlockHashV2MatchNodeVectors() {
+    val credsV4 = CryptoEngine.computeGateCredentials(
+      phrase = "epoch drift flint ember",
+      passcode = "INDD-4982",
+      version = "v4",
+      kdfSalt = "00112233445566778899aabbccddeeff",
+    )
+    assertEquals("bd07f0915f174be445b04e4cdd815d4fea645e531f8f8b964b5b86de377f5e96", credsV4.gateId)
+    assertEquals("488dc0efb840ae9db23e2fda36ad06c26a1f902a977064376585d7868bfb3a9b", credsV4.verifier)
+    assertEquals("f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed", credsV4.bundle.fingerprint)
+
+    val pubB64 = "BKQAjldFqILbZ9NhYMNIN2F18gtceoBbcAlMwVpvjRJmMUXDozNxFx3otckdwim5yV13P1Hlbo8ImJPGbnJ95E4="
+    val pubFp64 = "0b311ae464550442a3d6270c4ee86030d62715c82b9d464e60dfa5975718b254"
+    val sigV3 = "elTVFGqhRsfNfChPmdMN+1jM/deEyCk6WFg7LszFPoUNkLrBDSm6GWCrSlCdR9HblLPlEYYcbU1cbD18JsePZw=="
+    val metaUnsorted = buildJsonObject {
+      put("z", JsonPrimitive(1))
+      put("a", buildJsonObject {
+        put("c", JsonPrimitive(3))
+        put("b", JsonPrimitive(2))
+      })
+    }
+    val canV3 = CryptoEngine.canonicalEnvelopeV3(
+      version = 3,
+      kind = "pay",
+      alias = "kazo42",
+      pubFp = pubFp64,
+      clientSeq = "seqv3_01",
+      t = "25000 sats",
+      meta = metaUnsorted,
+      ttl = 300,
+      epoch = 2,
+      roomFp = credsV4.bundle.fingerprint,
+    )
+    assertTrue(CryptoEngine.verifyEnvelope(pubB64, sigV3, canV3))
+    assertFalse(CryptoEngine.verifyEnvelope(pubB64, sigV3, canV3.replace("300", "301")))
+
+    val blockHash = CryptoEngine.sha256Hex(
+      CryptoEngine.canonicalBlockSeedV2(
+        prevHash = "a".repeat(64),
+        height = 1L,
+        alias = "nd_01020304050607",
+        kind = "msg",
+        ciphertext = "Y3Q=",
+        iv = "aXY=",
+        createdAtMs = 1767225600123L,
+        nonce = 42L,
+      ),
+    )
+    assertEquals("205a31387800091401fba7eb3599c778f4e49515582b323c7d8b2e697f433d25", blockHash)
+  }
+
+  @Test
   fun kotlinIdentityP1363RoundTripAndPaddingBuckets() {
     val id = CryptoEngine.createIdentity()
     val rawPub = CryptoEngine.unb64(id.pub)
     assertEquals(65, rawPub.size)
     assertEquals(0x04.toByte(), rawPub[0])
-    assertEquals(8, id.pubFp.length)
+    assertEquals(64, id.pubFp.length)
+    assertEquals(CryptoEngine.sha256Hex(rawPub), id.pubFp)
+
+    // Zero default-valid state: missing sig or mismatched pubFp rejected
+    val missingSigObj = buildJsonObject {
+      put("v", JsonPrimitive(2))
+      put("kind", JsonPrimitive("msg"))
+      put("t", JsonPrimitive("hi"))
+      put("alias", JsonPrimitive("alice"))
+      put("pub", JsonPrimitive(id.pub))
+      put("pubFp", JsonPrimitive(id.pubFp))
+      put("clientSeq", JsonPrimitive("s1"))
+    }
+    assertFalse(CryptoEngine.verifyPayloadEnvelope(missingSigObj, "a".repeat(64)).valid)
 
     val canonical = CryptoEngine.canonicalEnvelope("pay", "alice", "25000 sats", "seq99", id.pubFp, null)
     val sig = CryptoEngine.signEnvelope(id.privateKey, canonical)

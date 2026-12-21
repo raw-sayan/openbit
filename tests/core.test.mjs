@@ -6,7 +6,13 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createHash, randomBytes } from "node:crypto";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { bech32 } from "@scure/base";
 import {
+  DIAL_WORDS,
+  MAX_TTL_SEC,
+  canonicalEnvelopeV3,
   computeGateCredentials,
   computeGateId,
   createIdentity,
@@ -16,6 +22,9 @@ import {
   encryptLocalSecret,
   ephemeralBlockAlias,
   epochAad,
+  exportDurableIdentity,
+  generateHighEntropyRoomSecret,
+  importDurableIdentity,
   makeAlias,
   mineGatePow,
   minePow,
@@ -24,20 +33,25 @@ import {
   randomPhrase,
   ratchetBundle,
   resolveTarget,
+  sanitizeTerminalText,
   seal,
   signEnvelope,
   unb64,
+  verifyBlockHashV2,
   verifyEnvelope,
   verifyGatePow,
+  verifyPayloadEnvelope,
 } from "../bin/crypto.mjs";
-import { createHash, randomBytes } from "node:crypto";
 import {
   clearNwcVault,
   decryptNip04,
+  decryptNip44,
   encryptNip04,
+  encryptNip44,
   getNwcBalance,
   getPublicKeyHex,
   loadNwcVault,
+  nwcRpc,
   openDesktopWalletUri,
   parseNwcUri,
   payNwcInvoice,
@@ -48,9 +62,11 @@ import {
   verifySchnorr,
 } from "../bin/nwc.mjs";
 import {
+  SETTLEMENT_STATES,
   applyBlockToLedgerState,
   btcToSats,
   buildBip21Uri,
+  createSplitSnapshot,
   createTerminalLedgerState,
   getBlockExpectedSats,
   getBlockWalletUri,
@@ -58,6 +74,7 @@ import {
   parseLightningInvoice,
   parseSatsInput,
   parseTerminalCryptoCommand,
+  recordLocalSettlementVerification,
   resolveTargetAddressForBlock,
   satsToBtc,
   splitAddressEdges,
@@ -73,6 +90,7 @@ import {
   parseProxyUrl,
   probeSocks5Port,
   resolveTorTransport,
+  validateRelayEndpointUrl,
 } from "../bin/transport.mjs";
 import { createBlindRelay } from "../relay/server.mjs";
 
@@ -93,25 +111,55 @@ async function withIsolatedCliEnv(fn) {
   }
 }
 
-function makeBech32String(hrp, dataWords) {
-  const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-  const GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-  const polymod = (vals) => {
-    let chk = 1;
-    for (const v of vals) {
-      const top = chk >>> 25;
-      chk = ((chk & 0x1ffffff) << 5) ^ v;
-      for (let i = 0; i < 5; i++) if ((top >>> i) & 1) chk ^= GEN[i];
+function makeSignedBolt11(
+  hrp,
+  {
+    ts = Math.floor(Date.now() / 1000),
+    preimageHex = "ab".repeat(32),
+    expiry = 3600,
+    privHex = "0000000000000000000000000000000000000000000000000000000000000003",
+    payeePub33Hex = "",
+  } = {},
+) {
+  const toWords = (n, len) =>
+    Array.from({ length: len }, (_, i) => (n >>> (5 * (len - 1 - i))) & 31);
+  const tsWords = toWords(ts, 7);
+  const ph = createHash("sha256").update(Buffer.from(preimageHex, "hex")).digest();
+  const phWords = bech32.toWords(ph);
+  const tags = [1, ...toWords(phWords.length, 2), ...phWords];
+  if (expiry !== undefined) {
+    const expWords = [];
+    let v = expiry;
+    do {
+      expWords.unshift(v & 31);
+      v >>>= 5;
+    } while (v > 0);
+    tags.push(6, ...toWords(expWords.length, 2), ...expWords);
+  }
+  if (payeePub33Hex) {
+    const nWords = bech32.toWords(Buffer.from(payeePub33Hex, "hex"));
+    tags.push(19, ...toWords(nWords.length, 2), ...nWords);
+  }
+  const bodyWords = [...tsWords, ...tags];
+  const padBytes = [];
+  let acc = 0;
+  let bits = 0;
+  for (const w of bodyWords) {
+    acc = (acc << 5) | w;
+    bits += 5;
+    while (bits >= 8) {
+      bits -= 8;
+      padBytes.push((acc >>> bits) & 255);
     }
-    return chk;
-  };
-  const hrpExp = [];
-  for (let i = 0; i < hrp.length; i++) hrpExp.push(hrp.charCodeAt(i) >>> 5);
-  hrpExp.push(0);
-  for (let i = 0; i < hrp.length; i++) hrpExp.push(hrp.charCodeAt(i) & 31);
-  const mod = polymod([...hrpExp, ...dataWords, 0, 0, 0, 0, 0, 0]) ^ 1;
-  const checksum = Array.from({ length: 6 }, (_, i) => (mod >>> (5 * (5 - i))) & 31);
-  return `${hrp}1${[...dataWords, ...checksum].map((w) => CHARSET[w]).join("")}`;
+  }
+  if (bits > 0) padBytes.push((acc << (8 - bits)) & 255);
+  const sighash = createHash("sha256")
+    .update(Buffer.concat([Buffer.from(hrp, "ascii"), Buffer.from(padBytes)]))
+    .digest();
+  const priv = Buffer.from(privHex, "hex");
+  const recSig = secp256k1.sign(sighash, priv, { prehash: false, format: "recovered" });
+  const boltSig = Buffer.concat([Buffer.from(recSig.subarray(1)), Buffer.from([recSig[0]])]);
+  return bech32.encode(hrp, [...bodyWords, ...bech32.toWords(boltSig)], 2048);
 }
 
 test("deriveRoomBundle separates v2 auth fingerprint and PIN isolates keys", async () => {
@@ -149,7 +197,9 @@ test("ECDSA P-256 identity signs, rejects tampering, and PoW mines 00-prefix", a
 
 test("dialCodeToPhrase, resolveTarget, and randomPhrase work deterministically", async () => {
   const r = randomPhrase();
-  assert.equal(r.split(" ").length, 4);
+  const rWords = r.split(" ");
+  assert.ok(rWords.length >= 24);
+  assert.ok(rWords.every((w) => DIAL_WORDS.includes(w)));
   assert.match(makeAlias(), /^[a-z]{4,6}\d{2}$/);
 
   const d1 = await dialCodeToPhrase("4829");
@@ -266,28 +316,29 @@ test("Bitcoin Bech32/Bech32m validation, satoshi math, BIP-21, and BOLT-11", () 
     buildBip21Uri({ address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", sats: 1000 }),
   );
 
-  const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const ln250k = makeSignedBolt11("lnbc2500u");
   const parsedLn = parseLightningInvoice(`lightning:${ln250k}`);
   assert.equal(parsedLn.valid, true);
   assert.equal(parsedLn.sats, 250_000);
+  assert.equal(parsedLn.paymentHash.length, 64);
 
-  const lnZero = makeBech32String("lnbc", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const lnZero = makeSignedBolt11("lnbc");
   const parsedZero = parseLightningInvoice(lnZero);
   assert.equal(parsedZero.valid, true);
   assert.equal(parsedZero.sats, null);
 
-  const lnTestnet = makeBech32String("lntb2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const lnTestnet = makeSignedBolt11("lntb2500u");
   assert.equal(parseLightningInvoice(lnTestnet).valid, false);
-  const lnSignet = makeBech32String("lnsb2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const lnSignet = makeSignedBolt11("lnsb2500u");
   assert.equal(parseLightningInvoice(lnSignet).valid, false);
 });
 
 test("terminal /pay UI helpers: commands, interactive amounts, anti-address-swap, BIP-21 QR, replay & mempool verify", async () => {
   const addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
   const addr2 = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0";
-  const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
-  const lnZero = makeBech32String("lnbc", [1, 2, 3, 4, 5, 6, 7, 8]);
-  const lnTestnet = makeBech32String("lntb2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const ln250k = makeSignedBolt11("lnbc2500u");
+  const lnZero = makeSignedBolt11("lnbc");
+  const lnTestnet = makeSignedBolt11("lntb2500u");
   const txid1 = "c".repeat(64);
   const txid2 = "d".repeat(64);
 
@@ -438,7 +489,9 @@ test("terminal /pay UI helpers: commands, interactive amounts, anti-address-swap
     sigValid: true,
     shredded: false,
   });
-  assert.equal(s1.settlement?.verifiedOnChain, true);
+  // Untrusted peer claims of verifiedOnChain: true must NEVER be trusted without local verification
+  assert.equal(s1.settlement?.verifiedOnChain, false);
+  assert.equal(s1.settlement?.state, SETTLEMENT_STATES.CLAIMED_UNVERIFIED);
 
   const sReplay = applyBlockToLedgerState(state, {
     height: 7,
@@ -452,7 +505,8 @@ test("terminal /pay UI helpers: commands, interactive amounts, anti-address-swap
     shredded: false,
   });
   assert.equal(sReplay.settlement?.replayBlocked, true);
-  assert.equal(sReplay.settlement?.verifiedOnChain, undefined);
+  assert.equal(sReplay.settlement?.verifiedOnChain, false);
+  assert.equal(sReplay.settlement?.state, SETTLEMENT_STATES.REPLAY_BLOCKED);
 
   assert.deepEqual(parseTerminalCryptoCommand("/qr 3", state), { type: "qr", height: 3 });
   assert.deepEqual(parseTerminalCryptoCommand(`/verifytx #3 ${txid2}`, state), {
@@ -866,7 +920,7 @@ test("relay passcode gate enforces creator claim, PoW, opaque labels, rate-limit
         p_pow_ts: probe0Pow.ts,
         p_pow_nonce: probe0Pow.nonce,
       }),
-      [{ exists: false, locked_seconds: 0 }],
+      [{ exists: false, locked_seconds: 0, kdf_version: 4, kdf_salt: null }],
     );
 
     const claimPow = mineGatePow("claim_gate_and_join", creator.gateId);
@@ -889,7 +943,7 @@ test("relay passcode gate enforces creator claim, PoW, opaque labels, rate-limit
         p_pow_ts: probe1Pow.ts,
         p_pow_nonce: probe1Pow.nonce,
       }),
-      [{ exists: true, locked_seconds: 0 }],
+      [{ exists: true, locked_seconds: 0, kdf_version: 3, kdf_salt: null }],
     );
 
     // Duplicate claim rejected (409)
@@ -1357,7 +1411,7 @@ test("NWC NIP-47 get_balance and pay_invoice round-trip over local WebSocket rel
     const bal = await getNwcBalance(directCfg);
     assert.equal(bal.balanceSats, 420_000);
 
-    const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+    const ln250k = makeSignedBolt11("lnbc2500u", { preimageHex: fakePreimage });
     const onionCfg = parseNwcUri(
       `nostr+walletconnect://${walletPub}?relay=${encodeURIComponent(`ws://wallet77test.onion:${wsPort}`)}&secret=${clientPriv}`,
     );
@@ -1411,7 +1465,7 @@ test("terminal-pay parses /wallet connect|balance|disconnect, /open, and NWC set
   assert.equal(s.settlement?.preimageHash, "f".repeat(64));
 
   // Spoofed Lightning invoice amount (meta.sats=100 vs invoice=250,000 sats) must be blocked
-  const ln250k = makeBech32String("lnbc2500u", [1, 2, 3, 4, 5, 6, 7, 8]);
+  const ln250k = makeSignedBolt11("lnbc2500u");
   applyBlockToLedgerState(state, {
     height: 11,
     alias: "mallory",
@@ -1593,7 +1647,7 @@ test("Tor auto-detection, fail-closed --tor/.onion, and direct-fallback prompt",
   }
 });
 
-test("Klein-loop decoy passcode, /ttl auto-burn, auto-/rekey, and /lock scrollback wipe", async () => {
+test("Dual-branch decoy passcode, /ttl auto-burn, auto-/rekey, and /lock scrollback wipe", async () => {
   const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
   const relay = createBlindRelay({ dataFile: null });
   const server = http.createServer((req, res) => void relay.handleHttp(req, res));
@@ -1639,7 +1693,7 @@ test("Klein-loop decoy passcode, /ttl auto-burn, auto-/rekey, and /lock scrollba
       assert.match(creatorRun.stdout, /Auto-delete timer:.*300s/);
       assert.match(creatorRun.stdout, /Auto-delete timer set → 45s/);
       assert.match(creatorRun.stdout, /\(burn 45s\)/);
-      assert.match(creatorRun.stdout, /Security key refreshed \(e1\)/);
+      assert.match(creatorRun.stdout, /Epoch key rotated \(e1, legacy PSK\)/);
       assert.match(creatorRun.stdout, /Session locked & screen cleared/);
       assert.ok(creatorRun.stdout.includes("\x1b[2J\x1b[3J\x1b[H"));
 
@@ -1689,4 +1743,942 @@ test("CLI starts local room server automatically when no Supabase or --relay is 
   assert.equal(run.status, 0, `Zero-setup stderr: ${run.stderr}`);
   assert.match(run.stdout, /local room server/i);
   assert.match(run.stdout, /hello-zero-setup/);
+});
+
+test("Phase 1 & 10: full 256-bit pubFp, zero default-valid state, V3 canonical envelope, and durable identity", async () => {
+  const id = await createIdentity({ exportable: true, durable: true });
+  assert.equal(id.pubFp.length, 64);
+  const attacker = await createIdentity();
+  const roomFp = "a".repeat(64);
+
+  // Missing signature or pub or clientSeq must fail (zero default-valid state)
+  assert.equal(
+    (await verifyPayloadEnvelope({ v: 2, kind: "msg", t: "hi", alias: "a" }, { roomFp })).valid,
+    false,
+  );
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(
+        { v: 3, kind: "msg", t: "hi", alias: "a", pub: id.pub, pubFp: id.pubFp, clientSeq: "s1" },
+        { roomFp },
+      )
+    ).valid,
+    false,
+  );
+  // Legacy v1 must never be treated as authenticated
+  assert.equal(
+    (await verifyPayloadEnvelope({ v: 1, kind: "msg", t: "hi" }, { roomFp })).valid,
+    false,
+  );
+
+  // Forged pubFp (attacker signs with attacker's key but claims victim's pubFp) must be rejected
+  const forgedCan = canonicalEnvelopeV3({
+    version: 3,
+    kind: "wallet",
+    alias: "alice",
+    pubFp: id.pubFp,
+    clientSeq: "seq1",
+    t: "bc1q...",
+    meta: null,
+    ttl: null,
+    epoch: 0,
+    roomFp,
+  });
+  const attackerSig = await signEnvelope(attacker.signKey, forgedCan);
+  const forgedCheck = await verifyPayloadEnvelope(
+    {
+      v: 3,
+      kind: "wallet",
+      alias: "alice",
+      pubFp: id.pubFp,
+      clientSeq: "seq1",
+      t: "bc1q...",
+      pub: attacker.pub,
+      sig: attackerSig,
+    },
+    { roomFp },
+  );
+  assert.equal(forgedCheck.valid, false);
+
+  // Valid V3 envelope verifies and rejects tampering of ttl, epoch, or roomFp
+  const meta = { z: 1, a: { c: 3, b: 2 } };
+  const validCan = canonicalEnvelopeV3({
+    version: 3,
+    kind: "pay",
+    alias: "alice",
+    pubFp: id.pubFp,
+    clientSeq: "seq2",
+    t: "1000 sats",
+    meta,
+    ttl: 300,
+    epoch: 1,
+    roomFp,
+  });
+  const sig = await signEnvelope(id.signKey, validCan);
+  const okRes = await verifyPayloadEnvelope(
+    {
+      v: 3,
+      kind: "pay",
+      alias: "alice",
+      pubFp: id.pubFp,
+      clientSeq: "seq2",
+      t: "1000 sats",
+      meta: { a: { b: 2, c: 3 }, z: 1 },
+      ttl: 300,
+      epoch: 1,
+      pub: id.pub,
+      sig,
+    },
+    { roomFp },
+  );
+  assert.equal(okRes.valid, true);
+  assert.equal(okRes.derivedPubFp, id.pubFp);
+
+  // Tampered roomFp or epoch rejected
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(
+        {
+          v: 3,
+          kind: "pay",
+          alias: "alice",
+          pubFp: id.pubFp,
+          clientSeq: "seq2",
+          t: "1000 sats",
+          meta,
+          ttl: 300,
+          epoch: 1,
+          pub: id.pub,
+          sig,
+        },
+        { roomFp: "b".repeat(64) },
+      )
+    ).valid,
+    false,
+  );
+
+  // Durable identity round-trip
+  const exported = await exportDurableIdentity(id);
+  const reimported = await importDurableIdentity(exported);
+  assert.equal(reimported.pubFp, id.pubFp);
+  assert.equal(reimported.durable, true);
+});
+
+test("Phase 2: Argon2id v4 KDF, random salt, and server-enforced gate-to-room binding", async () => {
+  const c1 = await computeGateCredentials("epoch drift flint ember", "INDD-4982", {
+    version: "v4",
+  });
+  const c2 = await computeGateCredentials("epoch drift flint ember", "INDD-4982", {
+    version: "v4",
+  });
+  assert.equal(c1.kdfVersion, 4);
+  assert.equal(c1.kdfSalt.length, 32);
+  assert.notEqual(c1.kdfSalt, c2.kdfSalt);
+  assert.notEqual(c1.bundle.fingerprint, c2.bundle.fingerprint);
+
+  const c1Reproduced = await computeGateCredentials("epoch drift flint ember", "INDD-4982", {
+    version: "v4",
+    kdfSalt: c1.kdfSalt,
+  });
+  assert.equal(c1Reproduced.bundle.fingerprint, c1.bundle.fingerprint);
+  assert.equal(c1Reproduced.verifier, c1.verifier);
+
+  // Server-enforced gate-to-room binding
+  const relay = createBlindRelay({ dataFile: null });
+  const decoy = await computeGateCredentials("epoch drift flint ember", "DECOY-4982", {
+    version: "v4",
+    kdfSalt: c1.kdfSalt,
+  });
+  const claimPow = mineGatePow("claim_gate_and_join", c1.gateId);
+  relay.claimGateAndJoin({
+    p_gate_id: c1.gateId,
+    p_verifier: c1.verifier,
+    p_code_hash: c1.bundle.fingerprint,
+    p_decoy_verifier: decoy.verifier,
+    p_decoy_code_hash: decoy.bundle.fingerprint,
+    p_kdf_version: 4,
+    p_kdf_salt: c1.kdfSalt,
+    p_pow_ts: claimPow.ts,
+    p_pow_nonce: claimPow.nonce,
+  });
+
+  // Cannot bypass gate via joinRoom
+  const bypassPow = mineGatePow("join_room", c1.bundle.fingerprint);
+  assert.throws(
+    () =>
+      relay.joinRoom({
+        p_code_hash: c1.bundle.fingerprint,
+        p_pow_ts: bypassPow.ts,
+        p_pow_nonce: bypassPow.nonce,
+      }),
+    /passcode-protected/,
+  );
+
+  // Cannot inject arbitrary room fingerprint or swap decoy verifier with primary room fingerprint
+  const injectPow = mineGatePow("verify_gate_and_join", c1.gateId);
+  assert.throws(
+    () =>
+      relay.verifyGateAndJoin({
+        p_gate_id: c1.gateId,
+        p_verifier: decoy.verifier,
+        p_code_hash: c1.bundle.fingerprint,
+        p_pow_ts: injectPow.ts,
+        p_pow_nonce: injectPow.nonce,
+      }),
+    /Wrong channel passcode/,
+  );
+  const arbitraryPow = mineGatePow("verify_gate_and_join", c1.gateId);
+  assert.throws(
+    () =>
+      relay.verifyGateAndJoin({
+        p_gate_id: c1.gateId,
+        p_verifier: c1.verifier,
+        p_code_hash: "f".repeat(64),
+        p_pow_ts: arbitraryPow.ts,
+        p_pow_nonce: arbitraryPow.nonce,
+      }),
+    /Wrong channel passcode/,
+  );
+});
+
+test("Phase 4: confirmation policy (0-conf MEMPOOL_SEEN vs CONFIRMED/FINAL/REORGED) and immutable split snapshot", async () => {
+  const addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+  const txid = "e".repeat(64);
+
+  // 0-conf unconfirmed tx must stay MEMPOOL_SEEN and NOT confirmed
+  const zeroConfFetch = async (input) => {
+    if (String(input).includes("/api/tx/")) {
+      return new Response(
+        JSON.stringify({
+          txid,
+          vout: [{ scriptpubkey_address: addr1, value: 25_000 }],
+          status: { confirmed: false },
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("870000", { status: 200 });
+  };
+  const r0 = await verifyTxOnMempool(
+    { txid, address: addr1, minSats: 25_000, minConfirmations: 1 },
+    zeroConfFetch,
+  );
+  assert.equal(r0.ok, true);
+  assert.equal(r0.confirmed, false);
+  assert.equal(r0.confirmedMatch, false);
+  assert.equal(r0.state, SETTLEMENT_STATES.MEMPOOL_SEEN);
+  assert.equal(r0.authoritative, false);
+
+  // 6-conf tx transitions to FINAL
+  const sixConfFetch = async (input) => {
+    if (String(input).includes("/api/tx/")) {
+      return new Response(
+        JSON.stringify({
+          txid,
+          vout: [{ scriptpubkey_address: addr1, value: 25_000 }],
+          status: { confirmed: true, block_height: 870_000 },
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("870005", { status: 200 });
+  };
+  const r6 = await verifyTxOnMempool(
+    { txid, address: addr1, minSats: 25_000, minConfirmations: 1 },
+    sixConfFetch,
+  );
+  assert.equal(r6.confirmed, true);
+  assert.equal(r6.confirmedMatch, true);
+  assert.equal(r6.confirmations, 6);
+  assert.equal(r6.state, SETTLEMENT_STATES.FINAL);
+
+  // Missing tx after prior confirm transitions to REORGED
+  const rReorg = await verifyTxOnMempool(
+    { txid, address: addr1, minSats: 25_000, previouslyConfirmed: true },
+    async () => new Response("Not found", { status: 404 }),
+  );
+  assert.equal(rReorg.ok, false);
+  assert.equal(rReorg.state, SETTLEMENT_STATES.REORGED);
+
+  // Immutable split snapshot stays fixed when new peers join later
+  const state = createTerminalLedgerState();
+  state.peers.set("fp_alice", { alias: "alice", pubFp: "fp_alice", at: "" });
+  state.peers.set("fp_bob", { alias: "bob", pubFp: "fp_bob", at: "" });
+  const snap = createSplitSnapshot(state, 60_000, "fp_alice");
+  applyBlockToLedgerState(state, {
+    height: 1,
+    alias: "alice",
+    pubFp: "fp_alice",
+    kind: "split",
+    text: "lunch",
+    meta: {
+      sats: 60_000,
+      participants: snap.participants,
+      participantCount: snap.participantCount,
+      perPeerSats: snap.perPeerSats,
+    },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  // Later peer joins
+  state.peers.set("fp_carol", { alias: "carol", pubFp: "fp_carol", at: "" });
+  state.peers.set("fp_dave", { alias: "dave", pubFp: "fp_dave", at: "" });
+  assert.equal(getBlockExpectedSats(state, state.payBlocks.get(1)), 30_000);
+});
+
+test("Phase 5: BOLT-11 expiry/sig, preimage SHA-256 check, NIP-44 v2, and strict NWC correlation", async () => {
+  const expired = makeSignedBolt11("lnbc2500u", { ts: 1700000000, expiry: 60 });
+  assert.equal(parseLightningInvoice(expired).valid, false);
+  assert.match(parseLightningInvoice(expired).reason, /expired/);
+
+  // Tampering last character breaks signature or checksum
+  const validInv = makeSignedBolt11("lnbc2500u");
+  const badInv = validInv.slice(0, -1) + (validInv.endsWith("q") ? "p" : "q");
+  assert.equal(parseLightningInvoice(badInv).valid, false);
+
+  // NIP-44 v2 encrypt/decrypt & tamper rejection
+  const privA = "0000000000000000000000000000000000000000000000000000000000000003";
+  const privB = "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF".toLowerCase();
+  const pubA = getPublicKeyHex(privA);
+  const pubB = getPublicKeyHex(privB);
+  const ct44 = encryptNip44('{"method":"get_balance"}', privA, pubB);
+  assert.equal(decryptNip44(ct44, privB, pubA), '{"method":"get_balance"}');
+  const buf44 = Buffer.from(ct44, "base64");
+  buf44[buf44.length - 1] ^= 0xff;
+  assert.throws(() => decryptNip44(buf44.toString("base64"), privB, pubA), /MAC verification/);
+
+  // Strict NWC response correlation rejects missing `e` tag and mismatched preimage
+  const wsServer = http.createServer();
+  const wsSockets = new Set();
+  const sendWsText = (socket, text) => {
+    const payload = Buffer.from(text, "utf8");
+    const header =
+      payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : (() => {
+            const b = Buffer.alloc(4);
+            b[0] = 0x81;
+            b[1] = 126;
+            b.writeUInt16BE(payload.length, 2);
+            return b;
+          })();
+    socket.write(Buffer.concat([header, payload]));
+  };
+  wsServer.on("upgrade", (req, socket) => {
+    wsSockets.add(socket);
+    socket.on("close", () => wsSockets.delete(socket));
+    const key = req.headers["sec-websocket-key"];
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    let buf = Buffer.alloc(0);
+    let subId = "sub";
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const b0 = buf[0];
+        const b1 = buf[1];
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        }
+        const need = off + (masked ? 4 : 0) + len;
+        if (buf.length < need) return;
+        let payload = buf.subarray(off + (masked ? 4 : 0), need);
+        if (masked) {
+          const mask = buf.subarray(off, off + 4);
+          const copy = Buffer.from(payload);
+          for (let i = 0; i < copy.length; i++) copy[i] ^= mask[i & 3];
+          payload = copy;
+        }
+        buf = buf.subarray(need);
+        if ((b0 & 0x0f) === 0x8) {
+          socket.end();
+          return;
+        }
+        const msg = JSON.parse(payload.toString("utf8"));
+        if (msg[0] === "REQ") {
+          subId = msg[1];
+          sendWsText(socket, JSON.stringify(["EOSE", subId]));
+        } else if (msg[0] === "EVENT") {
+          const ev = msg[1];
+          sendWsText(socket, JSON.stringify(["OK", ev.id, true, ""]));
+          const reqObj = JSON.parse(
+            ev.content.includes("?iv=")
+              ? decryptNip04(ev.content, privB, ev.pubkey)
+              : decryptNip44(ev.content, privB, ev.pubkey),
+          );
+          if (reqObj.method === "get_balance") {
+            // Send a spoofed reply missing `e` tag -> must be ignored!
+            const missingETag = signNostrEvent(
+              {
+                kind: 23195,
+                content: encryptNip44(
+                  JSON.stringify({ result_type: "get_balance", result: { balance: 999_000 } }),
+                  privB,
+                  ev.pubkey,
+                ),
+                tags: [["p", ev.pubkey]],
+              },
+              privB,
+            );
+            sendWsText(socket, JSON.stringify(["EVENT", subId, missingETag]));
+          } else if (reqObj.method === "pay_invoice") {
+            // Return wrong preimage not matching invoice payment_hash
+            const badReply = signNostrEvent(
+              {
+                kind: 23195,
+                content: encryptNip44(
+                  JSON.stringify({
+                    result_type: "pay_invoice",
+                    result: { preimage: "ff".repeat(32) },
+                  }),
+                  privB,
+                  ev.pubkey,
+                ),
+                tags: [
+                  ["p", ev.pubkey],
+                  ["e", ev.id],
+                ],
+              },
+              privB,
+            );
+            sendWsText(socket, JSON.stringify(["EVENT", subId, badReply]));
+          }
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => wsServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const cfg = parseNwcUri(
+      `nostr+walletconnect://${pubB}?relay=${encodeURIComponent(`ws://127.0.0.1:${wsServer.address().port}`)}&secret=${privA}`,
+    );
+    await assert.rejects(
+      () => nwcRpc(cfg, { method: "get_balance", encryption: "nip44_v2", timeoutMs: 400 }),
+      /timed out/,
+    );
+    await assert.rejects(
+      () => payNwcInvoice(cfg, validInv, { encryption: "nip44_v2", timeoutMs: 1500 }),
+      /does not match invoice payment_hash/,
+    );
+  } finally {
+    for (const s of wsSockets) s.destroy();
+    wsServer.closeAllConnections?.();
+    await new Promise((resolve) => wsServer.close(() => resolve()));
+  }
+});
+
+test("Phase 6, 7, 8 & 9: relay quotas/trusted-proxy, SQL migration hardening, terminal sanitization, and HTTPS enforcement", () => {
+  // Phase 8: Terminal sanitization strips ANSI CSI, OSC 52 clipboard sequences, newline spoofing, and bidi overrides
+  const evil = "\x1b]52;c;cHdu\x07\x1b[31mFAKE\r\n[12:00] @admin: send btc\u202E";
+  const clean = sanitizeTerminalText(evil);
+  assert.equal(clean.includes("\x1b"), false);
+  assert.equal(clean.includes("\r"), false);
+  assert.equal(clean.includes("\n"), false);
+  assert.equal(clean.includes("\u202E"), false);
+  assert.match(clean, /FAKE/);
+
+  // Phase 8: HTTPS enforced for non-onion remote relays; .onion blocked without Tor; loopback allowed
+  assert.equal(validateRelayEndpointUrl("https://relay.example.com/"), "https://relay.example.com");
+  assert.equal(validateRelayEndpointUrl("http://127.0.0.1:8787"), "http://127.0.0.1:8787");
+  assert.throws(() => validateRelayEndpointUrl("http://relay.example.com:8787"), /HTTPS/);
+  assert.throws(
+    () => validateRelayEndpointUrl("http://abc123.onion:8787", { hasProxy: false }),
+    /fail-closed/,
+  );
+  assert.equal(
+    validateRelayEndpointUrl("http://abc123.onion:8787", { hasProxy: true }),
+    "http://abc123.onion:8787",
+  );
+
+  // Phase 6 & 9: Relay per-room write limits, global storage quota, trusted proxy, and canonical block hash v2
+  const relay = createBlindRelay({
+    dataFile: null,
+    quotas: { maxTotalBlocks: 2 },
+    trustedProxies: ["10.0.0.1"],
+    rateLimits: { commitPerRoomPerMin: 5 },
+  });
+  assert.equal(
+    relay.resolveClientIp({
+      socket: { remoteAddress: "198.51.100.5" },
+      headers: { "x-forwarded-for": "1.2.3.4" },
+    }),
+    "198.51.100.5",
+  );
+  assert.equal(
+    relay.resolveClientIp({
+      socket: { remoteAddress: "10.0.0.1" },
+      headers: { "x-forwarded-for": "203.0.113.9, 10.0.0.1" },
+    }),
+    "203.0.113.9",
+  );
+
+  const fp = "a".repeat(64);
+  const jPow = mineGatePow("join_room", fp);
+  relay.joinRoom({ p_code_hash: fp, p_pow_ts: jPow.ts, p_pow_nonce: jPow.nonce });
+  const c1 = relay.commitBlock({
+    p_code_hash: fp,
+    p_alias: "nd_01020304050607",
+    p_ciphertext: "Y3Qx",
+    p_iv: "aXYx",
+    p_kind: "msg",
+  });
+  assert.equal(
+    verifyBlockHashV2(
+      {
+        ...c1[0],
+        alias: "nd_01020304050607",
+        kind: "msg",
+        ciphertext: "Y3Qx",
+        iv: "aXYx",
+        hash_version: 2,
+      },
+      null,
+    ),
+    true,
+  );
+  // Duplicate commit replay rejected
+  assert.throws(
+    () =>
+      relay.commitBlock({
+        p_code_hash: fp,
+        p_alias: "nd_01020304050607",
+        p_ciphertext: "Y3Qx",
+        p_iv: "aXYx",
+        p_kind: "msg",
+      }),
+    /duplicate block commit/,
+  );
+  // TTL max cap consistency
+  assert.throws(
+    () =>
+      relay.commitBlock({
+        p_code_hash: fp,
+        p_alias: "nd_01020304050607",
+        p_ciphertext: "Y3Qy",
+        p_iv: "aXYy",
+        p_kind: "msg",
+        p_ttl_seconds: MAX_TTL_SEC + 1,
+      }),
+    /invalid ttl/,
+  );
+  relay.commitBlock({
+    p_code_hash: fp,
+    p_alias: "nd_01020304050607",
+    p_ciphertext: "Y3Qy",
+    p_iv: "aXYy",
+    p_kind: "msg",
+  });
+  // 3rd block hits maxTotalBlocks=2 quota
+  assert.throws(
+    () =>
+      relay.commitBlock({
+        p_code_hash: fp,
+        p_alias: "nd_01020304050607",
+        p_ciphertext: "Y3Qz",
+        p_iv: "aXYz",
+        p_kind: "msg",
+      }),
+    /storage quota reached/,
+  );
+
+  // Phase 7: Verify SQL remediation migration enforces search_path, gate binding, TTL 86400, and RLS
+  const sql = fs.readFileSync(
+    path.resolve(process.cwd(), "supabase/migrations/20261221_security_remediation.sql"),
+    "utf8",
+  );
+  assert.match(sql, /SET search_path = pg_catalog/);
+  assert.match(sql, /primary_code_hash/);
+  assert.match(sql, /decoy_code_hash/);
+  assert.match(sql, /p_ttl_seconds > 86400/);
+  assert.match(sql, /openbit:block:v2\|/);
+  assert.match(sql, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(sql, /round\(extract\(epoch FROM/);
+  assert.match(sql, /verify_chain:room:/);
+});
+
+test("Review regressions: BOLT-11 payee mismatch, local verification persistence, txid-less CLAIMED_UNVERIFIED CLI safety, NIP-44 downgrade block", async () => {
+  // 1. BOLT-11 `n` (payee) tag mismatch must fail signature verification
+  const otherPub33 = Buffer.from(
+    secp256k1.getPublicKey(
+      Buffer.from("b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfef", "hex"),
+      true,
+    ),
+  ).toString("hex");
+  const mismatchedPayeeInv = makeSignedBolt11("lnbc2500u", { payeePub33Hex: otherPub33 });
+  const payeeCheck = parseLightningInvoice(mismatchedPayeeInv);
+  assert.equal(payeeCheck.valid, false);
+  assert.match(payeeCheck.reason, /payee_node_key/);
+
+  const matchingPub33 = Buffer.from(
+    secp256k1.getPublicKey(
+      Buffer.from("0000000000000000000000000000000000000000000000000000000000000003", "hex"),
+      true,
+    ),
+  ).toString("hex");
+  const matchingPayeeInv = makeSignedBolt11("lnbc2500u", { payeePub33Hex: matchingPub33 });
+  assert.equal(parseLightningInvoice(matchingPayeeInv).valid, true);
+
+  // 2. Local verification persists when matching settle block is applied, while peer-only verifiedOnChain remains untrusted
+  const state = createTerminalLedgerState();
+  const txid = "c".repeat(64);
+  applyBlockToLedgerState(state, {
+    height: 1,
+    alias: "alice",
+    pubFp: "fp_alice".padEnd(64, "0"),
+    kind: "pay",
+    text: "25000 sats",
+    meta: { sats: 25000 },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  recordLocalSettlementVerification(state, {
+    target: 1,
+    actor: "fp_bob".padEnd(64, "0"),
+    verification: {
+      txid,
+      paidSats: 25000,
+      confirmations: 3,
+      confirmedMatch: true,
+      state: SETTLEMENT_STATES.CONFIRMED,
+      verificationSource: "mempool.space (provider-reported)",
+      authoritative: false,
+    },
+  });
+  const afterSettle = applyBlockToLedgerState(state, {
+    height: 2,
+    alias: "bob",
+    pubFp: "fp_bob".padEnd(64, "0"),
+    kind: "settle",
+    text: "settled",
+    meta: { target: 1, txid, verifiedOnChain: true },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(afterSettle.settlement?.verifiedOnChain, true);
+  assert.equal(afterSettle.settlement?.state, SETTLEMENT_STATES.CONFIRMED);
+
+  // 3. Peer sending verifiedOnChain: true WITHOUT txid enters CLAIMED_UNVERIFIED without crashing CLI pullOnce()
+  const relay = createBlindRelay({ dataFile: null });
+  const phrase = (await dialCodeToPhrase("6123")).phrase;
+  const creds = await computeGateCredentials(phrase, "PASS-6123", { version: "v4" });
+  const claimPow = mineGatePow("claim_gate_and_join", creds.gateId);
+  relay.claimGateAndJoin({
+    p_gate_id: creds.gateId,
+    p_verifier: creds.verifier,
+    p_code_hash: creds.bundle.fingerprint,
+    p_kdf_version: 4,
+    p_kdf_salt: creds.kdfSalt,
+    p_pow_ts: claimPow.ts,
+    p_pow_nonce: claimPow.nonce,
+  });
+  const peerId = await createIdentity();
+  const seq = "seq_notx_1";
+  const canSettle = canonicalEnvelopeV3({
+    version: 3,
+    kind: "settle",
+    alias: "mallory",
+    pubFp: peerId.pubFp,
+    clientSeq: seq,
+    t: "settled",
+    meta: { target: 1, verifiedOnChain: true },
+    ttl: null,
+    epoch: 0,
+    roomFp: creds.bundle.fingerprint,
+  });
+  const sig = await signEnvelope(peerId.signKey, canSettle);
+  const sealed = await seal(
+    creds.bundle.aesKey,
+    {
+      v: 3,
+      kind: "settle",
+      t: "settled",
+      alias: "mallory",
+      pub: peerId.pub,
+      pubFp: peerId.pubFp,
+      sig,
+      clientSeq: seq,
+      clientNonce: 1,
+      clientPow: "00ab",
+      meta: { target: 1, verifiedOnChain: true },
+    },
+    epochAad(creds.bundle),
+  );
+  relay.commitBlock({
+    p_code_hash: creds.bundle.fingerprint,
+    p_alias: ephemeralBlockAlias(),
+    p_ciphertext: sealed.ciphertext,
+    p_iv: sealed.iv,
+    p_kind: "msg",
+  });
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+    const run = await withIsolatedCliEnv(
+      (cliEnv) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              cliPath,
+              "6123",
+              "--relay",
+              `http://127.0.0.1:${server.address().port}`,
+              "--pass",
+              "PASS-6123",
+              "--nick",
+              "alice",
+            ],
+            { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end("/verify\n/quit\n");
+        }),
+    );
+    assert.equal(run.status, 0, `CLI stderr: ${run.stderr}`);
+    assert.match(run.stdout, /without a valid txid/);
+    assert.match(run.stdout, /chain intact/);
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+
+  // 4. Explicit encryption: "nip44_v2" rejects NIP-04 ?iv= downgrade response
+  const privA = "0000000000000000000000000000000000000000000000000000000000000003";
+  const privB = "B7E151628AED2A6ABF7158809CF4F3C762E7160F38B4DA56A784D9045190CFEF".toLowerCase();
+  const pubA = getPublicKeyHex(privA);
+  const pubB = getPublicKeyHex(privB);
+  const wsServer = http.createServer();
+  const wsSockets = new Set();
+  const sendWsText = (socket, text) => {
+    const payload = Buffer.from(text, "utf8");
+    const header =
+      payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : (() => {
+            const b = Buffer.alloc(4);
+            b[0] = 0x81;
+            b[1] = 126;
+            b.writeUInt16BE(payload.length, 2);
+            return b;
+          })();
+    socket.write(Buffer.concat([header, payload]));
+  };
+  wsServer.on("upgrade", (req, socket) => {
+    wsSockets.add(socket);
+    socket.on("close", () => wsSockets.delete(socket));
+    const key = req.headers["sec-websocket-key"];
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    let buf = Buffer.alloc(0);
+    let subId = "sub";
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const b1 = buf[1];
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        }
+        const need = off + (masked ? 4 : 0) + len;
+        if (buf.length < need) return;
+        let payload = buf.subarray(off + (masked ? 4 : 0), need);
+        if (masked) {
+          const mask = buf.subarray(off, off + 4);
+          const copy = Buffer.from(payload);
+          for (let i = 0; i < copy.length; i++) copy[i] ^= mask[i & 3];
+          payload = copy;
+        }
+        buf = buf.subarray(need);
+        const msg = JSON.parse(payload.toString("utf8"));
+        if (msg[0] === "REQ") {
+          subId = msg[1];
+          sendWsText(socket, JSON.stringify(["EOSE", subId]));
+        } else if (msg[0] === "EVENT") {
+          const ev = msg[1];
+          sendWsText(socket, JSON.stringify(["OK", ev.id, true, ""]));
+          const downgradeEv = signNostrEvent(
+            {
+              kind: 23195,
+              content: encryptNip04(
+                JSON.stringify({ result_type: "get_balance", result: { balance: 123_000 } }),
+                privB,
+                pubA,
+              ),
+              tags: [
+                ["p", pubA],
+                ["e", ev.id],
+              ],
+            },
+            privB,
+          );
+          sendWsText(socket, JSON.stringify(["EVENT", subId, downgradeEv]));
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => wsServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const cfg = parseNwcUri(
+      `nostr+walletconnect://${pubB}?relay=${encodeURIComponent(`ws://127.0.0.1:${wsServer.address().port}`)}&secret=${privA}`,
+    );
+    await assert.rejects(
+      () => nwcRpc(cfg, { method: "get_balance", encryption: "nip44_v2", timeoutMs: 400 }),
+      /timed out/,
+    );
+  } finally {
+    for (const s of wsSockets) s.destroy();
+    wsServer.closeAllConnections?.();
+    await new Promise((resolve) => wsServer.close(() => resolve()));
+  }
+});
+
+test("Phase 2.2 regression: random room secrets use >=128-256 bit CSPRNG entropy and display locally in CLI", async () => {
+  // 1. generateHighEntropyRoomSecret() produces 256-bit (64-hex) CSPRNG secrets
+  const sec1 = generateHighEntropyRoomSecret();
+  const sec2 = generateHighEntropyRoomSecret();
+  assert.match(sec1, /^[0-9a-f]{64}$/);
+  assert.match(sec2, /^[0-9a-f]{64}$/);
+  assert.notEqual(sec1, sec2);
+
+  // 2. randomPhrase() enforces >= 24 words (144 bits) even if a small/invalid wordCount is passed
+  const pDefault = randomPhrase().split(" ");
+  const pSmall = randomPhrase(4).split(" ");
+  const pZero = randomPhrase(0).split(" ");
+  const pNeg = randomPhrase(-3).split(" ");
+  const pNan = randomPhrase(Number.NaN).split(" ");
+  const pLarge = randomPhrase(32).split(" ");
+  assert.equal(pDefault.length, 24);
+  assert.equal(pSmall.length, 24);
+  assert.equal(pZero.length, 24);
+  assert.equal(pNeg.length, 24);
+  assert.equal(pNan.length, 24);
+  assert.equal(pLarge.length, 32);
+  for (const words of [pDefault, pSmall, pZero, pNeg, pNan, pLarge]) {
+    assert.ok(words.every((w) => DIAL_WORDS.includes(w)));
+  }
+
+  // 3. resolveTarget("") / whitespace / null / undefined returns 256-bit CSPRNG secret, not 4 words
+  const tEmpty = await resolveTarget("");
+  const tSpace = await resolveTarget("   \t ");
+  const tNull = await resolveTarget(null);
+  const tUndef = await resolveTarget(undefined);
+  for (const t of [tEmpty, tSpace, tNull, tUndef]) {
+    assert.match(t.phrase, /^[0-9a-f]{64}$/);
+    assert.equal(t.fromDial, null);
+    assert.equal(t.generated, true);
+    assert.equal(t.label, `rand-${t.phrase.slice(0, 8)}`);
+  }
+  assert.notEqual(tEmpty.phrase, tSpace.phrase);
+  assert.notEqual(tSpace.phrase, tNull.phrase);
+  assert.notEqual(tNull.phrase, tUndef.phrase);
+
+  // Joining with the shared 64-hex secret does not mark it as newly generated and uses same short local label
+  const tJoin = await resolveTarget(tEmpty.phrase.toUpperCase());
+  assert.equal(tJoin.generated, false);
+  assert.equal(tJoin.label, tEmpty.label);
+
+  // Custom room labels strip control/ANSI characters and split on arbitrary whitespace
+  const tControl = await resolveTarget("alpha\x1b[31m\tbeta");
+  assert.equal(tControl.generated, false);
+  assert.equal(tControl.label, "alpha");
+
+  // 4. End-to-end CLI interactiveWizard() (Enter for random room) displays secret locally and lets peer join
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const relayDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-rand-relay-"));
+  const relayFile = path.join(relayDir, "relay.json");
+  const relay = createBlindRelay({ dataFile: relayFile });
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const relayUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const envWithRelay = { ...cliEnv, OPENBIT_RELAY: relayUrl };
+      const runCli = (args, stdinText) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [cliPath, ...args], {
+            stdio: ["pipe", "pipe", "pipe"],
+            env: envWithRelay,
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end(stdinText);
+        });
+
+      // Creator presses Enter in interactiveWizard(), sets passcode INDD-4982, sends a message, quits
+      const creatorRun = await runCli(
+        [],
+        "\nINDD-4982\nINDD-4982\nhello-random-room\n/verify\n/quit\n",
+      );
+      assert.equal(creatorRun.status, 0, `Creator stderr: ${creatorRun.stderr}`);
+      const cleanCreatorOut = sanitizeTerminalText(creatorRun.stdout, { allowNewlines: true });
+      const m = cleanCreatorOut.match(/Random room secret \(256-bit\)\s*→\s*([0-9a-f]{64})/);
+      assert.ok(m, `Expected 256-bit room secret in CLI output, got:\n${cleanCreatorOut}`);
+      const sharedSecret = m[1];
+      assert.ok(cleanCreatorOut.includes(`#rand-${sharedSecret.slice(0, 8)}`));
+
+      // Relay must NEVER store the raw secret or local label
+      const snap = fs.readFileSync(relayFile, "utf8");
+      assert.equal(snap.includes(sharedSecret), false);
+      assert.equal(snap.includes(`rand-${sharedSecret.slice(0, 8)}`), false);
+
+      // Peer joins using the displayed 64-hex secret and unlocks with INDD-4982
+      const peerRun = await runCli(
+        [sharedSecret, "--relay", relayUrl, "--pin", "INDD-4982", "--nick", "bob"],
+        "/verify\n/quit\n",
+      );
+      assert.equal(peerRun.status, 0, `Peer stderr: ${peerRun.stderr}`);
+      assert.match(peerRun.stdout, /hello-random-room/);
+      assert.match(peerRun.stdout, /chain intact/);
+
+      // CLI invoked with flags only (no room positional arg) also generates and displays a 256-bit secret
+      const flagOnlyRun = await runCli(
+        ["--relay", relayUrl, "--pin", "INDD-4982", "--nick", "solo"],
+        "/quit\n",
+      );
+      assert.equal(flagOnlyRun.status, 0, `Flag-only stderr: ${flagOnlyRun.stderr}`);
+      const cleanFlagOut = sanitizeTerminalText(flagOnlyRun.stdout, { allowNewlines: true });
+      assert.match(cleanFlagOut, /Random room secret \(256-bit\)\s*→\s*[0-9a-f]{64}/);
+    });
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+    fs.rmSync(relayDir, { recursive: true, force: true });
+  }
 });

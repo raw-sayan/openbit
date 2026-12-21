@@ -95,6 +95,12 @@ class NwcCryptoTest {
 
     val roundTrip = NwcClient.encryptNip04("{\"method\":\"get_balance\"}", priv0, pub1)
     assertEquals("{\"method\":\"get_balance\"}", NwcClient.decryptNip04(roundTrip, priv1, pub0))
+
+    // Cross-platform NIP-44 v2 decryption of Node 22 ciphertext + round-trip
+    val nodeNip44 = "AhERERERERERERERERERERERERERERERERERERERERERHbe6jGoxjqB2AIziuYggF6TmsEFtg32wqZV5i5tU21RTL/cz335X1jx1Wab+QaBfyNiGdAFQMP4PrW+fMxjMRB1b"
+    assertEquals("{\"method\":\"pay_invoice\"}", NwcClient.decryptNip44(nodeNip44, priv1, pub0))
+    val nip44Rt = NwcClient.encryptNip44("{\"method\":\"get_balance\"}", priv0, pub1)
+    assertEquals("{\"method\":\"get_balance\"}", NwcClient.decryptNip44(nip44Rt, priv1, pub0))
   }
 
   @Test
@@ -258,23 +264,7 @@ class NwcCryptoTest {
 
   @Test
   fun blocksSpoofedLightningInvoiceAmountMismatch() {
-    val charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-    val gen = intArrayOf(0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)
-    val hrp = "lnbc2500u"
-    val words = intArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
-    val hrpExp = IntArray(hrp.length * 2 + 1)
-    for (i in hrp.indices) hrpExp[i] = hrp[i].code ushr 5
-    hrpExp[hrp.length] = 0
-    for (i in hrp.indices) hrpExp[hrp.length + 1 + i] = hrp[i].code and 31
-    var chk = 1
-    for (v in hrpExp + words + IntArray(6)) {
-      val top = chk ushr 25
-      chk = ((chk and 0x1ffffff) shl 5) xor v
-      for (i in 0 until 5) if (((top ushr i) and 1) != 0) chk = chk xor gen[i]
-    }
-    val mod = chk xor 1
-    val checksum = IntArray(6) { i -> (mod ushr (5 * (5 - i))) and 31 }
-    val ln250k = "${hrp}1${(words + checksum).joinToString("") { charset[it].toString() }}"
+    val ln250k = BtcEngineTest.SIGNED_LN_250K
 
     val spoofed = DecodedBlock(
       id = "spoof-1",
@@ -308,7 +298,7 @@ class NwcCryptoTest {
     val walletPriv = "b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfef"
     val walletPub = NwcClient.getPublicKeyHex(walletPriv)
     val clientPriv = "0000000000000000000000000000000000000000000000000000000000000003"
-    val preimage = "cd".repeat(32)
+    val preimage = "ab".repeat(32)
 
     val ss = ServerSocket(0)
     val serverThread = thread(isDaemon = true) {
@@ -418,7 +408,7 @@ class NwcCryptoTest {
         "nostr+walletconnect://$walletPub?relay=ws%3A%2F%2F127.0.0.1%3A${ss.localPort}&secret=$clientPriv",
       )
       assertEquals(150_000L, NwcClient.getBalance(cfg))
-      val res = NwcClient.payInvoice(cfg, "lnbc100u1mock")
+      val res = NwcClient.payInvoice(cfg, BtcEngineTest.SIGNED_LN_250K, nowSec = 1800000100L)
       assertEquals(preimage, res.preimage)
       assertEquals(64, res.preimageHash.length)
     } finally {

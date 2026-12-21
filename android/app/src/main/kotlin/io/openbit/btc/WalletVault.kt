@@ -69,6 +69,13 @@ object WalletVault {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .clear()
-      .apply()
+      .commit()
+    try {
+      val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+      if (ks.containsAlias(KEY_ALIAS)) {
+        ks.deleteEntry(KEY_ALIAS)
+      }
+    } catch (_: Exception) {
+    }
   }
 }

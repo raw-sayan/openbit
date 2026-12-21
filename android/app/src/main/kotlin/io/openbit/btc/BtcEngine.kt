@@ -1,5 +1,7 @@
 package io.openbit.btc
 
+import fr.acinq.secp256k1.Secp256k1
+import io.openbit.crypto.CryptoEngine
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -13,6 +15,20 @@ import java.util.Locale
 const val SATS_PER_BTC = 100_000_000L
 const val MAX_BTC_SATS = 2_100_000_000_000_000L
 const val HIGH_VALUE_THRESHOLD_SATS = 100_000L
+const val DEFAULT_MIN_CONFIRMATIONS = 1
+const val FINAL_CONFIRMATIONS = 6
+
+enum class SettlementState {
+  REQUESTED,
+  MEMPOOL_SEEN,
+  CONFIRMING,
+  CONFIRMED,
+  FINAL,
+  REORGED,
+  INVALID,
+  CLAIMED_UNVERIFIED,
+  REPLAY_BLOCKED,
+}
 
 sealed interface BtcAddressResult {
   data class Valid(
@@ -30,6 +46,10 @@ sealed interface LightningResult {
     val invoice: String,
     val network: String,
     val sats: Long?,
+    val paymentHash: String,
+    val timestamp: Long,
+    val expiry: Long,
+    val payeePubkey: String,
   ) : LightningResult
 
   data class Invalid(val reason: String) : LightningResult
@@ -89,7 +109,7 @@ object BtcEngine {
     SlashCommandSpec("/paniccall", "[--geo] [msg]", "Emergency beacon to the room", "security"),
     SlashCommandSpec("/verify", "", "Audit chain, PoW & ECDSA signatures", "security"),
     SlashCommandSpec("/ttl", "[5s..24h|off]", "Set default message auto-burn TTL (300s)", "security"),
-    SlashCommandSpec("/rekey", "[auto <N|off>]", "Ratchet forward-secret epoch key", "security"),
+    SlashCommandSpec("/rekey", "[auto <N|off>]", "Rotate legacy PSK epoch key", "security"),
     SlashCommandSpec("/nick", "<alias>", "Rotate ephemeral handle", "local"),
     SlashCommandSpec("/who", "", "List peers & signed wallets", "local"),
     SlashCommandSpec("/lock", "", "Wipe memory & lock to Dialer", "security"),
@@ -324,7 +344,10 @@ object BtcEngine {
     }
   }
 
-  fun parseLightningInvoice(raw: String): LightningResult {
+  fun parseLightningInvoice(
+    raw: String,
+    nowSec: Long = System.currentTimeMillis() / 1000L,
+  ): LightningResult {
     var trimmed = raw.trim()
     if (trimmed.lowercase(Locale.US).startsWith("lightning:")) {
       trimmed = trimmed.substring("lightning:".length).trim()
@@ -348,7 +371,7 @@ object BtcEngine {
     }
     val hrp = lower.substring(0, pos)
     val dataPart = lower.substring(pos + 1)
-    if (dataPart.length < 7) return LightningResult.Invalid("BOLT-11 invoice payload is too short")
+    if (dataPart.length < 118) return LightningResult.Invalid("BOLT-11 invoice payload is too short")
     val data = IntArray(dataPart.length)
     for (i in dataPart.indices) {
       val idx = BECH32_CHARSET.indexOf(dataPart[i])
@@ -358,9 +381,112 @@ object BtcEngine {
     val mod = bech32Polymod(hrpExpand(hrp) + data)
     if (mod != BECH32_CONST) return LightningResult.Invalid("Invalid BOLT-11 checksum")
 
+    val payloadWords = data.copyOfRange(0, data.size - 6)
+    if (payloadWords.size <= 111) {
+      return LightningResult.Invalid("BOLT-11 invoice missing timestamp or signature")
+    }
+    val bodyWords = payloadWords.copyOfRange(0, payloadWords.size - 104)
+    val sigWords = payloadWords.copyOfRange(payloadWords.size - 104, payloadWords.size)
+
+    // First 7 5-bit words = 35-bit timestamp
+    var tsSec = 0L
+    for (i in 0 until 7) {
+      tsSec = (tsSec shl 5) or bodyWords[i].toLong()
+    }
+    if (tsSec <= 0L) return LightningResult.Invalid("BOLT-11 invoice missing valid timestamp")
+
+    var paymentHash: String? = null
+    var expirySec = 3600L
+    var payeeNodeKey: String? = null
+    var idx = 7
+    while (idx < bodyWords.size) {
+      if (idx + 3 > bodyWords.size) return LightningResult.Invalid("Malformed BOLT-11 tagged field")
+      val tag = bodyWords[idx]
+      val fieldLen = (bodyWords[idx + 1] shl 5) or bodyWords[idx + 2]
+      if (idx + 3 + fieldLen > bodyWords.size) {
+        return LightningResult.Invalid("Truncated BOLT-11 tagged field")
+      }
+      val fieldWords = bodyWords.copyOfRange(idx + 3, idx + 3 + fieldLen)
+      when (tag) {
+        1 -> { // 'p' payment_hash
+          if (fieldLen == 52) {
+            val phBytes = convertBits(fieldWords, 5, 8, false)
+            if (phBytes != null && phBytes.size == 32) {
+              paymentHash = CryptoEngine.toHex(phBytes.map { it.toByte() }.toByteArray())
+            }
+          }
+        }
+        6 -> { // 'x' expiry
+          var expVal = 0L
+          for (w in fieldWords) {
+            expVal = (expVal shl 5) or w.toLong()
+          }
+          expirySec = expVal
+        }
+        19 -> { // 'n' payee_node_key
+          if (fieldLen == 53) {
+            val nkBytes = convertBits(fieldWords, 5, 8, false)
+            if (nkBytes != null && nkBytes.size == 33) {
+              payeeNodeKey = CryptoEngine.toHex(nkBytes.map { it.toByte() }.toByteArray())
+            }
+          }
+        }
+      }
+      idx += 3 + fieldLen
+    }
+
+    if (paymentHash == null || !Regex("^[0-9a-f]{64}$").matches(paymentHash)) {
+      return LightningResult.Invalid("BOLT-11 invoice missing valid 32-byte payment_hash")
+    }
+    if (expirySec <= 0L) return LightningResult.Invalid("Invalid BOLT-11 expiry")
+    if (nowSec > tsSec + expirySec) {
+      return LightningResult.Invalid("Lightning invoice has expired")
+    }
+
+    // Verify 65-byte secp256k1 signature
+    val sigInts = convertBits(sigWords, 5, 8, false)
+      ?: return LightningResult.Invalid("Invalid BOLT-11 signature encoding")
+    if (sigInts.size != 65) {
+      return LightningResult.Invalid("BOLT-11 invoice missing 65-byte secp256k1 signature")
+    }
+    val sigBytes = ByteArray(65) { i -> sigInts[i].toByte() }
+    val recId = sigBytes[64].toInt() and 0xFF
+    if (recId !in 0..3) return LightningResult.Invalid("Invalid BOLT-11 signature recovery ID")
+
+    val bodyInts = convertBits(bodyWords, 5, 8, true)
+      ?: return LightningResult.Invalid("Invalid BOLT-11 body encoding")
+    val bodyBytes = ByteArray(bodyInts.size) { i -> bodyInts[i].toByte() }
+    val preimage = hrp.toByteArray(Charsets.US_ASCII) + bodyBytes
+    val sighash = CryptoEngine.sha256Bytes(preimage)
+    val sig64 = sigBytes.copyOfRange(0, 64)
+
+    val compressedPubHex: String
+    try {
+      val recoveredUncompressed = Secp256k1.ecdsaRecover(sig64, sighash, recId)
+      if (!Secp256k1.verify(sig64, sighash, recoveredUncompressed)) {
+        return LightningResult.Invalid("Invalid BOLT-11 secp256k1 signature")
+      }
+      val prefixByte: Byte = if ((recoveredUncompressed[64].toInt() and 1) == 0) 0x02 else 0x03
+      val compressed = byteArrayOf(prefixByte) + recoveredUncompressed.copyOfRange(1, 33)
+      compressedPubHex = CryptoEngine.toHex(compressed)
+      if (payeeNodeKey != null && !payeeNodeKey.equals(compressedPubHex, ignoreCase = true)) {
+        return LightningResult.Invalid("BOLT-11 signature does not match payee_node_key")
+      }
+    } catch (_: Exception) {
+      return LightningResult.Invalid("Invalid BOLT-11 secp256k1 signature")
+    }
+
     val amtStr = hrp.substring(4)
     if (amtStr.isEmpty()) {
-      return LightningResult.Valid(lower, "mainnet", null)
+      return LightningResult.Valid(
+        invoice = lower,
+        network = "mainnet",
+        sats = null,
+        paymentHash = paymentHash,
+        timestamp = tsSec,
+        expiry = expirySec,
+        payeePubkey = compressedPubHex,
+      )
     }
     val amtMatch = Regex("^(\\d+)([munp])?$").matchEntire(amtStr)
       ?: return LightningResult.Invalid("Invalid BOLT-11 amount specification")
@@ -390,7 +516,15 @@ object BtcEngine {
     if (satsBig <= BigInteger.ZERO || satsBig > BigInteger.valueOf(MAX_BTC_SATS)) {
       return LightningResult.Invalid("Lightning invoice amount exceeds Bitcoin supply")
     }
-    return LightningResult.Valid(lower, "mainnet", satsBig.toLong())
+    return LightningResult.Valid(
+      invoice = lower,
+      network = "mainnet",
+      sats = satsBig.toLong(),
+      paymentHash = paymentHash,
+      timestamp = tsSec,
+      expiry = expirySec,
+      payeePubkey = compressedPubHex,
+    )
   }
 
   fun buildLightningUri(invoice: String): String {
@@ -482,8 +616,8 @@ object BtcEngine {
     val n = m.groupValues[1].toIntOrNull() ?: return null
     if (n <= 0) return null
     return when (m.groupValues[2].lowercase(Locale.US)) {
-      "s" -> n.coerceIn(5, 3600)
-      "m" -> (n * 60).coerceAtMost(3600)
+      "s" -> n.coerceIn(5, 86400)
+      "m" -> (n * 60).coerceAtMost(86400)
       else -> (n * 3600).coerceAtMost(86400)
     }
   }

@@ -6,9 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.openbit.btc.BtcAddressResult
 import io.openbit.btc.BtcEngine
+import io.openbit.btc.DEFAULT_MIN_CONFIRMATIONS
 import io.openbit.btc.NwcClient
 import io.openbit.btc.NwcConfig
 import io.openbit.btc.ParsedCommand
+import io.openbit.btc.SettlementState
 import io.openbit.btc.WalletVault
 import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.IdentityKeys
@@ -21,6 +23,7 @@ import io.openbit.state.DecodedBlock
 import io.openbit.state.FoldedChainState
 import io.openbit.state.GraceKey
 import io.openbit.state.PayloadV2
+import io.openbit.state.SettlementEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,11 +36,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.util.Locale
 
 data class TransportSettings(
@@ -66,6 +72,8 @@ data class GatePromptState(
   val isNewChannel: Boolean = true,
   val lockedSeconds: Int = 0,
   val gateSupported: Boolean = true,
+  val kdfVersion: Int = 3,
+  val kdfSalt: String? = null,
   val submitting: Boolean = false,
   val error: String? = null,
 )
@@ -127,19 +135,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private var session: VaultSession? = null
   private var nwcConfig: NwcConfig? = null
   private var graceKey: GraceKey? = null
+  private val priorEpochKeys = LinkedHashMap<Int, GraceKey>()
+  private val seenSenderSeq = HashSet<String>()
   private val decodedHistory = ArrayList<DecodedBlock>()
   private val seenIds = HashSet<String>()
+  private val localVerifications = LinkedHashMap<String, SettlementEntry>()
   private var lastHeight = 0L
   private var expectedPrevHash: String? = null
+  private var expectedNextHeight = 1L
   private var localBrokenAt: Long? = null
   private var forgedSigCount = 0
   private var sentSinceRekey = 0
   private var rekeyInFlight = false
+  private var backgroundedAtMs: Long? = null
   private var pollJob: Job? = null
   private var ttlJob: Job? = null
 
   companion object {
     private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack")
+    private const val BACKGROUND_AUTO_LOCK_MS = 30_000L
+  }
+
+  fun onAppBackgrounded() {
+    backgroundedAtMs = System.currentTimeMillis()
+  }
+
+  fun onAppForegrounded() {
+    val bgAt = backgroundedAtMs ?: return
+    backgroundedAtMs = null
+    if (session != null && System.currentTimeMillis() - bgAt >= BACKGROUND_AUTO_LOCK_MS) {
+      panicLock()
+    }
   }
 
   fun onDialDigit(d: String) {
@@ -227,6 +253,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val gateSupported = probe != null
         val isNew = probe == null || !probe.exists
         val lockedSec = probe?.lockedSeconds ?: 0
+        val kdfVersion = probe?.kdfVersion ?: 3
+        val kdfSalt = probe?.kdfSalt
 
         if (cleanPrefill.isNotEmpty()) {
           performGateJoin(
@@ -237,6 +265,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             nick = nick,
             isNewChannel = isNew,
             gateSupported = gateSupported,
+            kdfVersion = kdfVersion,
+            kdfSalt = kdfSalt,
             fromDialog = false,
           )
         } else {
@@ -251,6 +281,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isNewChannel = isNew,
                 lockedSeconds = lockedSec,
                 gateSupported = gateSupported,
+                kdfVersion = kdfVersion,
+                kdfSalt = kdfSalt,
               ),
             )
           }
@@ -304,10 +336,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val settings = _uiState.value.transportSettings
-    val client = TransportClient(
-      relayUrl = settings.relayUrl,
-      proxyUrl = if (settings.torEnabled) settings.proxyUrl else "",
-    )
+    val client = try {
+      TransportClient(
+        relayUrl = settings.relayUrl,
+        proxyUrl = if (settings.torEnabled) settings.proxyUrl else "",
+      )
+    } catch (e: Exception) {
+      _uiState.update { it.copy(gatePrompt = prompt.copy(submitting = false, error = e.message ?: "Invalid transport")) }
+      return
+    }
     _uiState.update { it.copy(gatePrompt = prompt.copy(submitting = true, error = null)) }
 
     viewModelScope.launch {
@@ -320,6 +357,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         nick = prompt.nick,
         isNewChannel = prompt.isNewChannel,
         gateSupported = prompt.gateSupported,
+        kdfVersion = prompt.kdfVersion,
+        kdfSalt = prompt.kdfSalt,
         fromDialog = true,
       )
     }
@@ -334,15 +373,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     nick: String,
     isNewChannel: Boolean,
     gateSupported: Boolean,
+    kdfVersion: Int = 3,
+    kdfSalt: String? = null,
     fromDialog: Boolean,
   ) {
     try {
       val creds = withContext(Dispatchers.Default) {
-        CryptoEngine.computeGateCredentials(phrase, passcode)
+        if (isNewChannel && gateSupported) {
+          CryptoEngine.computeGateCredentials(phrase, passcode, version = "v4")
+        } else if (kdfVersion == 4 && !kdfSalt.isNullOrEmpty()) {
+          CryptoEngine.computeGateCredentials(phrase, passcode, version = "v4", kdfSalt = kdfSalt)
+        } else {
+          CryptoEngine.computeGateCredentials(phrase, passcode, version = "v3")
+        }
       }
       val decoyCreds = if (isNewChannel && decoyPasscode.isNotEmpty()) {
         withContext(Dispatchers.Default) {
-          CryptoEngine.computeGateCredentials(phrase, decoyPasscode)
+          if (gateSupported) {
+            CryptoEngine.computeGateCredentials(
+              phrase,
+              decoyPasscode,
+              version = "v4",
+              kdfSalt = creds.kdfSalt.orEmpty(),
+            )
+          } else {
+            CryptoEngine.computeGateCredentials(phrase, decoyPasscode, version = "v3")
+          }
         }
       } else {
         null
@@ -361,6 +417,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             null,
             decoyVerifier = decoyCreds?.verifier,
             decoyCodeHash = decoyCreds?.bundle?.fingerprint,
+            kdfVersion = creds.kdfVersion,
+            kdfSalt = creds.kdfSalt,
           )
         } catch (e: Exception) {
           if (Regex("already exists", RegexOption.IGNORE_CASE).containsMatchIn(e.message.orEmpty())) {
@@ -389,13 +447,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .ifEmpty { CryptoEngine.makeAlias() }
 
       session?.bundle?.wipe()
-      graceKey?.aesKeyBytes?.fill(0)
+      graceKey?.wipe()
+      priorEpochKeys.values.forEach { it.wipe() }
+      priorEpochKeys.clear()
+      seenSenderSeq.clear()
+      localVerifications.clear()
       session = VaultSession(room, creds.bundle, identity, alias, client)
       graceKey = null
       decodedHistory.clear()
       seenIds.clear()
       lastHeight = 0L
       expectedPrevHash = room.genesisHash.ifEmpty { null }
+      expectedNextHeight = 1L
       localBrokenAt = null
       forgedSigCount = 0
       sentSinceRekey = 0
@@ -434,7 +497,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           } else {
             NwcUiState()
           },
-          notice = NoticeBanner("Connected via ${client.modeLabel} · AES-256-GCM · P-256"),
+          notice = NoticeBanner(
+            if (client.proxyUrl.isEmpty() && (client.relayUrl.isBlank() || !TransportClient.isLoopbackHost(java.net.URI(client.relayUrl).host.orEmpty()))) {
+              "Connected via ${client.modeLabel} (DIRECT — IP visible without Tor)"
+            } else {
+              "Connected via ${client.modeLabel} · AES-256-GCM · P-256"
+            },
+          ),
         )
       }
 
@@ -491,7 +560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           ttl > 0 && !b.burnedLocally
         }
         if (hasActiveDrop) {
-          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias, now)
+          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias, now, localVerifications)
           for (i in decodedHistory.indices) {
             if (decodedHistory[i].height in folded.burnedHeights && !decodedHistory[i].burnedLocally) {
               decodedHistory[i] = decodedHistory[i].copy(text = "", meta = null, burnedLocally = true)
@@ -510,16 +579,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val rows: List<RawBlock> = active.transport.fetchBlocks(active.bundle.fingerprint, lastHeight)
         if (rows.isEmpty()) break
         val ordered = rows.sortedBy { it.height }
-        val fresh = ordered.filter { seenIds.add(it.id) }
-        lastHeight = ordered.last().height
+        val fresh = ordered.filter { !seenIds.contains(it.id) }
 
         if (fresh.isNotEmpty()) {
-          for (r in fresh) {
-            if (expectedPrevHash != null && r.prevHash != expectedPrevHash && localBrokenAt == null) {
-              localBrokenAt = r.height
-            }
-            if (r.hash.isNotEmpty()) expectedPrevHash = r.hash
-          }
           val decoded = withContext(Dispatchers.Default) {
             ChainEngine.decodeRawBlocksWithRatchet(
               rows = fresh,
@@ -527,20 +589,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
               myPubFp = active.identity.pubFp,
               myAlias = active.alias,
               graceKey = graceKey,
+              priorEpochKeys = priorEpochKeys,
+              seenSenderSeq = seenSenderSeq,
             )
           }
           if (session == null) return
+          val rawById = fresh.associateBy { it.id }
+          var hitDeferred = false
+          for (b in decoded.blocks) {
+            val defer = decoded.ratcheted && b.sealed && !b.shredded
+            if (defer) {
+              hitDeferred = true
+              break
+            }
+            val r = rawById[b.id]
+            if (r != null) {
+              if (r.height != expectedNextHeight && localBrokenAt == null) {
+                localBrokenAt = r.height
+              }
+              if (expectedPrevHash != null && r.prevHash != expectedPrevHash && localBrokenAt == null) {
+                localBrokenAt = r.height
+              }
+              if (r.hashVersion == 2 && !r.shredded && r.ciphertext.isNotEmpty() && r.ciphertext != "__shredded__") {
+                val tsMs = ChainEngine.parseIsoMillis(r.createdAt)
+                if (tsMs == null || tsMs < 0L || !Regex("^[0-9a-fA-F]{64}$").matches(r.hash)) {
+                  if (localBrokenAt == null) localBrokenAt = r.height
+                } else {
+                  val expectedSeed = CryptoEngine.canonicalBlockSeedV2(
+                    prevHash = r.prevHash,
+                    height = r.height,
+                    alias = r.alias,
+                    kind = r.kind,
+                    ciphertext = r.ciphertext,
+                    iv = r.iv,
+                    createdAtMs = tsMs,
+                    nonce = r.nonce,
+                  )
+                  if (CryptoEngine.sha256Hex(expectedSeed) != r.hash.lowercase(Locale.US) && localBrokenAt == null) {
+                    localBrokenAt = r.height
+                  }
+                }
+              }
+              if (r.hash.isNotEmpty()) expectedPrevHash = r.hash
+              expectedNextHeight = r.height + 1L
+            }
+            if (!b.sigValid) forgedSigCount += 1
+            seenIds.add(b.id)
+            lastHeight = maxOf(lastHeight, b.height)
+            decodedHistory.add(b)
+          }
           graceKey = decoded.graceKey
+          priorEpochKeys.clear()
+          priorEpochKeys.putAll(decoded.priorEpochKeys)
           if (decoded.ratcheted) {
             session = active.copy(bundle = decoded.bundle)
             sentSinceRekey = 0
           }
-          for (b in decoded.blocks) {
-            if (!b.sigValid) forgedSigCount += 1
-          }
-          decodedHistory.addAll(decoded.blocks)
           val s = session ?: return
-          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias)
+          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias, localVerifications = localVerifications)
           _uiState.update {
             it.copy(
               epoch = s.bundle.epoch,
@@ -548,6 +654,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
               folded = folded,
             )
           }
+          if (hitDeferred) break
         }
         if (rows.size < 500) break
       }
@@ -581,7 +688,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     when (parsed) {
       is ParsedCommand.Error -> _uiState.update { it.copy(notice = NoticeBanner(parsed.message, true)) }
       is ParsedCommand.OpenPaySheet -> openPaySheet(parsed.tab)
-      is ParsedCommand.Commit -> sendEnvelope(parsed.kind, parsed.text, parsed.meta, parsed.ttl)
+      is ParsedCommand.Commit -> {
+        if (parsed.kind == "split") {
+          val sats = parsed.meta?.get("sats")?.jsonPrimitive?.longOrNull
+          if (sats != null && sats > 0L) {
+            val (snapParticipants, snapCount, snapPerPeer) =
+              ChainEngine.createSplitSnapshot(state, sats, active.identity.pubFp)
+            val enrichedMeta = buildJsonObject {
+              parsed.meta.forEach { (k, v) -> put(k, v) }
+              put("participants", buildJsonArray { snapParticipants.forEach { add(JsonPrimitive(it)) } })
+              put("participantCount", JsonPrimitive(snapCount))
+              put("perPeerSats", JsonPrimitive(snapPerPeer))
+            }
+            sendEnvelope(parsed.kind, parsed.text, enrichedMeta, parsed.ttl)
+          } else {
+            sendEnvelope(parsed.kind, parsed.text, parsed.meta, parsed.ttl)
+          }
+        } else {
+          sendEnvelope(parsed.kind, parsed.text, parsed.meta, parsed.ttl)
+        }
+      }
       is ParsedCommand.VerifyTx -> verifyTxOnChain(parsed.height, parsed.txid)
       is ParsedCommand.Settle -> settleBlock(parsed.height)
       is ParsedCommand.Local -> handleLocalCommand(parsed.command, parsed.rest, active)
@@ -596,6 +722,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           WalletVault.clear(getApplication())
         } catch (_: Exception) {
         }
+        prefs.edit().clear().commit()
+        _uiState.update { it.copy(transportSettings = TransportSettings()) }
         panicLock()
       }
       "/clear" -> {
@@ -613,7 +741,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           _uiState.update { it.copy(notice = NoticeBanner("usage: /nick <alias>", true)) }
         } else {
           session = active.copy(alias = next)
-          val folded = ChainEngine.foldBlocks(decodedHistory, active.identity.pubFp, next)
+          val folded = ChainEngine.foldBlocks(decodedHistory, active.identity.pubFp, next, localVerifications = localVerifications)
           _uiState.update {
             it.copy(alias = next, folded = folded, notice = NoticeBanner("Alias rotated → @$next"))
           }
@@ -683,18 +811,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       try {
         val sealed = withContext(Dispatchers.Default) {
           val clientSeq = CryptoEngine.randomHex(12)
-          val canonical = CryptoEngine.canonicalEnvelope(
+          val canonical = CryptoEngine.canonicalEnvelopeV3(
+            version = 3,
             kind = kind,
             alias = active.alias,
-            t = text,
-            clientSeq = clientSeq,
             pubFp = active.identity.pubFp,
+            clientSeq = clientSeq,
+            t = text,
             meta = meta,
+            ttl = effectiveTtl,
+            epoch = active.bundle.epoch,
+            roomFp = active.bundle.fingerprint,
           )
           val sig = CryptoEngine.signEnvelope(active.identity.privateKey, canonical)
           val pow = CryptoEngine.mineClientCommitment(clientSeq, 2)
           val env = PayloadV2(
-            v = 2,
+            v = 3,
             kind = kind,
             t = text,
             alias = active.alias,
@@ -747,7 +879,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     when (val check = BtcEngine.validateBtcAddress(address)) {
       is BtcAddressResult.Invalid -> _uiState.update { it.copy(notice = NoticeBanner(check.reason, true)) }
       is BtcAddressResult.Valid -> {
-        sendEnvelope(
+        localVerifications["${block.height}:${res.txid}"] = SettlementEntry(
+        alias = active.alias,
+        at = java.time.Instant.now().toString(),
+        state = res.state,
+        txid = res.txid,
+        verifiedOnChain = res.confirmedMatch,
+        paidSats = res.paidSats,
+        confirmations = res.confirmations,
+        verificationSource = res.verificationSource,
+      )
+      sendEnvelope(
           kind = "wallet",
           text = check.address,
           meta = buildJsonObject {
@@ -769,9 +911,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val active = session ?: return@launch
         val nextEpoch = active.bundle.epoch + 1
         val seed = CryptoEngine.randomHex(16)
-        sendEnvelope(
+        localVerifications["${block.height}:${res.txid}"] = SettlementEntry(
+        alias = active.alias,
+        at = java.time.Instant.now().toString(),
+        state = res.state,
+        txid = res.txid,
+        verifiedOnChain = res.confirmedMatch,
+        paidSats = res.paidSats,
+        confirmations = res.confirmations,
+        verificationSource = res.verificationSource,
+      )
+      sendEnvelope(
           kind = "rekey",
-          text = "forward-secret ratchet → e$nextEpoch",
+          text = "epoch key rotation (legacy PSK) → e$nextEpoch",
           meta = buildJsonObject {
             put("nextEpoch", JsonPrimitive(nextEpoch))
             put("seed", JsonPrimitive(seed))
@@ -833,9 +985,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       return
     }
 
-    _uiState.update { it.copy(notice = NoticeBanner("Verifying txid on mempool.space…")) }
+    _uiState.update { it.copy(notice = NoticeBanner("Verifying txid on mempool.space (provider-reported)…")) }
     viewModelScope.launch {
-      val res = active.transport.verifyTxOnMempool(cleanTx, resolved.address, minSats)
+      val res = active.transport.verifyTxOnMempool(cleanTx, resolved.address, minSats, DEFAULT_MIN_CONFIRMATIONS)
       if (!res.ok || !res.found) {
         _uiState.update { it.copy(notice = NoticeBanner(res.error ?: "Tx not found", true)) }
         return@launch
@@ -851,18 +1003,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         return@launch
       }
+      if (!res.confirmed) {
+        _uiState.update {
+          it.copy(
+            notice = NoticeBanner(
+              "⏳ ${res.state}: 0-conf seen in mempool (${res.verificationSource}) — wait for confirmation",
+              true,
+            ),
+          )
+        }
+        return@launch
+      }
+      localVerifications["${block.height}:${res.txid}"] = SettlementEntry(
+        alias = active.alias,
+        at = java.time.Instant.now().toString(),
+        state = res.state,
+        txid = res.txid,
+        verifiedOnChain = res.confirmedMatch,
+        paidSats = res.paidSats,
+        confirmations = res.confirmations,
+        verificationSource = res.verificationSource,
+      )
       sendEnvelope(
         kind = "settle",
-        text = "verified on-chain",
+        text = "settled (${res.state})",
         meta = buildJsonObject {
           put("target", JsonPrimitive(block.height))
           put("txid", JsonPrimitive(res.txid))
-          put("verifiedOnChain", JsonPrimitive(true))
           put("paidSats", JsonPrimitive(res.paidSats))
           put("confirmations", JsonPrimitive(res.confirmations))
+          put("state", JsonPrimitive(res.state.name))
+          put("verificationSource", JsonPrimitive(res.verificationSource))
         },
       )
-      _uiState.update { it.copy(notice = NoticeBanner("✓ Verified on-chain (${res.confirmations} conf)")) }
+      _uiState.update { it.copy(notice = NoticeBanner("✓ ${res.state} (${res.confirmations} conf via ${res.verificationSource})")) }
     }
   }
 
@@ -1019,7 +1193,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             notice = NoticeBanner("✓ Paid via NWC (preimage ${paid.preimage.take(12)}…)"),
           )
         }
-        sendEnvelope(
+        localVerifications["${block.height}:${res.txid}"] = SettlementEntry(
+        alias = active.alias,
+        at = java.time.Instant.now().toString(),
+        state = res.state,
+        txid = res.txid,
+        verifiedOnChain = res.confirmedMatch,
+        paidSats = res.paidSats,
+        confirmations = res.confirmations,
+        verificationSource = res.verificationSource,
+      )
+      sendEnvelope(
           kind = "settle",
           text = "paid via NWC",
           meta = buildJsonObject {
@@ -1045,18 +1229,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     pollJob?.cancel()
     ttlJob?.cancel()
     session?.bundle?.wipe()
-    graceKey?.aesKeyBytes?.fill(0)
+    graceKey?.wipe()
     graceKey = null
+    priorEpochKeys.values.forEach { it.wipe() }
+    priorEpochKeys.clear()
+    seenSenderSeq.clear()
+    localVerifications.clear()
     session = null
     nwcConfig = null
     decodedHistory.clear()
     seenIds.clear()
     lastHeight = 0L
     expectedPrevHash = null
+    expectedNextHeight = 1L
     localBrokenAt = null
     forgedSigCount = 0
     sentSinceRekey = 0
     rekeyInFlight = false
+    backgroundedAtMs = null
     _uiState.update { st ->
       MainUiState(transportSettings = st.transportSettings)
     }

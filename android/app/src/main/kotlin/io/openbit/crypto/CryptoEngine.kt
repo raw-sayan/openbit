@@ -1,11 +1,17 @@
 package io.openbit.crypto
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.params.Argon2Parameters
 import java.math.BigInteger
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
@@ -38,6 +44,8 @@ data class RoomBundle(
   val ratchetKeyBytes: ByteArray,
   val epoch: Int = 0,
   val gateVerifier: String? = null,
+  val kdfVersion: Int = 3,
+  val kdfSalt: String? = null,
 ) {
   fun wipe() {
     Arrays.fill(aesKeyBytes, 0)
@@ -68,6 +76,15 @@ data class GateCredentials(
   val gateId: String,
   val verifier: String,
   val bundle: RoomBundle,
+  val kdfVersion: Int = 3,
+  val kdfSalt: String? = null,
+)
+
+data class EnvelopeVerificationResult(
+  val valid: Boolean,
+  val derivedPubFp: String? = null,
+  val version: Int = 0,
+  val reason: String? = null,
 )
 
 object CryptoEngine {
@@ -111,6 +128,49 @@ object CryptoEngine {
     return clean
   }
 
+  private val HEX64_RE = Regex("^[0-9a-fA-F]{64}$")
+  private val HEX32_RE = Regex("^[0-9a-fA-F]{32}$")
+
+  fun generateKdfSaltHex(): String = randomHex(16)
+
+  fun generateHighEntropyRoomSecret(): String = randomHex(32)
+
+  fun fromHex(hex: String): ByteArray {
+    require(hex.length % 2 == 0 && Regex("^[0-9a-fA-F]*$").matches(hex)) { "Invalid hex string" }
+    val out = ByteArray(hex.length / 2)
+    for (i in out.indices) {
+      out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+    }
+    return out
+  }
+
+  fun deriveArgon2id(
+    password: String,
+    saltBytes: ByteArray,
+    memoryKb: Int = 32768,
+    iterations: Int = 2,
+    parallelism: Int = 1,
+    dkLen: Int = 32,
+  ): ByteArray {
+    val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+      .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+      .withMemoryAsKB(memoryKb)
+      .withIterations(iterations)
+      .withParallelism(parallelism)
+      .withSalt(saltBytes)
+      .build()
+    val gen = Argon2BytesGenerator()
+    gen.init(params)
+    val out = ByteArray(dkLen)
+    val pwBytes = password.toByteArray(Charsets.UTF_8)
+    try {
+      gen.generateBytes(pwBytes, out, 0, out.size)
+    } finally {
+      Arrays.fill(pwBytes, 0)
+    }
+    return out
+  }
+
   fun computeGateId(phrase: String): String {
     val normalized = normalizePhrase(phrase)
     val salt = sha256Bytes("openbit:gate:v2:salt:$normalized")
@@ -118,13 +178,29 @@ object CryptoEngine {
     return toHex(bits)
   }
 
-  fun computeGateCredentials(phrase: String, passcode: String): GateCredentials {
+  fun computeGateCredentials(
+    phrase: String,
+    passcode: String,
+    version: String = "v3",
+    kdfSalt: String = "",
+  ): GateCredentials {
     val cleanPass = validateRoomPasscode(passcode)
     val normalized = normalizePhrase(phrase)
     val gateId = computeGateId(normalized)
-    val bundle = deriveRoomBundle(normalized, pin = cleanPass, version = "v3")
+    val effectiveSalt = if (version == "v4") {
+      if (HEX32_RE.matches(kdfSalt)) kdfSalt.lowercase() else generateKdfSaltHex()
+    } else {
+      ""
+    }
+    val bundle = deriveRoomBundle(normalized, pin = cleanPass, version = version, saltHex = effectiveSalt)
     val verifier = bundle.gateVerifier ?: sha256Hex("bitchain:gate:verify:$normalized:${bundle.fingerprint}")
-    return GateCredentials(gateId = gateId, verifier = verifier, bundle = bundle)
+    return GateCredentials(
+      gateId = gateId,
+      verifier = verifier,
+      bundle = bundle,
+      kdfVersion = if (version == "v4") 4 else 3,
+      kdfSalt = effectiveSalt.ifEmpty { null },
+    )
   }
 
   fun mineGatePow(
@@ -163,9 +239,10 @@ object CryptoEngine {
     return words.joinToString(" ")
   }
 
-  fun randomPhrase(wordCount: Int = 4): String {
-    val words = ArrayList<String>(wordCount)
-    repeat(wordCount) {
+  fun randomPhrase(wordCount: Int = 24): String {
+    val count = maxOf(24, wordCount)
+    val words = ArrayList<String>(count)
+    repeat(count) {
       words.add(DIAL_WORDS[random.nextInt(DIAL_WORDS.size)])
     }
     return words.joinToString(" ")
@@ -233,7 +310,12 @@ object CryptoEngine {
     return mac.doFinal()
   }
 
-  fun deriveRoomBundle(phrase: String, pin: String = "", version: String = "v2"): RoomBundle {
+  fun deriveRoomBundle(
+    phrase: String,
+    pin: String = "",
+    version: String = "v2",
+    saltHex: String = "",
+  ): RoomBundle {
     val normalized = normalizePhrase(phrase)
     val cleanPin = pin.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
 
@@ -252,6 +334,39 @@ object CryptoEngine {
         tagKeyBytes = tagRaw,
         ratchetKeyBytes = ratchetRaw,
         epoch = 0,
+        kdfVersion = 1,
+      )
+    }
+
+    if (version == "v4") {
+      val secretInput = if (cleanPin.isNotEmpty()) "$normalized::pin:$cleanPin" else normalized
+      val saltBytes = if (HEX32_RE.matches(saltHex)) {
+        fromHex(saltHex.lowercase())
+      } else {
+        sha256Bytes("openbit::v4::salt::$normalized::${cleanPin.length}").copyOfRange(0, 16)
+      }
+      val masterBits = deriveArgon2id(secretInput, saltBytes)
+      val hkdfSalt = "openbit::hkdf::v4".toByteArray(Charsets.UTF_8)
+      val authBits = hkdfSha256(hkdfSalt, masterBits, "openbit:v4:auth".toByteArray(Charsets.UTF_8))
+      val cipherBits = hkdfSha256(hkdfSalt, masterBits, "openbit:v4:cipher".toByteArray(Charsets.UTF_8))
+      val presBits = hkdfSha256(hkdfSalt, masterBits, "openbit:v4:presence".toByteArray(Charsets.UTF_8))
+      val tagBits = hkdfSha256(hkdfSalt, masterBits, "openbit:v4:tag".toByteArray(Charsets.UTF_8))
+      val ratchetBits = hkdfSha256(hkdfSalt, masterBits, "openbit:v4:ratchet".toByteArray(Charsets.UTF_8))
+      val gateVerifierHex = toHex(
+        hkdfSha256(hkdfSalt, masterBits, "openbit:v4:gate-verifier".toByteArray(Charsets.UTF_8)),
+      )
+      Arrays.fill(masterBits, 0)
+      return RoomBundle(
+        version = "v4",
+        fingerprint = toHex(authBits),
+        aesKeyBytes = cipherBits,
+        presenceKeyBytes = presBits,
+        tagKeyBytes = tagBits,
+        ratchetKeyBytes = ratchetBits,
+        epoch = 0,
+        gateVerifier = gateVerifierHex,
+        kdfVersion = 4,
+        kdfSalt = toHex(saltBytes),
       )
     }
 
@@ -286,6 +401,7 @@ object CryptoEngine {
       ratchetKeyBytes = ratchetBits,
       epoch = 0,
       gateVerifier = gateVerifierHex,
+      kdfVersion = if (isV3) 3 else 2,
     )
   }
 
@@ -299,6 +415,11 @@ object CryptoEngine {
     return if (epoch == 0) fingerprint else "$fingerprint:e$epoch"
   }
 
+  /**
+   * Legacy PSK epoch key rotation.
+   * NOTE: Does NOT provide MLS RFC 9420 TreeKEM post-compromise or true per-message
+   * forward secrecy against observers who held the prior epoch key.
+   */
   fun ratchetBundle(bundle: RoomBundle, nextEpoch: Int, seed: String): RoomBundle {
     require(nextEpoch > bundle.epoch && nextEpoch - bundle.epoch <= 64) {
       "Invalid epoch ratchet ${bundle.epoch} -> $nextEpoch"
@@ -386,13 +507,23 @@ object CryptoEngine {
     val pair = gen.generateKeyPair()
     val rawPub = exportRawPublicKey(pair.public)
     val pub = b64(rawPub)
-    val pubFp = sha256Hex(rawPub).take(8)
+    val pubFp = sha256Hex(rawPub)
     return IdentityKeys(
       pub = pub,
       pubFp = pubFp,
       privateKey = pair.private,
       publicKey = pair.public,
     )
+  }
+
+  fun derivePubFpFromRawPub(pubB64: String): String? {
+    return try {
+      val raw = unb64(pubB64)
+      importRawPublicKey(raw)
+      sha256Hex(raw)
+    } catch (_: Exception) {
+      null
+    }
   }
 
   fun exportRawPublicKey(publicKey: PublicKey): ByteArray {
@@ -491,6 +622,20 @@ object CryptoEngine {
     }
   }
 
+  fun canonicalizeJsonElement(el: JsonElement): JsonElement {
+    return when (el) {
+      is JsonObject -> {
+        val sorted = LinkedHashMap<String, JsonElement>()
+        for (k in el.keys.sorted()) {
+          sorted[k] = canonicalizeJsonElement(el[k]!!)
+        }
+        JsonObject(sorted)
+      }
+      is JsonArray -> JsonArray(el.map { canonicalizeJsonElement(it) })
+      else -> el
+    }
+  }
+
   fun canonicalEnvelope(
     kind: String,
     alias: String,
@@ -509,6 +654,119 @@ object CryptoEngine {
     }
     return jsonCompact.encodeToString(JsonElement.serializer(), arr)
   }
+
+  fun canonicalEnvelopeV3(
+    version: Int = 3,
+    kind: String,
+    alias: String,
+    pubFp: String,
+    clientSeq: String,
+    t: String,
+    meta: JsonObject? = null,
+    ttl: Int? = null,
+    epoch: Int = 0,
+    roomFp: String,
+  ): String {
+    val arr = buildJsonArray {
+      add(JsonPrimitive(version))
+      add(JsonPrimitive(kind))
+      add(JsonPrimitive(alias))
+      add(JsonPrimitive(pubFp))
+      add(JsonPrimitive(clientSeq))
+      add(JsonPrimitive(t))
+      add(if (meta != null) canonicalizeJsonElement(meta) else JsonNull)
+      add(if (ttl != null) JsonPrimitive(ttl) else JsonNull)
+      add(JsonPrimitive(epoch))
+      add(JsonPrimitive(roomFp))
+    }
+    return jsonCompact.encodeToString(JsonElement.serializer(), arr)
+  }
+
+  fun verifyPayloadEnvelope(parsedObj: JsonObject, roomFp: String): EnvelopeVerificationResult {
+    val version = parsedObj["v"]?.jsonPrimitive?.intOrNull ?: 1
+    if (version != 2 && version != 3) {
+      return EnvelopeVerificationResult(valid = false, version = version, reason = "Unauthenticated legacy v1 payload")
+    }
+    val pub = parsedObj["pub"]?.jsonPrimitive?.contentOrNull
+    val sig = parsedObj["sig"]?.jsonPrimitive?.contentOrNull
+    val clientSeq = parsedObj["clientSeq"]?.jsonPrimitive?.contentOrNull
+    val claimedFp = parsedObj["pubFp"]?.jsonPrimitive?.contentOrNull
+    val kind = parsedObj["kind"]?.jsonPrimitive?.contentOrNull
+    val alias = parsedObj["alias"]?.jsonPrimitive?.contentOrNull
+    val text = parsedObj["t"]?.jsonPrimitive?.contentOrNull
+    if (pub.isNullOrEmpty() || sig.isNullOrEmpty() || clientSeq.isNullOrEmpty() ||
+      clientSeq.length > 128 || claimedFp.isNullOrEmpty() || kind.isNullOrEmpty() ||
+      alias == null || text == null
+    ) {
+      return EnvelopeVerificationResult(valid = false, version = version, reason = "Missing required authentication fields")
+    }
+
+    val derivedPubFp = derivePubFpFromRawPub(pub)
+      ?: return EnvelopeVerificationResult(valid = false, version = version, reason = "Invalid P-256 public key")
+
+    val meta = parsedObj["meta"] as? JsonObject
+    val ttl = parsedObj["ttl"]?.jsonPrimitive?.intOrNull
+    val epoch = parsedObj["epoch"]?.jsonPrimitive?.intOrNull ?: 0
+
+    if (version == 3) {
+      if (!HEX64_RE.matches(claimedFp) || !claimedFp.equals(derivedPubFp, ignoreCase = true)) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 3, reason = "256-bit pubFp mismatch")
+      }
+      if (!HEX64_RE.matches(roomFp)) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 3, reason = "Missing room context")
+      }
+      val canonicalV3 = canonicalEnvelopeV3(
+        version = 3,
+        kind = kind,
+        alias = alias,
+        pubFp = derivedPubFp,
+        clientSeq = clientSeq,
+        t = text,
+        meta = meta,
+        ttl = ttl,
+        epoch = epoch,
+        roomFp = roomFp.lowercase(),
+      )
+      val ok = verifyEnvelope(pub, sig, canonicalV3)
+      return EnvelopeVerificationResult(
+        valid = ok,
+        derivedPubFp = derivedPubFp,
+        version = 3,
+        reason = if (ok) null else "Invalid ECDSA signature",
+      )
+    }
+
+    // Legacy V2: reject missing/forged fields and verify prefix or full 64-hex pubFp
+    val lowerClaimed = claimedFp.lowercase()
+    val fpOk = lowerClaimed == derivedPubFp ||
+      (Regex("^[0-9a-f]{8}$").matches(lowerClaimed) && derivedPubFp.startsWith(lowerClaimed))
+    if (!fpOk) {
+      return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 2, reason = "pubFp mismatch")
+    }
+    val canonicalV2 = canonicalEnvelope(kind, alias, text, clientSeq, claimedFp, meta)
+    var ok = verifyEnvelope(pub, sig, canonicalV2)
+    if (!ok && meta != null) {
+      val sortedMeta = canonicalizeJsonElement(meta) as JsonObject
+      ok = verifyEnvelope(pub, sig, canonicalEnvelope(kind, alias, text, clientSeq, claimedFp, sortedMeta))
+    }
+    return EnvelopeVerificationResult(
+      valid = ok,
+      derivedPubFp = derivedPubFp,
+      version = 2,
+      reason = if (ok) null else "Invalid ECDSA signature",
+    )
+  }
+
+  fun canonicalBlockSeedV2(
+    prevHash: String,
+    height: Long,
+    alias: String,
+    kind: String,
+    ciphertext: String,
+    iv: String,
+    createdAtMs: Long,
+    nonce: Long,
+  ): String = "openbit:block:v2|$prevHash|$height|$alias|$kind|$ciphertext|$iv|$createdAtMs|$nonce"
 
   fun signEnvelope(privateKey: PrivateKey, canonical: String): String {
     val sig = Signature.getInstance("SHA256withECDSA")

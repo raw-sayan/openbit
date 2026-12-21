@@ -12,6 +12,8 @@ import android.content.Intent
 class SecretCodeReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent?) {
     if (intent?.action != "android.provider.Telephony.SECRET_CODE") return
+    val data = intent.data ?: return
+    if (data.scheme != "android_secret_code" || data.host != "2482") return
     try {
       val launch = Intent(context, MainActivity::class.java).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -24,6 +26,6 @@ class SecretCodeReceiver : BroadcastReceiver() {
   }
 
   companion object {
-    const val EXTRA_SECRET_TRIGGER = "io.bitchain.EXTRA_SECRET_TRIGGER"
+    const val EXTRA_SECRET_TRIGGER = "io.openbit.EXTRA_SECRET_TRIGGER"
   }
 }

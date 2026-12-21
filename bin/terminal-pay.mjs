@@ -1,6 +1,25 @@
+import { createHash } from "node:crypto";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { bech32 } from "@scure/base";
+import { decode as decodeBolt11 } from "light-bolt11-decoder";
+
 export const SATS_PER_BTC = 100_000_000;
 export const MAX_BTC_SATS = 2_100_000_000_000_000;
 export const HIGH_VALUE_THRESHOLD_SATS = 100_000;
+export const DEFAULT_MIN_CONFIRMATIONS = 1;
+export const FINAL_CONFIRMATIONS = 6;
+
+export const SETTLEMENT_STATES = Object.freeze({
+  REQUESTED: "REQUESTED",
+  MEMPOOL_SEEN: "MEMPOOL_SEEN",
+  CONFIRMING: "CONFIRMING",
+  CONFIRMED: "CONFIRMED",
+  FINAL: "FINAL",
+  REORGED: "REORGED",
+  INVALID: "INVALID",
+  CLAIMED_UNVERIFIED: "CLAIMED_UNVERIFIED",
+  REPLAY_BLOCKED: "REPLAY_BLOCKED",
+});
 
 const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32_CONST = 1;
@@ -292,7 +311,7 @@ export function buildBip21Uri({ address, sats, label, message }) {
   return qs ? `bitcoin:${check.address}?${qs}` : `bitcoin:${check.address}`;
 }
 
-export function parseLightningInvoice(raw) {
+export function parseLightningInvoice(raw, { nowSec = Math.floor(Date.now() / 1000) } = {}) {
   let trimmed = String(raw ?? "").trim();
   if (/^lightning:/i.test(trimmed)) {
     trimmed = trimmed.slice("lightning:".length).trim();
@@ -318,34 +337,112 @@ export function parseLightningInvoice(raw) {
     return { valid: false, reason: "Lightning invoice must start with lnbc (mainnet)" };
   }
 
+  let decoded;
+  try {
+    decoded = decodeBolt11(lower);
+  } catch (err) {
+    return {
+      valid: false,
+      reason: err instanceof Error ? err.message : "Malformed BOLT-11 invoice",
+    };
+  }
+
   const pos = lower.lastIndexOf("1");
   if (pos < 4 || pos + 7 > lower.length) {
     return { valid: false, reason: "Malformed BOLT-11 invoice" };
   }
-
   const hrp = lower.slice(0, pos);
-  const dataPart = lower.slice(pos + 1);
-  if (dataPart.length < 7) {
-    return { valid: false, reason: "BOLT-11 invoice payload is too short" };
+  const sections = Array.isArray(decoded?.sections) ? decoded.sections : [];
+
+  const tsSec = sections.find((s) => s.name === "timestamp")?.value;
+  if (!Number.isInteger(tsSec) || tsSec <= 0) {
+    return { valid: false, reason: "BOLT-11 invoice missing valid timestamp" };
   }
 
-  const data = [];
-  for (let i = 0; i < dataPart.length; i++) {
-    const idx = BECH32_CHARSET.indexOf(dataPart[i]);
-    if (idx === -1) {
-      return { valid: false, reason: `Invalid Bech32 character '${dataPart[i]}'` };
+  const expirySecRaw = sections.find((s) => s.name === "expiry")?.value;
+  const expirySec =
+    expirySecRaw === undefined ? 3600 : Number.isInteger(expirySecRaw) ? expirySecRaw : -1;
+  if (expirySec <= 0) {
+    return { valid: false, reason: "Invalid BOLT-11 expiry" };
+  }
+  if (Number.isFinite(nowSec) && nowSec > tsSec + expirySec) {
+    return { valid: false, reason: "Lightning invoice has expired" };
+  }
+
+  const paymentHash = String(sections.find((s) => s.name === "payment_hash")?.value ?? "")
+    .trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(paymentHash)) {
+    return { valid: false, reason: "BOLT-11 invoice missing valid 32-byte payment_hash" };
+  }
+
+  const sigHex = String(sections.find((s) => s.name === "signature")?.value ?? "")
+    .trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{130}$/.test(sigHex)) {
+    return { valid: false, reason: "BOLT-11 invoice missing 65-byte secp256k1 signature" };
+  }
+
+  // Verify BOLT-11 signature over sha256(hrp || pad5to8(words_before_signature))
+  try {
+    const bech = bech32.decode(lower, 2048);
+    if (bech.words.length <= 104) {
+      return { valid: false, reason: "BOLT-11 invoice payload too short for signature" };
     }
-    data.push(idx);
-  }
+    const bodyWords = bech.words.slice(0, -104);
+    const padBytes = [];
+    let acc = 0;
+    let bits = 0;
+    for (const w of bodyWords) {
+      acc = (acc << 5) | w;
+      bits += 5;
+      while (bits >= 8) {
+        bits -= 8;
+        padBytes.push((acc >>> bits) & 0xff);
+      }
+    }
+    if (bits > 0) padBytes.push((acc << (8 - bits)) & 0xff);
+    const preimage = Buffer.concat([Buffer.from(hrp, "ascii"), Buffer.from(padBytes)]);
+    const sighash = createHash("sha256").update(preimage).digest();
 
-  const mod = bech32Polymod([...hrpExpand(hrp), ...data]);
-  if (mod !== BECH32_CONST) {
-    return { valid: false, reason: "Invalid BOLT-11 checksum" };
+    const sigBytes = Buffer.from(sigHex, "hex");
+    const recId = sigBytes[64];
+    if (recId > 3) {
+      return { valid: false, reason: "Invalid BOLT-11 signature recovery ID" };
+    }
+    const recoveredSig = new Uint8Array(65);
+    recoveredSig[0] = recId;
+    recoveredSig.set(sigBytes.subarray(0, 64), 1);
+    const recoveredPub = secp256k1.recoverPublicKey(recoveredSig, sighash, { prehash: false });
+    const sigOk = secp256k1.verify(sigBytes.subarray(0, 64), sighash, recoveredPub, {
+      prehash: false,
+    });
+    if (!sigOk) {
+      return { valid: false, reason: "Invalid BOLT-11 secp256k1 signature" };
+    }
+
+    const payeeNodeKey = sections
+      .find((s) => s.name === "payee" || s.name === "payee_node_key" || s.tag === "n")
+      ?.value?.toString()
+      ?.toLowerCase();
+    if (payeeNodeKey && payeeNodeKey !== Buffer.from(recoveredPub).toString("hex").toLowerCase()) {
+      return { valid: false, reason: "BOLT-11 signature does not match payee_node_key" };
+    }
+  } catch {
+    return { valid: false, reason: "Invalid BOLT-11 secp256k1 signature" };
   }
 
   const amtStr = hrp.slice(4);
   if (!amtStr) {
-    return { valid: true, invoice: lower, network: "mainnet", sats: null };
+    return {
+      valid: true,
+      invoice: lower,
+      network: "mainnet",
+      sats: null,
+      paymentHash,
+      timestamp: tsSec,
+      expiry: expirySec,
+    };
   }
 
   const amtMatch = /^(\d+)([munp])?$/.exec(amtStr);
@@ -382,7 +479,15 @@ export function parseLightningInvoice(raw) {
     return { valid: false, reason: "Lightning invoice amount exceeds Bitcoin supply" };
   }
 
-  return { valid: true, invoice: lower, network: "mainnet", sats: Number(satsBig) };
+  return {
+    valid: true,
+    invoice: lower,
+    network: "mainnet",
+    sats: Number(satsBig),
+    paymentHash,
+    timestamp: tsSec,
+    expiry: expirySec,
+  };
 }
 
 export function buildLightningUri(invoice) {
@@ -501,6 +606,7 @@ export function createTerminalLedgerState() {
     payBlocks: new Map(),
     payOrder: [],
     settlements: new Map(),
+    localVerifications: new Map(),
     usedTxIds: new Set(),
     txIdFirstClaim: new Map(),
     conflictHeights: new Set(),
@@ -563,17 +669,29 @@ export function resolveTargetAddressForBlock(state, block) {
   };
 }
 
-export function validateLightningBlockAmount(block) {
+export function validateLightningBlockAmount(block, { nowSec } = {}) {
   if (!block || block.meta?.rail !== "lightning") {
-    return { valid: true, invoice: null, invoiceSats: null };
+    return { valid: true, invoice: null, invoiceSats: null, paymentHash: null };
   }
   const rawInvoice = typeof block.meta?.invoice === "string" ? block.meta.invoice : "";
   if (!rawInvoice) {
-    return { valid: false, reason: "Missing BOLT-11 invoice", invoice: null, invoiceSats: null };
+    return {
+      valid: false,
+      reason: "Missing BOLT-11 invoice",
+      invoice: null,
+      invoiceSats: null,
+      paymentHash: null,
+    };
   }
-  const ln = parseLightningInvoice(rawInvoice);
+  const ln = parseLightningInvoice(rawInvoice, { nowSec });
   if (!ln.valid) {
-    return { valid: false, reason: ln.reason, invoice: null, invoiceSats: null };
+    return {
+      valid: false,
+      reason: ln.reason,
+      invoice: null,
+      invoiceSats: null,
+      paymentHash: null,
+    };
   }
   const rawSats = block.meta?.sats;
   if (
@@ -587,9 +705,29 @@ export function validateLightningBlockAmount(block) {
       reason: `Invoice amount (${formatSats(ln.sats)}) mismatches block amount (${formatSats(rawSats)})`,
       invoice: ln.invoice,
       invoiceSats: ln.sats,
+      paymentHash: ln.paymentHash,
     };
   }
-  return { valid: true, invoice: ln.invoice, invoiceSats: ln.sats };
+  return {
+    valid: true,
+    invoice: ln.invoice,
+    invoiceSats: ln.sats,
+    paymentHash: ln.paymentHash,
+  };
+}
+
+export function createSplitSnapshot(state, totalSats, myPubFp = "") {
+  const fpSet = new Set();
+  if (state?.peers) {
+    for (const fp of state.peers.keys()) {
+      if (fp) fpSet.add(fp);
+    }
+  }
+  if (myPubFp) fpSet.add(myPubFp);
+  const participants = Array.from(fpSet).sort();
+  const participantCount = Math.max(participants.length, 2);
+  const perPeerSats = Math.ceil(totalSats / participantCount);
+  return { participants, participantCount, perPeerSats };
 }
 
 export function getBlockExpectedSats(state, block) {
@@ -607,7 +745,18 @@ export function getBlockExpectedSats(state, block) {
     if (!lnCheck.valid) return null;
   }
   if (block.kind === "split") {
-    const splitAmong = Math.max(state.peers.size, 2);
+    const snapParticipants = Array.isArray(block.meta?.participants)
+      ? block.meta.participants.filter((p) => typeof p === "string" && p.length > 0)
+      : null;
+    const snapCount =
+      typeof block.meta?.participantCount === "number" &&
+      Number.isInteger(block.meta.participantCount) &&
+      block.meta.participantCount >= 2
+        ? block.meta.participantCount
+        : snapParticipants && snapParticipants.length >= 2
+          ? snapParticipants.length
+          : null;
+    const splitAmong = snapCount ?? Math.max(state.peers.size, 2);
     return Math.ceil(rawSats / splitAmong);
   }
   return rawSats;
@@ -675,7 +824,7 @@ export function applyBlockToLedgerState(state, block) {
   }
 
   const aliasConflict = state.conflictHeights.has(block.height);
-  const keyCompromised = block.sigValid === false || aliasConflict;
+  const keyCompromised = block.sigValid === false || aliasConflict || block.replayAttack === true;
   const actor = block.pubFp ?? block.alias;
 
   if (block.kind === "wallet" && !block.shredded) {
@@ -706,7 +855,7 @@ export function applyBlockToLedgerState(state, block) {
   }
 
   if (block.kind === "settle" && !block.shredded) {
-    if (block.sigValid === false) {
+    if (block.sigValid === false || block.replayAttack === true) {
       return { aliasConflict, keyCompromised, ignoredForged: true };
     }
     const target = typeof block.meta?.target === "number" ? block.meta.target : null;
@@ -728,10 +877,17 @@ export function applyBlockToLedgerState(state, block) {
       state.usedTxIds.add(txid);
     }
 
-    const verifiedOnChain = !replayBlocked && Boolean(block.meta?.verifiedOnChain);
-    const paidSats = typeof block.meta?.paidSats === "number" ? block.meta.paidSats : undefined;
+    // NEVER trust peer-asserted verifiedOnChain: true without local verification.
+    const peerClaimedVerified = Boolean(block.meta?.verifiedOnChain);
+    const localMatch =
+      !replayBlocked && txid ? state.localVerifications?.get(`${target}:${txid}`) : undefined;
+    const verifiedOnChain = Boolean(localMatch?.verifiedOnChain);
+    const paidSats =
+      localMatch?.paidSats ??
+      (typeof block.meta?.paidSats === "number" ? block.meta.paidSats : undefined);
     const confirmations =
-      typeof block.meta?.confirmations === "number" ? block.meta.confirmations : undefined;
+      localMatch?.confirmations ??
+      (typeof block.meta?.confirmations === "number" ? block.meta.confirmations : undefined);
     const settledVia =
       typeof block.meta?.settledVia === "string" ? block.meta.settledVia : undefined;
     const preimageHash =
@@ -739,15 +895,28 @@ export function applyBlockToLedgerState(state, block) {
         ? block.meta.preimageHash.toLowerCase()
         : undefined;
 
+    const settlementState = replayBlocked
+      ? SETTLEMENT_STATES.REPLAY_BLOCKED
+      : localMatch
+        ? localMatch.state
+        : txid || peerClaimedVerified
+          ? SETTLEMENT_STATES.CLAIMED_UNVERIFIED
+          : SETTLEMENT_STATES.REQUESTED;
+
     const settlement = {
       alias: block.alias,
       at: block.createdAt,
+      state: settlementState,
+      verifiedOnChain,
+      ...(peerClaimedVerified ? { peerClaimedVerified } : {}),
       ...(txid ? { txid } : {}),
-      ...(verifiedOnChain ? { verifiedOnChain } : {}),
       ...(paidSats !== undefined ? { paidSats } : {}),
       ...(confirmations !== undefined ? { confirmations } : {}),
       ...(settledVia ? { settledVia } : {}),
       ...(preimageHash ? { preimageHash } : {}),
+      ...(localMatch?.verificationSource
+        ? { verificationSource: localMatch.verificationSource }
+        : {}),
       ...(replayBlocked ? { replayBlocked } : {}),
     };
     map.set(actor, settlement);
@@ -948,6 +1117,7 @@ export function parseTerminalCryptoCommand(rawLine, state) {
     }
 
     const note = tokens.slice(noteStart).join(" ") || "Bitcoin group split";
+    const snap = createSplitSnapshot(state, sats);
     return {
       type: "commit",
       kind: "split",
@@ -956,6 +1126,9 @@ export function parseTerminalCryptoCommand(rawLine, state) {
         sats,
         btc: satsToBtc(sats),
         asset: "BTC",
+        participants: snap.participants,
+        participantCount: snap.participantCount,
+        perPeerSats: snap.perPeerSats,
         ...(address ? { address } : {}),
       },
     };
@@ -1079,19 +1252,189 @@ export async function fetchBtcPriceUsd(fetcher = fetch) {
   }
 }
 
-export async function verifyTxOnMempool({ txid, address, minSats }, fetcher = fetch) {
+export function classifySettlementState({
+  found,
+  exactMatch,
+  confirmations = 0,
+  minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
+  previouslyConfirmed = false,
+}) {
+  if (!found) {
+    return previouslyConfirmed ? SETTLEMENT_STATES.REORGED : SETTLEMENT_STATES.INVALID;
+  }
+  if (!exactMatch) {
+    return SETTLEMENT_STATES.INVALID;
+  }
+  if (confirmations <= 0) {
+    return SETTLEMENT_STATES.MEMPOOL_SEEN;
+  }
+  if (confirmations < minConfirmations) {
+    return SETTLEMENT_STATES.CONFIRMING;
+  }
+  if (confirmations >= FINAL_CONFIRMATIONS) {
+    return SETTLEMENT_STATES.FINAL;
+  }
+  return SETTLEMENT_STATES.CONFIRMED;
+}
+
+export function recordLocalSettlementVerification(state, { target, actor, verification }) {
+  if (!state || typeof target !== "number" || !actor || !verification) return null;
+  const map = state.settlements.get(target) ?? new Map();
+  const prev = map.get(actor);
+  const next = {
+    ...(prev ?? { alias: actor, at: new Date().toISOString() }),
+    txid: verification.txid,
+    paidSats: verification.paidSats,
+    confirmations: verification.confirmations,
+    verifiedOnChain: Boolean(verification.confirmedMatch),
+    state: verification.state,
+    verificationSource: verification.verificationSource,
+    authoritative: Boolean(verification.authoritative),
+  };
+  map.set(actor, next);
+  state.settlements.set(target, map);
+  if (verification.txid && state.localVerifications) {
+    state.localVerifications.set(`${target}:${verification.txid}`, {
+      verifiedOnChain: Boolean(verification.confirmedMatch),
+      state: verification.state,
+      paidSats: verification.paidSats,
+      confirmations: verification.confirmations,
+      verificationSource: verification.verificationSource,
+    });
+  }
+  return next;
+}
+
+export async function verifyTxOnMempool(
+  {
+    txid,
+    address,
+    minSats,
+    minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
+    previouslyConfirmed = false,
+    btcRpcUrl = "",
+    btcRpcAuth = "",
+  },
+  fetcher = fetch,
+) {
   if (!isValidTxId(txid)) {
-    return { ok: false, error: "Invalid txid — expected 64-character hex transaction ID" };
+    return {
+      ok: false,
+      state: SETTLEMENT_STATES.INVALID,
+      error: "Invalid txid — expected 64-character hex transaction ID",
+    };
   }
   const addrCheck = validateBtcAddress(address);
   if (!addrCheck.valid) {
-    return { ok: false, error: `Invalid address: ${addrCheck.reason}` };
+    return {
+      ok: false,
+      state: SETTLEMENT_STATES.INVALID,
+      error: `Invalid address: ${addrCheck.reason}`,
+    };
   }
   if (!Number.isSafeInteger(minSats) || minSats < 1 || minSats > MAX_BTC_SATS) {
-    return { ok: false, error: "Invalid expected satoshi amount" };
+    return {
+      ok: false,
+      state: SETTLEMENT_STATES.INVALID,
+      error: "Invalid expected satoshi amount",
+    };
   }
+  const reqConf =
+    Number.isInteger(minConfirmations) && minConfirmations >= 1
+      ? minConfirmations
+      : DEFAULT_MIN_CONFIRMATIONS;
 
   const normTxId = txid.toLowerCase();
+
+  // Optional independent Bitcoin Core JSON-RPC verification when configured
+  if (btcRpcUrl) {
+    try {
+      const headers = { "content-type": "application/json" };
+      if (btcRpcAuth) {
+        headers.authorization = `Basic ${Buffer.from(btcRpcAuth, "utf8").toString("base64")}`;
+      }
+      const res = await fetcher(btcRpcUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "openbit",
+          method: "getrawtransaction",
+          params: [normTxId, true],
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+      const rpcJson = await res.json();
+      if (rpcJson?.error) {
+        return {
+          ok: false,
+          found: false,
+          txid: normTxId,
+          state: previouslyConfirmed ? SETTLEMENT_STATES.REORGED : SETTLEMENT_STATES.INVALID,
+          verificationSource: "bitcoin-core-rpc",
+          authoritative: true,
+          error: rpcJson.error.message || "Transaction not found on Bitcoin Core node",
+        };
+      }
+      const txResult = rpcJson?.result;
+      const vout = Array.isArray(txResult?.vout) ? txResult.vout : [];
+      let paidSats = 0;
+      for (const output of vout) {
+        const outAddr = output?.scriptPubKey?.address;
+        const valBtc = output?.value;
+        if (
+          typeof outAddr === "string" &&
+          outAddr.toLowerCase() === addrCheck.address &&
+          typeof valBtc === "number" &&
+          Number.isFinite(valBtc) &&
+          valBtc > 0
+        ) {
+          const outSats = Math.round(valBtc * SATS_PER_BTC);
+          if (outSats > 0 && outSats <= MAX_BTC_SATS) paidSats += outSats;
+        }
+      }
+      const confirmations =
+        typeof txResult?.confirmations === "number" && txResult.confirmations >= 0
+          ? txResult.confirmations
+          : 0;
+      const confirmed = confirmations >= reqConf;
+      const exactMatch = paidSats >= minSats;
+      const confirmedMatch = exactMatch && confirmed;
+      const state = classifySettlementState({
+        found: true,
+        exactMatch,
+        confirmations,
+        minConfirmations: reqConf,
+        previouslyConfirmed,
+      });
+      return {
+        ok: true,
+        found: true,
+        txid: normTxId,
+        address: addrCheck.address,
+        paidSats,
+        minSats,
+        exactMatch,
+        confirmed,
+        confirmedMatch,
+        confirmations,
+        minConfirmations: reqConf,
+        state,
+        verificationSource: "bitcoin-core-rpc",
+        authoritative: true,
+        blockHeight: null,
+      };
+    } catch {
+      return {
+        ok: false,
+        state: SETTLEMENT_STATES.INVALID,
+        verificationSource: "bitcoin-core-rpc",
+        authoritative: true,
+        error: "Could not reach configured Bitcoin Core RPC node",
+      };
+    }
+  }
+
   try {
     const [txRes, tipRes] = await Promise.all([
       fetcher(`https://mempool.space/api/tx/${normTxId}`, {
@@ -1107,7 +1450,12 @@ export async function verifyTxOnMempool({ txid, address, minSats }, fetcher = fe
         ok: false,
         found: false,
         txid: normTxId,
-        error: "Transaction not found on Bitcoin mempool or chain",
+        state: previouslyConfirmed ? SETTLEMENT_STATES.REORGED : SETTLEMENT_STATES.INVALID,
+        verificationSource: "mempool.space (provider-reported)",
+        authoritative: false,
+        error: previouslyConfirmed
+          ? "Previously seen transaction missing (possible reorg/eviction)"
+          : "Transaction not found on Bitcoin mempool or chain",
       };
     }
     if (!txRes.ok) {
@@ -1130,7 +1478,7 @@ export async function verifyTxOnMempool({ txid, address, minSats }, fetcher = fe
       }
     }
 
-    const confirmed = Boolean(txData?.status?.confirmed);
+    const rawConfirmed = Boolean(txData?.status?.confirmed);
     const blockHeight =
       typeof txData?.status?.block_height === "number" ? txData.status.block_height : null;
 
@@ -1141,13 +1489,23 @@ export async function verifyTxOnMempool({ txid, address, minSats }, fetcher = fe
     }
 
     const confirmations =
-      confirmed && blockHeight !== null && tipHeight !== null && tipHeight >= blockHeight
+      rawConfirmed && blockHeight !== null && tipHeight !== null && tipHeight >= blockHeight
         ? tipHeight - blockHeight + 1
-        : confirmed
+        : rawConfirmed
           ? 1
           : 0;
 
     const exactMatch = paidSats >= minSats;
+    const confirmed = confirmations >= reqConf;
+    const confirmedMatch = exactMatch && confirmed;
+    const state = classifySettlementState({
+      found: true,
+      exactMatch,
+      confirmations,
+      minConfirmations: reqConf,
+      previouslyConfirmed,
+    });
+
     return {
       ok: true,
       found: true,
@@ -1157,10 +1515,19 @@ export async function verifyTxOnMempool({ txid, address, minSats }, fetcher = fe
       minSats,
       exactMatch,
       confirmed,
+      confirmedMatch,
       confirmations,
+      minConfirmations: reqConf,
+      state,
+      verificationSource: "mempool.space (provider-reported)",
+      authoritative: false,
       blockHeight,
     };
   } catch {
-    return { ok: false, error: "Could not reach Bitcoin mempool verification service" };
+    return {
+      ok: false,
+      state: SETTLEMENT_STATES.INVALID,
+      error: "Could not reach Bitcoin mempool verification service",
+    };
   }
 }

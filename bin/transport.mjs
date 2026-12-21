@@ -268,6 +268,37 @@ export function createSocksFetch(proxyUrl) {
   };
 }
 
+export function validateRelayEndpointUrl(rawUrl, { hasProxy = false } = {}) {
+  const clean = String(rawUrl ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+  if (!clean) return "";
+  let u;
+  try {
+    u = new URL(clean);
+  } catch {
+    throw new Error(`Invalid relay URL: "${rawUrl}"`);
+  }
+  if (u.protocol === "https:") {
+    return clean;
+  }
+  if (u.protocol === "http:") {
+    if (isLoopbackEndpoint(clean)) {
+      return clean;
+    }
+    if (isOnionEndpoint(clean)) {
+      if (!hasProxy) {
+        throw new Error("Refusing .onion relay without active Tor SOCKS5h proxy (fail-closed)");
+      }
+      return clean;
+    }
+    throw new Error(
+      `Refusing cleartext http:// remote relay "${clean}" — HTTPS or .onion over Tor required`,
+    );
+  }
+  throw new Error(`Unsupported relay scheme "${u.protocol}" — expected https:// or .onion`);
+}
+
 /**
  * Create a unified ledger + Mempool transport client supporting:
  *  - Custom blind relay (`--relay`)
@@ -281,7 +312,7 @@ export function createCliTransport({
   proxyUrl = "",
 } = {}) {
   const fetcher = proxyUrl ? createSocksFetch(proxyUrl) : fetch;
-  const cleanRelay = relayUrl.trim().replace(/\/+$/, "");
+  const cleanRelay = validateRelayEndpointUrl(relayUrl, { hasProxy: Boolean(proxyUrl) });
 
   if (cleanRelay) {
     return {
@@ -313,6 +344,7 @@ export function createCliTransport({
   if (!supabaseUrl || !supabaseKey) {
     throw new Error("Missing SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY (or pass --relay <url>)");
   }
+  validateRelayEndpointUrl(supabaseUrl, { hasProxy: Boolean(proxyUrl) });
 
   const supabase = createClient(supabaseUrl, supabaseKey, {
     auth: { persistSession: false },
@@ -519,6 +551,9 @@ export async function resolveTorTransport({
 
   const requiresTor = explicitTor || isOnionEndpoint(cleanRelay);
   if (!requiresTor && (allowDirect || isLoopbackEndpoint(cleanRelay))) {
+    if (cleanRelay) {
+      validateRelayEndpointUrl(cleanRelay, { hasProxy: false });
+    }
     return { proxyUrl: "", managedTor: null, directFallback: !isLoopbackEndpoint(cleanRelay) };
   }
 
@@ -550,6 +585,9 @@ export async function resolveTorTransport({
     if (!ok) {
       throw new Error("Aborted: Tor is not running and direct fallback was declined.");
     }
+  }
+  if (cleanRelay) {
+    validateRelayEndpointUrl(cleanRelay, { hasProxy: false });
   }
   return { proxyUrl: "", managedTor: null, directFallback: true };
 }

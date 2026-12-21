@@ -2,7 +2,10 @@ package io.openbit.net
 
 import io.openbit.btc.BtcAddressResult
 import io.openbit.btc.BtcEngine
+import io.openbit.btc.DEFAULT_MIN_CONFIRMATIONS
+import io.openbit.btc.FINAL_CONFIRMATIONS
 import io.openbit.btc.MAX_BTC_SATS
+import io.openbit.btc.SettlementState
 import io.openbit.crypto.CryptoEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -53,6 +56,8 @@ data class RoomInfo(
 data class ProbeGateResult(
   val exists: Boolean = false,
   @SerialName("locked_seconds") val lockedSeconds: Int = 0,
+  @SerialName("kdf_version") val kdfVersion: Int = 3,
+  @SerialName("kdf_salt") val kdfSalt: String? = null,
 )
 
 @Serializable
@@ -79,6 +84,8 @@ data class RawBlock(
   val hash: String,
   val nonce: Long = 0,
   @SerialName("created_at") val createdAt: String,
+  @SerialName("hash_version") val hashVersion: Int = 1,
+  val shredded: Boolean = false,
 )
 
 @Serializable
@@ -104,7 +111,12 @@ data class MempoolVerifyResult(
   val paidSats: Long = 0,
   val exactMatch: Boolean = false,
   val confirmed: Boolean = false,
+  val confirmedMatch: Boolean = false,
   val confirmations: Int = 0,
+  val minConfirmations: Int = DEFAULT_MIN_CONFIRMATIONS,
+  val state: SettlementState = SettlementState.INVALID,
+  val verificationSource: String = "mempool.space (provider-reported)",
+  val authoritative: Boolean = false,
   val error: String? = null,
 )
 
@@ -332,6 +344,30 @@ class TransportClient(
     const val DEFAULT_SUPABASE_URL = ""
     const val DEFAULT_SUPABASE_KEY = ""
     const val DEFAULT_TOR_PROXY = "socks5h://127.0.0.1:9050"
+
+    fun isLoopbackHost(host: String): Boolean {
+      val h = host.lowercase(Locale.US)
+      return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" || h == "10.0.2.2"
+    }
+
+    fun validateRelayUrl(rawUrl: String, hasProxy: Boolean): String {
+      val clean = rawUrl.trim().trimEnd('/')
+      if (clean.isEmpty()) return ""
+      val uri = URI(clean)
+      val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+      val host = uri.host?.lowercase(Locale.US).orEmpty()
+      require(host.isNotEmpty()) { "Invalid relay URL: '$rawUrl'" }
+      if (scheme == "https") return clean
+      if (scheme == "http") {
+        if (isLoopbackHost(host)) return clean
+        if (host.endsWith(".onion")) {
+          require(hasProxy) { "Refusing .onion relay without active Tor SOCKS5h proxy (fail-closed)" }
+          return clean
+        }
+        throw IllegalArgumentException("Refusing cleartext http:// remote relay '$clean' — HTTPS or .onion over Tor required")
+      }
+      throw IllegalArgumentException("Unsupported relay scheme '$scheme' — expected https:// or .onion")
+    }
   }
 
   private val json = Json {
@@ -339,8 +375,9 @@ class TransportClient(
     encodeDefaults = true
   }
 
-  private val cleanRelay = relayUrl.trim().trimEnd('/')
   private val proxyEndpoint: ProxyEndpoint? = Socks5HttpClient.parseProxyUrl(proxyUrl)
+  private val cleanRelay = validateRelayUrl(relayUrl, proxyEndpoint != null)
+  private val cleanSupabaseUrl = validateRelayUrl(supabaseUrl, proxyEndpoint != null)
 
   val modeLabel: String
     get() = when {
@@ -408,11 +445,11 @@ class TransportClient(
         body = bodyStr,
       )
     } else {
-      if (supabaseUrl.isBlank() || supabaseKey.isBlank()) {
+      if (cleanSupabaseUrl.isBlank() || supabaseKey.isBlank()) {
         throw IllegalStateException("Open Options (⋮) and enter a Server / Relay URL before dialing")
       }
       httpRequest(
-        url = "${supabaseUrl.trimEnd('/')}/rest/v1/rpc/$fn",
+        url = "$cleanSupabaseUrl/rest/v1/rpc/$fn",
         method = "POST",
         headers = mapOf(
           "apikey" to supabaseKey,
@@ -484,6 +521,8 @@ class TransportClient(
     label: String? = null,
     decoyVerifier: String? = null,
     decoyCodeHash: String? = null,
+    kdfVersion: Int = 3,
+    kdfSalt: String? = null,
   ): RoomInfo {
     val (powTs, powNonce) = withContext(Dispatchers.Default) {
       CryptoEngine.mineGatePow("claim_gate_and_join", gateId)
@@ -494,6 +533,10 @@ class TransportClient(
         put("p_gate_id", JsonPrimitive(gateId))
         put("p_verifier", JsonPrimitive(verifier))
         put("p_code_hash", JsonPrimitive(codeHash))
+        put("p_kdf_version", JsonPrimitive(kdfVersion))
+        if (!kdfSalt.isNullOrEmpty()) {
+          put("p_kdf_salt", JsonPrimitive(kdfSalt))
+        }
         if (!decoyVerifier.isNullOrEmpty() && !decoyCodeHash.isNullOrEmpty()) {
           put("p_decoy_verifier", JsonPrimitive(decoyVerifier))
           put("p_decoy_code_hash", JsonPrimitive(decoyCodeHash))
@@ -606,19 +649,32 @@ class TransportClient(
     }
   }
 
-  suspend fun verifyTxOnMempool(txid: String, address: String, minSats: Long): MempoolVerifyResult {
+  suspend fun verifyTxOnMempool(
+    txid: String,
+    address: String,
+    minSats: Long,
+    minConfirmations: Int = DEFAULT_MIN_CONFIRMATIONS,
+    previouslyConfirmed: Boolean = false,
+  ): MempoolVerifyResult {
     val cleanTx = txid.trim().lowercase(Locale.US)
     if (!BtcEngine.isValidTxId(cleanTx)) {
-      return MempoolVerifyResult(false, false, cleanTx, error = "Invalid 64-hex Bitcoin txid")
+      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = "Invalid 64-hex Bitcoin txid")
     }
     val addrCheck = BtcEngine.validateBtcAddress(address)
     if (addrCheck !is BtcAddressResult.Valid) {
-      return MempoolVerifyResult(false, false, cleanTx, error = "Invalid mainnet address")
+      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = "Invalid mainnet address")
     }
+    val reqConf = minConfirmations.coerceAtLeast(1)
     return try {
       val txRes = httpRequest("https://mempool.space/api/tx/$cleanTx")
       if (txRes.status == 404) {
-        return MempoolVerifyResult(false, false, cleanTx, error = "Transaction not found on mempool.space yet")
+        return MempoolVerifyResult(
+          ok = false,
+          found = false,
+          txid = cleanTx,
+          state = if (previouslyConfirmed) SettlementState.REORGED else SettlementState.INVALID,
+          error = if (previouslyConfirmed) "Previously seen tx missing (possible reorg/eviction)" else "Transaction not found on mempool.space yet",
+        )
       }
       if (txRes.status !in 200..299) {
         return MempoolVerifyResult(false, false, cleanTx, error = "Mempool API returned HTTP ${txRes.status}")
@@ -635,10 +691,10 @@ class TransportClient(
         }
       }
       val statusObj = txJson["status"]?.jsonObject
-      val confirmed = statusObj?.get("confirmed")?.jsonPrimitive?.content == "true"
+      val rawConfirmed = statusObj?.get("confirmed")?.jsonPrimitive?.content == "true"
       val blockHeight = statusObj?.get("block_height")?.jsonPrimitive?.longOrNull
       var confirmations = 0
-      if (confirmed && blockHeight != null) {
+      if (rawConfirmed && blockHeight != null) {
         val tipRes = httpRequest("https://mempool.space/api/blocks/tip/height")
         if (tipRes.status in 200..299) {
           val tipHeight = tipRes.body.trim().toLongOrNull()
@@ -646,18 +702,34 @@ class TransportClient(
             confirmations = (tipHeight - blockHeight + 1).toInt()
           }
         }
+        if (confirmations == 0) confirmations = 1
+      }
+      val exactMatch = paidSats >= minSats
+      val confirmed = confirmations >= reqConf
+      val confirmedMatch = exactMatch && confirmed
+      val state = when {
+        !exactMatch -> SettlementState.INVALID
+        confirmations <= 0 -> SettlementState.MEMPOOL_SEEN
+        confirmations < reqConf -> SettlementState.CONFIRMING
+        confirmations >= FINAL_CONFIRMATIONS -> SettlementState.FINAL
+        else -> SettlementState.CONFIRMED
       }
       MempoolVerifyResult(
         ok = true,
         found = true,
         txid = cleanTx,
         paidSats = paidSats,
-        exactMatch = paidSats >= minSats,
+        exactMatch = exactMatch,
         confirmed = confirmed,
+        confirmedMatch = confirmedMatch,
         confirmations = confirmations,
+        minConfirmations = reqConf,
+        state = state,
+        verificationSource = "mempool.space (provider-reported)",
+        authoritative = false,
       )
     } catch (e: Exception) {
-      MempoolVerifyResult(false, false, cleanTx, error = e.message ?: "Mempool lookup failed")
+      MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = e.message ?: "Mempool lookup failed")
     }
   }
 }

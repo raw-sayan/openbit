@@ -4,11 +4,13 @@ import io.openbit.btc.BtcAddressResult
 import io.openbit.btc.BtcEngine
 import io.openbit.btc.LightningResult
 import io.openbit.btc.MAX_BTC_SATS
+import io.openbit.btc.SettlementState
 import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.RoomBundle
 import io.openbit.net.RawBlock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -19,6 +21,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.time.Instant
+import java.time.OffsetDateTime
+import java.util.Arrays
 import java.util.Locale
 
 @Serializable
@@ -61,7 +65,8 @@ data class DecodedBlock(
   val clientSeq: String? = null,
   val clientNonce: Int? = null,
   val clientPow: String? = null,
-  val sigValid: Boolean = true,
+  val sigValid: Boolean = false,
+  val replayAttack: Boolean = false,
   val aliasConflict: Boolean = false,
 )
 
@@ -81,20 +86,27 @@ data class WalletBinding(
 data class SettlementEntry(
   val alias: String,
   val at: String,
+  val state: SettlementState = SettlementState.REQUESTED,
   val txid: String? = null,
   val verifiedOnChain: Boolean = false,
+  val peerClaimedVerified: Boolean = false,
   val paidSats: Long? = null,
   val confirmations: Int? = null,
   val settledVia: String? = null,
   val preimageHash: String? = null,
   val replayBlocked: Boolean = false,
+  val verificationSource: String? = null,
 )
 
 data class GraceKey(
   val aesKeyBytes: ByteArray,
   val aad: String?,
-  val expiresAtMs: Long,
-)
+  val epoch: Int = 0,
+) {
+  fun wipe() {
+    Arrays.fill(aesKeyBytes, 0)
+  }
+}
 
 data class FoldedChainState(
   val visibleBlocks: List<DecodedBlock>,
@@ -117,6 +129,7 @@ data class DecodeBatchResult(
   val bundle: RoomBundle,
   val graceKey: GraceKey?,
   val ratcheted: Boolean,
+  val priorEpochKeys: Map<Int, GraceKey> = emptyMap(),
 )
 
 data class LightningBlockCheck(
@@ -141,12 +154,19 @@ object ChainEngine {
     myAlias: String,
     graceKey: GraceKey? = null,
     nowMs: Long = System.currentTimeMillis(),
+    priorEpochKeys: Map<Int, GraceKey> = emptyMap(),
+    seenSenderSeq: MutableSet<String>? = null,
   ): DecodeBatchResult {
     val ordered = rows.sortedBy { it.height }
     var activeBundle = bundle
-    var activeGrace = if (graceKey != null && graceKey.expiresAtMs > nowMs) graceKey else null
+    var activeGrace = graceKey
+    val epochMap = LinkedHashMap<Int, GraceKey>(priorEpochKeys)
+    if (activeGrace != null && !epochMap.containsKey(activeGrace.epoch)) {
+      epochMap[activeGrace.epoch] = activeGrace
+    }
     var ratcheted = false
     val out = ArrayList<DecodedBlock>(ordered.size)
+    val localSeqSet = seenSenderSeq ?: HashSet()
 
     for (row in ordered) {
       if (row.ciphertext.isEmpty() || row.iv.isEmpty() || row.ciphertext == "__shredded__") {
@@ -164,6 +184,7 @@ object ChainEngine {
             mine = false,
             sealed = true,
             shredded = true,
+            sigValid = false,
           ),
         )
         continue
@@ -172,9 +193,14 @@ object ChainEngine {
       val currentAad = CryptoEngine.epochAad(activeBundle)
       var openedWithGrace = false
       var plainJson = CryptoEngine.openRaw(activeBundle.aesKeyBytes, row.ciphertext, row.iv, currentAad)
-      if (plainJson == null && activeGrace != null && activeGrace.expiresAtMs > nowMs) {
-        plainJson = CryptoEngine.openRaw(activeGrace.aesKeyBytes, row.ciphertext, row.iv, activeGrace.aad)
-        if (plainJson != null) openedWithGrace = true
+      if (plainJson == null && epochMap.isNotEmpty()) {
+        for (entry in epochMap.values) {
+          plainJson = CryptoEngine.openRaw(entry.aesKeyBytes, row.ciphertext, row.iv, entry.aad)
+          if (plainJson != null) {
+            openedWithGrace = true
+            break
+          }
+        }
       }
 
       if (plainJson == null) {
@@ -191,6 +217,7 @@ object ChainEngine {
             createdAt = row.createdAt,
             mine = false,
             sealed = true,
+            sigValid = false,
           ),
         )
         continue
@@ -216,18 +243,18 @@ object ChainEngine {
             createdAt = row.createdAt,
             mine = false,
             sealed = true,
+            sigValid = false,
           ),
         )
         continue
       }
 
       val v = parsedObj["v"]?.jsonPrimitive?.intOrNull
-      if (v == 2) {
+      if (v == 2 || v == 3) {
         val kind = parsedObj["kind"]?.jsonPrimitive?.contentOrNull ?: row.kind
         val text = parsedObj["t"]?.jsonPrimitive?.contentOrNull ?: ""
         val alias = parsedObj["alias"]?.jsonPrimitive?.contentOrNull ?: row.alias
         val pub = parsedObj["pub"]?.jsonPrimitive?.contentOrNull
-        val pubFp = parsedObj["pubFp"]?.jsonPrimitive?.contentOrNull
         val sig = parsedObj["sig"]?.jsonPrimitive?.contentOrNull
         val clientSeq = parsedObj["clientSeq"]?.jsonPrimitive?.contentOrNull
         val clientNonce = parsedObj["clientNonce"]?.jsonPrimitive?.intOrNull
@@ -236,24 +263,23 @@ object ChainEngine {
         val payloadEpoch = parsedObj["epoch"]?.jsonPrimitive?.intOrNull
         val meta = parsedObj["meta"] as? JsonObject
 
-        var sigValid = true
-        if (pub != null && sig != null && clientSeq != null && pubFp != null) {
-          val canonical = CryptoEngine.canonicalEnvelope(
-            kind = kind,
-            alias = alias,
-            t = text,
-            clientSeq = clientSeq,
-            pubFp = pubFp,
-            meta = meta,
-          )
-          sigValid = CryptoEngine.verifyEnvelope(pub, sig, canonical)
+        // Zero default-valid state: strictly verify signature and independently derive 256-bit pubFp
+        val sigCheck = CryptoEngine.verifyPayloadEnvelope(parsedObj, activeBundle.fingerprint)
+        val derivedFp = sigCheck.derivedPubFp
+        var replayAttack = false
+        if (sigCheck.valid && derivedFp != null && !clientSeq.isNullOrEmpty()) {
+          val seqKey = "$derivedFp:$clientSeq"
+          if (!localSeqSet.add(seqKey)) {
+            replayAttack = true
+          }
         }
+        val sigValid = sigCheck.valid && !replayAttack
 
         val blockEpoch = payloadEpoch ?: activeBundle.epoch
         out.add(
           DecodedBlock(
             id = row.id,
-            height = row.height,
+            height = rowHeightOr(row.height),
             alias = alias,
             kind = kind,
             text = text,
@@ -264,14 +290,15 @@ object ChainEngine {
             prevHash = row.prevHash,
             nonce = row.nonce,
             createdAt = row.createdAt,
-            mine = pubFp == myPubFp,
+            mine = derivedFp != null && myPubFp.isNotEmpty() && (derivedFp == myPubFp || derivedFp.startsWith(myPubFp)),
             pub = pub,
-            pubFp = pubFp,
+            pubFp = derivedFp,
             sig = sig,
             clientSeq = clientSeq,
             clientNonce = clientNonce,
             clientPow = clientPow,
             sigValid = sigValid,
+            replayAttack = replayAttack,
           ),
         )
 
@@ -279,6 +306,7 @@ object ChainEngine {
         val seed = meta?.get("seed")?.jsonPrimitive?.contentOrNull
         if (
           !openedWithGrace &&
+          !replayAttack &&
           kind == "rekey" &&
           sigValid &&
           (payloadEpoch ?: 0) == activeBundle.epoch &&
@@ -288,16 +316,22 @@ object ChainEngine {
           nextEpoch > activeBundle.epoch &&
           nextEpoch <= activeBundle.epoch + 16
         ) {
-          activeGrace = GraceKey(
+          val prevGrace = GraceKey(
             aesKeyBytes = activeBundle.aesKeyBytes.copyOf(),
             aad = currentAad,
-            expiresAtMs = nowMs + 30_000L,
+            epoch = activeBundle.epoch,
           )
+          activeGrace = prevGrace
+          epochMap[activeBundle.epoch] = prevGrace
+          while (epochMap.size > 3) {
+            val oldestKey = epochMap.keys.firstOrNull() ?: break
+            epochMap.remove(oldestKey)?.wipe()
+          }
           activeBundle = CryptoEngine.ratchetBundle(activeBundle, nextEpoch, seed)
           ratcheted = true
         }
       } else {
-        // Legacy v1 payload compatibility
+        // Legacy v1 payload: explicitly unauthenticated (sigValid = false)
         val text = parsedObj["t"]?.jsonPrimitive?.contentOrNull ?: ""
         val meta = parsedObj["meta"] as? JsonObject
         out.add(
@@ -313,18 +347,25 @@ object ChainEngine {
             nonce = row.nonce,
             createdAt = row.createdAt,
             mine = row.alias == myAlias,
+            sigValid = false,
           ),
         )
       }
     }
 
-    return DecodeBatchResult(out, activeBundle, activeGrace, ratcheted)
+    return DecodeBatchResult(out, activeBundle, activeGrace, ratcheted, epochMap)
   }
 
+  private fun rowHeightOr(h: Long): Long = h
+
   fun parseIsoMillis(iso: String): Long? = try {
-    Instant.parse(iso).toEpochMilli()
+    OffsetDateTime.parse(iso).toInstant().toEpochMilli()
   } catch (_: Exception) {
-    null
+    try {
+      Instant.parse(iso).toEpochMilli()
+    } catch (_: Exception) {
+      null
+    }
   }
 
   fun foldBlocks(
@@ -332,6 +373,7 @@ object ChainEngine {
     myPubFp: String? = null,
     myAlias: String? = null,
     nowMs: Long = System.currentTimeMillis(),
+    localVerifications: Map<String, SettlementEntry> = emptyMap(),
   ): FoldedChainState {
     val peers = LinkedHashMap<String, PeerInfo>()
     if (myPubFp != null && myAlias != null) {
@@ -417,7 +459,7 @@ object ChainEngine {
               }
             }
             "settle" -> {
-              if (!b.sigValid) continue
+              if (!b.sigValid || b.replayAttack) continue
               val map = settlements.getOrPut(target) { LinkedHashMap() }
               val rawTx = b.meta.get("txid")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
               val txid = if (BtcEngine.isValidTxId(rawTx)) rawTx.lowercase(Locale.US) else null
@@ -431,22 +473,34 @@ object ChainEngine {
                 }
                 usedTxIds.add(txid)
               }
-              val verifiedOnChain = !replayBlocked && (b.meta.get("verifiedOnChain")?.jsonPrimitive?.booleanOrNull == true)
-              val paidSats = b.meta.get("paidSats")?.jsonPrimitive?.longOrNull
-              val conf = b.meta.get("confirmations")?.jsonPrimitive?.intOrNull
+              // NEVER trust peer-asserted verifiedOnChain: true without local verification
+              val peerClaimed = b.meta.get("verifiedOnChain")?.jsonPrimitive?.booleanOrNull == true
+              val localMatch = if (!replayBlocked && txid != null) localVerifications["$target:$txid"] else null
+              val verifiedOnChain = localMatch?.verifiedOnChain == true
+              val paidSats = localMatch?.paidSats ?: b.meta.get("paidSats")?.jsonPrimitive?.longOrNull
+              val conf = localMatch?.confirmations ?: b.meta.get("confirmations")?.jsonPrimitive?.intOrNull
               val settledVia = b.meta.get("settledVia")?.jsonPrimitive?.contentOrNull
               val rawPreHash = b.meta.get("preimageHash")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
               val preimageHash = if (BtcEngine.isValidTxId(rawPreHash)) rawPreHash.lowercase(Locale.US) else null
+              val entryState = when {
+                replayBlocked -> SettlementState.REPLAY_BLOCKED
+                localMatch != null -> localMatch.state
+                txid != null || peerClaimed -> SettlementState.CLAIMED_UNVERIFIED
+                else -> SettlementState.REQUESTED
+              }
               map[actor] = SettlementEntry(
                 alias = b.alias,
                 at = b.createdAt,
+                state = entryState,
                 txid = txid,
                 verifiedOnChain = verifiedOnChain,
+                peerClaimedVerified = peerClaimed,
                 paidSats = paidSats,
                 confirmations = conf,
                 settledVia = settledVia,
                 preimageHash = preimageHash,
                 replayBlocked = replayBlocked,
+                verificationSource = localMatch?.verificationSource,
               )
             }
             "ack" -> {
@@ -552,10 +606,22 @@ object ChainEngine {
       if (!validateLightningBlockAmount(block).valid) return null
     }
     if (block.kind == "split") {
-      val splitAmong = maxOf(state.peers.size, 2).toLong()
+      val snapCount = block.meta.get("participantCount")?.jsonPrimitive?.intOrNull?.takeIf { it >= 2 }?.toLong()
+        ?: (block.meta.get("participants") as? JsonArray)?.size?.takeIf { it >= 2 }?.toLong()
+      val splitAmong = snapCount ?: maxOf(state.peers.size, 2).toLong()
       return (rawSats + splitAmong - 1L) / splitAmong
     }
     return rawSats
+  }
+
+  fun createSplitSnapshot(state: FoldedChainState, totalSats: Long, myPubFp: String): Triple<List<String>, Int, Long> {
+    val set = LinkedHashSet<String>()
+    state.peers.keys.filter { it.isNotEmpty() }.forEach { set.add(it) }
+    if (myPubFp.isNotEmpty()) set.add(myPubFp)
+    val participants = set.sorted()
+    val count = maxOf(participants.size, 2)
+    val perPeer = (totalSats + count.toLong() - 1L) / count.toLong()
+    return Triple(participants, count, perPeer)
   }
 
   fun getBlockWalletUri(state: FoldedChainState, block: DecodedBlock): String? {

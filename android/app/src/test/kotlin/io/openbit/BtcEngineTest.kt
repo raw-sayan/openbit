@@ -18,26 +18,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BtcEngineTest {
-  private fun makeBech32(hrp: String, words: IntArray): String {
-    val charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
-    val gen = intArrayOf(0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)
-    fun polymod(vals: IntArray): Int {
-      var chk = 1
-      for (v in vals) {
-        val top = chk ushr 25
-        chk = ((chk and 0x1ffffff) shl 5) xor v
-        for (i in 0 until 5) if (((top ushr i) and 1) != 0) chk = chk xor gen[i]
-      }
-      return chk
-    }
-    val hrpExp = IntArray(hrp.length * 2 + 1)
-    for (i in hrp.indices) hrpExp[i] = hrp[i].code ushr 5
-    hrpExp[hrp.length] = 0
-    for (i in hrp.indices) hrpExp[hrp.length + 1 + i] = hrp[i].code and 31
-    val mod = polymod(hrpExp + words + IntArray(6)) xor 1
-    val checksum = IntArray(6) { i -> (mod ushr (5 * (5 - i))) and 31 }
-    val all = words + checksum
-    return "${hrp}1${all.joinToString("") { charset[it].toString() }}"
+  companion object {
+    const val SIGNED_LN_250K = "lnbc2500u1p45n5sqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqxzjvhqq3v03g537q3k5yx5g7xsz6l2arlsgal3ju6ptt29224u9phralr4jyddyp53xgq9xpd2kf5e5v23d7aqa5kfxpdkqt9pa9g2wxvr4flcpv8as62"
+    const val SIGNED_LN_ZERO = "lnbc1p45n5sqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqxzjvhqq8ru8z7ff2mdfc7x7f4ty7dxfpccary9xgn0ruw50nmw7a83n7y0xwl0pq04zastwddyu4w58s454xy0ce66n0tak53z5fnztnyvhd4cqvmeaeg"
+    const val SIGNED_LN_EXPIRED = "lnbc2500u1pj48ugqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqzpuh5rk9aylr2fknvcv33aanqqrpjnn4aqfstg05m9aww0vhwtq27rj0k7lwh6vqav64nxn4dk2n8uph3gudnz35uj3vgvras6mwzgc8vsqyld64g"
+    const val SIGNED_LN_TESTNET = "lntb2500u1p45n5sqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqxzjvhqqsjxpv07705zwgk20cn2422efat5uhvg3ucrn4pps8y8xytnyq4ehsff70rfkwfqn5rnf8wtc58putn4czgcc8adjewps7lxn3vhmgmcp8v6tvr"
   }
 
   @Test
@@ -82,12 +67,14 @@ class BtcEngineTest {
     )
     assertEquals("bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.00025&message=coffee%20split", uri)
 
-    val ln250k = makeBech32("lnbc2500u", intArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
-    val lnRes = BtcEngine.parseLightningInvoice("lightning:$ln250k")
+    val lnRes = BtcEngine.parseLightningInvoice("lightning:$SIGNED_LN_250K", nowSec = 1800000100L)
     assertTrue(lnRes is LightningResult.Valid && lnRes.sats == 250_000L)
 
-    val lnTestnet = makeBech32("lntb2500u", intArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
-    assertTrue(BtcEngine.parseLightningInvoice(lnTestnet) is LightningResult.Invalid)
+    val lnZeroRes = BtcEngine.parseLightningInvoice(SIGNED_LN_ZERO, nowSec = 1800000100L)
+    assertTrue(lnZeroRes is LightningResult.Valid && lnZeroRes.sats == null)
+
+    assertTrue(BtcEngine.parseLightningInvoice(SIGNED_LN_EXPIRED, nowSec = 1800000100L) is LightningResult.Invalid)
+    assertTrue(BtcEngine.parseLightningInvoice(SIGNED_LN_TESTNET, nowSec = 1800000100L) is LightningResult.Invalid)
   }
 
   @Test
@@ -204,6 +191,8 @@ class BtcEngineTest {
     )
     val folded = ChainEngine.foldBlocks(listOf(pay1, pay2, s1, s2))
     assertEquals(false, folded.settlements[1L]?.get("fp_b")?.replayBlocked)
+    // Peer-asserted verifiedOnChain: true is NEVER trusted without local verification
+    assertEquals(false, folded.settlements[1L]?.get("fp_b")?.verifiedOnChain)
     assertEquals(true, folded.settlements[2L]?.get("fp_b")?.replayBlocked)
     assertEquals(false, folded.settlements[2L]?.get("fp_b")?.verifiedOnChain)
   }
