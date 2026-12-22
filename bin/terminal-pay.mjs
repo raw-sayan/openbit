@@ -1407,7 +1407,7 @@ export function classifySettlementState({
     return SETTLEMENT_STATES.INVALID;
   }
   if (confirmations <= 0) {
-    return SETTLEMENT_STATES.MEMPOOL_SEEN;
+    return previouslyConfirmed ? SETTLEMENT_STATES.REORGED : SETTLEMENT_STATES.MEMPOOL_SEEN;
   }
   if (confirmations < minConfirmations) {
     return SETTLEMENT_STATES.CONFIRMING;

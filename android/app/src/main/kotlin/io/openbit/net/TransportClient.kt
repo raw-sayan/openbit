@@ -729,7 +729,7 @@ class TransportClient(
       val confirmedMatch = exactMatch && confirmed
       val state = when {
         !exactMatch -> SettlementState.INVALID
-        confirmations <= 0 -> SettlementState.MEMPOOL_SEEN
+        confirmations <= 0 -> if (previouslyConfirmed) SettlementState.REORGED else SettlementState.MEMPOOL_SEEN
         confirmations < reqConf -> SettlementState.CONFIRMING
         confirmations >= FINAL_CONFIRMATIONS -> SettlementState.FINAL
         else -> SettlementState.CONFIRMED
