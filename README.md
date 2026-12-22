@@ -47,7 +47,8 @@ openbit setup
 
 ## 2. Native Android Stealth APK (`android/`)
 
-Distributed strictly via **signed GitHub Releases** (or built from source with `./gradlew assembleDebug`).
+- **Direct Download (Signed APK):** [openbit-stealth.apk](apk/openbit-stealth.apk) (tap **"View raw"** / download and install on Android 8+)
+- **Release Checksum:** [SHA256SUMS.txt](apk/SHA256SUMS.txt) (or build from source with `./gradlew assembleDebug`)
 
 ### Stealth & Hardening Features
 - **Disguised Dialer Launcher**: Appears as a clean dark `Dialer` app with a monochrome keypad icon. Dialing a 4–12 digit channel code (e.g., `4829` + Call) derives keys and enters the encrypted ledger; short or carrier test codes (`*#06#`) display `"Connection problem or invalid MMI code."`
@@ -60,7 +61,7 @@ Distributed strictly via **signed GitHub Releases** (or built from source with `
 ### Verify APK Checksum
 
 ```sh
-sha256sum -c SHA256SUMS.txt
+sha256sum -c apk/SHA256SUMS.txt
 ```
 
 ### Build Android APK from Source
