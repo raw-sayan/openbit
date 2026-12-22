@@ -392,7 +392,7 @@ export async function deriveRoomBundle(phrase, { pin = "", version = "v2", saltH
       subtle.importKey("raw", tagRaw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
       subtle.importKey("raw", ratchetRaw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
     ]);
-    return { version, fingerprint: fp, aesKey, tagKey, ratchetKey, epoch: 0 };
+    return { version, kdfVersion: 1, fingerprint: fp, aesKey, tagKey, ratchetKey, epoch: 0 };
   }
 
   if (version === "v4") {
@@ -493,6 +493,7 @@ export async function deriveRoomBundle(phrase, { pin = "", version = "v2", saltH
   ]);
   return {
     version,
+    kdfVersion: isV3 ? 3 : 2,
     fingerprint: toHex(authBits),
     aesKey,
     tagKey,
@@ -639,7 +640,10 @@ export async function verifyEnvelope(pubB64, sigB64, canonical) {
  * Strictly verify an envelope with zero default-valid state.
  * Independently derives full 256-bit SHA-256 pubFp from received public key.
  */
-export async function verifyPayloadEnvelope(payload, { roomFp = "" } = {}) {
+export async function verifyPayloadEnvelope(
+  payload,
+  { roomFp = "", allowLegacyV2 = false, roomKdfVersion = null } = {},
+) {
   if (!payload || typeof payload !== "object") {
     return { valid: false, derivedPubFp: null, reason: "Malformed payload" };
   }
@@ -702,10 +706,27 @@ export async function verifyPayloadEnvelope(payload, { roomFp = "" } = {}) {
       : { valid: false, derivedPubFp, reason: "Invalid ECDSA signature" };
   }
 
-  // Legacy V2 envelope: reject forged/missing fields and validate prefix or full 64-hex pubFp
+  // Legacy V2 envelope: always rejected in v4-gated rooms; otherwise requires explicit allowLegacyV2 opt-in.
+  if (roomKdfVersion === 4) {
+    return {
+      valid: false,
+      derivedPubFp,
+      version: 2,
+      reason: "Legacy V2 envelope rejected in v4 room",
+    };
+  }
+  if (!allowLegacyV2) {
+    return {
+      valid: false,
+      derivedPubFp,
+      version: 2,
+      reason: "Legacy V2 envelope rejected (enable --allow-legacy-v2 for legacy v2/v3 rooms)",
+    };
+  }
+  const allowShortPrefix = roomKdfVersion === 2 || roomKdfVersion === 3;
   const fpMatches =
     claimedFp === derivedPubFp ||
-    (/^[0-9a-f]{8}$/.test(claimedFp) && derivedPubFp.startsWith(claimedFp));
+    (allowShortPrefix && /^[0-9a-f]{8}$/.test(claimedFp) && derivedPubFp.startsWith(claimedFp));
   if (!fpMatches) {
     return { valid: false, derivedPubFp, reason: "pubFp does not match public key" };
   }

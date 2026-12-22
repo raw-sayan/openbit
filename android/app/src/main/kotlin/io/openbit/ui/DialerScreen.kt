@@ -92,6 +92,7 @@ fun DialerScreen(
   onSubmitGatePasscode: (passcode: String, confirmPasscode: String, decoyPasscode: String) -> Unit,
   onDismissGatePrompt: () -> Unit,
   onSaveTransport: (relayUrl: String, torEnabled: Boolean, proxyUrl: String) -> Unit,
+  onToggleAllowLegacyV2: (Boolean) -> Unit = {},
 ) {
   var showOptionsDialog by remember { mutableStateOf(false) }
   var pin by remember { mutableStateOf("") }
@@ -388,6 +389,20 @@ fun DialerScreen(
               label = { Text("Tor proxy address") },
               singleLine = true,
               modifier = Modifier.fillMaxWidth(),
+            )
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Allow legacy V2 envelopes", color = OpenBitColors.TextPrimary, fontSize = 14.sp)
+              Text("Off by default; applies only to legacy v2/v3 rooms", color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
+            }
+            Switch(
+              checked = state.transportSettings.allowLegacyV2,
+              onCheckedChange = onToggleAllowLegacyV2,
+              colors = SwitchDefaults.colors(checkedThumbColor = OpenBitColors.Bg, checkedTrackColor = OpenBitColors.Amber),
             )
           }
         }

@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
             onSubmitGatePasscode = vm::submitGatePasscode,
             onDismissGatePrompt = vm::dismissGatePrompt,
             onSaveTransport = vm::saveTransportSettings,
+            onToggleAllowLegacyV2 = vm::setAllowLegacyV2,
           )
         } else {
           ChatScreen(

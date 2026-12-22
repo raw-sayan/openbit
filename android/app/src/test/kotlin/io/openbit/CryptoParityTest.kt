@@ -251,7 +251,7 @@ class CryptoParityTest {
     )
 
     val baseMs = 1767225600_000L // 2026-01-01T00:00:00Z
-    val decoded = ChainEngine.decodeRawBlocksWithRatchet(rows, e0, id.pubFp, "alice", nowMs = baseMs)
+    val decoded = ChainEngine.decodeRawBlocksWithRatchet(rows, e0, id.pubFp, "alice", nowMs = baseMs, allowLegacyV2 = true)
     assertTrue(decoded.ratcheted)
     assertEquals(1, decoded.bundle.epoch)
     assertEquals("burn secret", decoded.blocks[0].text)
@@ -268,5 +268,74 @@ class CryptoParityTest {
     assertTrue(expired.burnedHeights.contains(1L))
     assertEquals("", expired.visibleBlocks[0].text)
     assertTrue(expired.visibleBlocks[0].burnedLocally)
+  }
+
+  @Test
+  fun v2DowngradeRejectedInV4AndByDefaultAndV3CrossRoomReplayRejected() {
+    val id = CryptoEngine.createIdentity()
+    val roomV4 = CryptoEngine.deriveRoomBundle("epoch drift flint ember", pin = "INDD-4982", version = "v4", saltHex = "00112233445566778899aabbccddeeff")
+    val roomV3 = CryptoEngine.deriveRoomBundle("amber beacon cipher drift", pin = "7788", version = "v3")
+    val otherRoomV4 = CryptoEngine.deriveRoomBundle("different room secret phrase", pin = "OTHER-999", version = "v4", saltHex = "11223344556677889900aabbccddeeff")
+
+    val shortFp = id.pubFp.take(8)
+    val v2ShortObj = buildJsonObject {
+      put("v", JsonPrimitive(2))
+      put("kind", JsonPrimitive("msg"))
+      put("alias", JsonPrimitive("alice"))
+      put("pubFp", JsonPrimitive(shortFp))
+      put("clientSeq", JsonPrimitive("seq_v2_short"))
+      put("t", JsonPrimitive("hello v2"))
+      put("pub", JsonPrimitive(id.pub))
+      put("sig", JsonPrimitive(CryptoEngine.signEnvelope(id.privateKey, CryptoEngine.canonicalEnvelope("msg", "alice", "hello v2", "seq_v2_short", shortFp, null))))
+    }
+    val v2FullObj = buildJsonObject {
+      put("v", JsonPrimitive(2))
+      put("kind", JsonPrimitive("msg"))
+      put("alias", JsonPrimitive("alice"))
+      put("pubFp", JsonPrimitive(id.pubFp))
+      put("clientSeq", JsonPrimitive("seq_v2_full"))
+      put("t", JsonPrimitive("hello v2 full"))
+      put("pub", JsonPrimitive(id.pub))
+      put("sig", JsonPrimitive(CryptoEngine.signEnvelope(id.privateKey, CryptoEngine.canonicalEnvelope("msg", "alice", "hello v2 full", "seq_v2_full", id.pubFp, null))))
+    }
+
+    // Default rejects V2 even in legacy v3 room
+    assertFalse(CryptoEngine.verifyPayloadEnvelope(v2ShortObj, roomV3.fingerprint, allowLegacyV2 = false, roomKdfVersion = roomV3.kdfVersion).valid)
+    // v4 room rejects V2 even if allowLegacyV2 is true
+    assertFalse(CryptoEngine.verifyPayloadEnvelope(v2ShortObj, roomV4.fingerprint, allowLegacyV2 = true, roomKdfVersion = roomV4.kdfVersion).valid)
+    assertFalse(CryptoEngine.verifyPayloadEnvelope(v2FullObj, roomV4.fingerprint, allowLegacyV2 = true, roomKdfVersion = roomV4.kdfVersion).valid)
+    // Legacy v3 room accepts V2 when allowLegacyV2 = true
+    assertTrue(CryptoEngine.verifyPayloadEnvelope(v2ShortObj, roomV3.fingerprint, allowLegacyV2 = true, roomKdfVersion = roomV3.kdfVersion).valid)
+    // When allowLegacyV2=true without legacy room context, 8-char prefix is rejected while full 64-hex passes
+    assertFalse(CryptoEngine.verifyPayloadEnvelope(v2ShortObj, roomV3.fingerprint, allowLegacyV2 = true, roomKdfVersion = null).valid)
+    assertTrue(CryptoEngine.verifyPayloadEnvelope(v2FullObj, roomV3.fingerprint, allowLegacyV2 = true, roomKdfVersion = null).valid)
+
+    // V3 envelope replayed into different room is rejected
+    val v3Can = CryptoEngine.canonicalEnvelopeV3(
+      version = 3,
+      kind = "msg",
+      alias = "alice",
+      pubFp = id.pubFp,
+      clientSeq = "seq_v3_1",
+      t = "room-bound msg",
+      meta = null,
+      ttl = 300,
+      epoch = 0,
+      roomFp = roomV4.fingerprint,
+    )
+    val v3Obj = buildJsonObject {
+      put("v", JsonPrimitive(3))
+      put("kind", JsonPrimitive("msg"))
+      put("alias", JsonPrimitive("alice"))
+      put("pubFp", JsonPrimitive(id.pubFp))
+      put("clientSeq", JsonPrimitive("seq_v3_1"))
+      put("t", JsonPrimitive("room-bound msg"))
+      put("ttl", JsonPrimitive(300))
+      put("epoch", JsonPrimitive(0))
+      put("pub", JsonPrimitive(id.pub))
+      put("sig", JsonPrimitive(CryptoEngine.signEnvelope(id.privateKey, v3Can)))
+    }
+    assertTrue(CryptoEngine.verifyPayloadEnvelope(v3Obj, roomV4.fingerprint, roomKdfVersion = roomV4.kdfVersion).valid)
+    assertFalse(CryptoEngine.verifyPayloadEnvelope(v3Obj, otherRoomV4.fingerprint, roomKdfVersion = otherRoomV4.kdfVersion).valid)
   }
 }

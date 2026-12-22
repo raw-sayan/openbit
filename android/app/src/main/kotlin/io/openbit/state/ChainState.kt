@@ -156,6 +156,7 @@ object ChainEngine {
     nowMs: Long = System.currentTimeMillis(),
     priorEpochKeys: Map<Int, GraceKey> = emptyMap(),
     seenSenderSeq: MutableSet<String>? = null,
+    allowLegacyV2: Boolean = false,
   ): DecodeBatchResult {
     val ordered = rows.sortedBy { it.height }
     var activeBundle = bundle
@@ -264,7 +265,12 @@ object ChainEngine {
         val meta = parsedObj["meta"] as? JsonObject
 
         // Zero default-valid state: strictly verify signature and independently derive 256-bit pubFp
-        val sigCheck = CryptoEngine.verifyPayloadEnvelope(parsedObj, activeBundle.fingerprint)
+        val sigCheck = CryptoEngine.verifyPayloadEnvelope(
+          parsedObj,
+          activeBundle.fingerprint,
+          allowLegacyV2 = allowLegacyV2,
+          roomKdfVersion = activeBundle.kdfVersion,
+        )
         val derivedFp = sigCheck.derivedPubFp
         var replayAttack = false
         if (sigCheck.valid && derivedFp != null && !clientSeq.isNullOrEmpty()) {

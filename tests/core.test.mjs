@@ -807,19 +807,23 @@ test("openbit CLI --help and terminal-only direct dial (no -c required) with TTL
   });
   const senderId = await createIdentity();
   const seq = "seqdrop01";
-  const canonical = JSON.stringify([
-    "drop",
-    "alice",
-    "burn-after-reading",
-    seq,
-    senderId.pubFp,
-    { ttl: 1 },
-  ]);
+  const canonical = canonicalEnvelopeV3({
+    version: 3,
+    kind: "drop",
+    alias: "alice",
+    pubFp: senderId.pubFp,
+    clientSeq: seq,
+    t: "burn-after-reading",
+    meta: { ttl: 1 },
+    ttl: 1,
+    epoch: 0,
+    roomFp: bundle.fingerprint,
+  });
   const sig = await signEnvelope(senderId.signKey, canonical);
   const sealed = await seal(
     bundle.aesKey,
     {
-      v: 2,
+      v: 3,
       kind: "drop",
       t: "burn-after-reading",
       alias: "alice",
@@ -830,6 +834,7 @@ test("openbit CLI --help and terminal-only direct dial (no -c required) with TTL
       clientNonce: 1,
       clientPow: "00ab",
       ttl: 1,
+      epoch: 0,
       meta: { ttl: 1 },
     },
     epochAad(bundle),
@@ -3070,4 +3075,163 @@ test("Item 2: Bitcoin Core RPC & mempool.space distinguish UNVERIFIED vs INVALID
   });
   assert.equal(peerRes.settlement?.verifiedOnChain, false);
   assert.equal(peerRes.settlement?.state, SETTLEMENT_STATES.CLAIMED_UNVERIFIED);
+});
+
+test("Item 3: legacy V2 downgrade rejected in v4 rooms and by default; V3 cross-room replay rejected", async () => {
+  const id = await createIdentity();
+  const roomV4 = await deriveRoomBundle("epoch drift flint ember", {
+    pin: "INDD-4982",
+    version: "v4",
+    kdfSalt: "00112233445566778899aabbccddeeff",
+  });
+  const roomV3 = await deriveRoomBundle("amber beacon cipher drift", {
+    pin: "7788",
+    version: "v3",
+  });
+  const otherRoomV4 = await deriveRoomBundle("different room secret phrase", {
+    pin: "OTHER-999",
+    version: "v4",
+    kdfSalt: "11223344556677889900aabbccddeeff",
+  });
+
+  // Construct valid V2 envelope signed with 8-char prefix AND full 64-hex pubFp
+  const shortFp = id.pubFp.slice(0, 8);
+  const v2Short = {
+    v: 2,
+    kind: "msg",
+    alias: "alice",
+    pubFp: shortFp,
+    clientSeq: "seq_v2_short",
+    t: "hello v2 short",
+    meta: null,
+    pub: id.pub,
+    sig: await signEnvelope(
+      id.signKey,
+      JSON.stringify(["msg", "alice", "hello v2 short", "seq_v2_short", shortFp, null]),
+    ),
+  };
+  const v2Full = {
+    v: 2,
+    kind: "msg",
+    alias: "alice",
+    pubFp: id.pubFp,
+    clientSeq: "seq_v2_full",
+    t: "hello v2 full",
+    meta: null,
+    pub: id.pub,
+    sig: await signEnvelope(
+      id.signKey,
+      JSON.stringify(["msg", "alice", "hello v2 full", "seq_v2_full", id.pubFp, null]),
+    ),
+  };
+
+  // 1. Default (allowLegacyV2=false) rejects V2 even in legacy v3 room
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v2Short, {
+        roomFp: roomV3.fingerprint,
+        roomKdfVersion: roomV3.kdfVersion,
+      })
+    ).valid,
+    false,
+  );
+  // 2. v4 room rejects V2 EVEN IF allowLegacyV2 is true
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v2Short, {
+        roomFp: roomV4.fingerprint,
+        roomKdfVersion: roomV4.kdfVersion,
+        allowLegacyV2: true,
+      })
+    ).valid,
+    false,
+  );
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v2Full, {
+        roomFp: roomV4.fingerprint,
+        roomKdfVersion: roomV4.kdfVersion,
+        allowLegacyV2: true,
+      })
+    ).valid,
+    false,
+  );
+  // 3. Legacy v3 room with allowLegacyV2=true accepts V2 (both short and full fp)
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v2Short, {
+        roomFp: roomV3.fingerprint,
+        roomKdfVersion: roomV3.kdfVersion,
+        allowLegacyV2: true,
+      })
+    ).valid,
+    true,
+  );
+  // 4. When allowLegacyV2=true without explicit legacy room (roomKdfVersion unspecified), 8-char prefix is rejected while full 64-hex is accepted
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v2Short, {
+        roomFp: roomV3.fingerprint,
+        allowLegacyV2: true,
+      })
+    ).valid,
+    false,
+  );
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v2Full, {
+        roomFp: roomV3.fingerprint,
+        allowLegacyV2: true,
+      })
+    ).valid,
+    true,
+  );
+
+  // 5. V3 envelope signed for roomV4 must be rejected if replayed into otherRoomV4
+  const v3Sig = await signEnvelope(
+    id.signKey,
+    canonicalEnvelopeV3({
+      version: 3,
+      kind: "msg",
+      alias: "alice",
+      pubFp: id.pubFp,
+      clientSeq: "seq_v3_1",
+      t: "room-bound msg",
+      meta: null,
+      ttl: 300,
+      epoch: 0,
+      roomFp: roomV4.fingerprint,
+    }),
+  );
+  const v3Payload = {
+    v: 3,
+    kind: "msg",
+    alias: "alice",
+    pubFp: id.pubFp,
+    clientSeq: "seq_v3_1",
+    t: "room-bound msg",
+    meta: null,
+    ttl: 300,
+    epoch: 0,
+    pub: id.pub,
+    sig: v3Sig,
+  };
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v3Payload, {
+        roomFp: roomV4.fingerprint,
+        roomKdfVersion: roomV4.kdfVersion,
+      })
+    ).valid,
+    true,
+  );
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(v3Payload, {
+        roomFp: otherRoomV4.fingerprint,
+        roomKdfVersion: otherRoomV4.kdfVersion,
+      })
+    ).valid,
+    false,
+  );
 });

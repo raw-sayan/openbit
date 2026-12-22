@@ -682,7 +682,12 @@ object CryptoEngine {
     return jsonCompact.encodeToString(JsonElement.serializer(), arr)
   }
 
-  fun verifyPayloadEnvelope(parsedObj: JsonObject, roomFp: String): EnvelopeVerificationResult {
+  fun verifyPayloadEnvelope(
+    parsedObj: JsonObject,
+    roomFp: String,
+    allowLegacyV2: Boolean = false,
+    roomKdfVersion: Int? = null,
+  ): EnvelopeVerificationResult {
     val version = parsedObj["v"]?.jsonPrimitive?.intOrNull ?: 1
     if (version != 2 && version != 3) {
       return EnvelopeVerificationResult(valid = false, version = version, reason = "Unauthenticated legacy v1 payload")
@@ -736,10 +741,27 @@ object CryptoEngine {
       )
     }
 
-    // Legacy V2: reject missing/forged fields and verify prefix or full 64-hex pubFp
+    // Legacy V2: always rejected in v4-gated rooms; otherwise requires explicit allowLegacyV2 opt-in.
+    if (roomKdfVersion == 4) {
+      return EnvelopeVerificationResult(
+        valid = false,
+        derivedPubFp = derivedPubFp,
+        version = 2,
+        reason = "Legacy V2 envelope rejected in v4 room",
+      )
+    }
+    if (!allowLegacyV2) {
+      return EnvelopeVerificationResult(
+        valid = false,
+        derivedPubFp = derivedPubFp,
+        version = 2,
+        reason = "Legacy V2 envelope rejected (enable legacy V2 compatibility in settings)",
+      )
+    }
+    val allowShortPrefix = roomKdfVersion == 2 || roomKdfVersion == 3
     val lowerClaimed = claimedFp.lowercase()
     val fpOk = lowerClaimed == derivedPubFp ||
-      (Regex("^[0-9a-f]{8}$").matches(lowerClaimed) && derivedPubFp.startsWith(lowerClaimed))
+      (allowShortPrefix && Regex("^[0-9a-f]{8}$").matches(lowerClaimed) && derivedPubFp.startsWith(lowerClaimed))
     if (!fpOk) {
       return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 2, reason = "pubFp mismatch")
     }

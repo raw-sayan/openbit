@@ -479,6 +479,7 @@ async function startTerminalChat(
     proxyUrl = "",
     explicitTor = false,
     allowDirect = false,
+    allowLegacyV2 = false,
     defaultTtl = DEFAULT_MESSAGE_TTL_SEC,
     autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL,
   } = {},
@@ -1054,7 +1055,11 @@ async function startTerminalChat(
           continue;
         }
 
-        const sigCheck = await verifyPayloadEnvelope(payload, { roomFp: bundle.fingerprint });
+        const sigCheck = await verifyPayloadEnvelope(payload, {
+          roomFp: bundle.fingerprint,
+          allowLegacyV2,
+          roomKdfVersion: bundle.kdfVersion,
+        });
         const sigValid = sigCheck.valid === true;
         if (!sigValid) forgedSigCount += 1;
         const authoritativePubFp = sigCheck.derivedPubFp ?? null;
@@ -3061,6 +3066,7 @@ ${C.bold}Quick start:${C.reset}
   let proxyUrl = "";
   let explicitTor = false;
   let allowDirect = false;
+  let allowLegacyV2 = false;
   let defaultTtl = DEFAULT_MESSAGE_TTL_SEC;
   let autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL;
   const words = [];
@@ -3077,6 +3083,8 @@ ${C.bold}Quick start:${C.reset}
       explicitTor = true;
     } else if (a === "--direct") {
       allowDirect = true;
+    } else if (a === "--allow-legacy-v2") {
+      allowLegacyV2 = true;
     } else if (a === "--duress") {
       duress = true;
     } else if (a === "--durable-id") {
@@ -3124,6 +3132,7 @@ ${C.bold}Quick start:${C.reset}
     proxyUrl,
     explicitTor,
     allowDirect,
+    allowLegacyV2,
     defaultTtl,
     autoRekeyEvery,
   });

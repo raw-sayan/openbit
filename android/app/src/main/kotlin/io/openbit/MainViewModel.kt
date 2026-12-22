@@ -50,6 +50,7 @@ data class TransportSettings(
   val relayUrl: String = "",
   val torEnabled: Boolean = false,
   val proxyUrl: String = TransportClient.DEFAULT_TOR_PROXY,
+  val allowLegacyV2: Boolean = false,
 )
 
 data class VaultSession(
@@ -127,6 +128,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         torEnabled = prefs.getBoolean("torEnabled", false),
         proxyUrl = prefs.getString("proxyUrl", TransportClient.DEFAULT_TOR_PROXY)
           .orEmpty().ifBlank { TransportClient.DEFAULT_TOR_PROXY },
+        allowLegacyV2 = prefs.getBoolean("allowLegacyV2", false),
       ),
     ),
   )
@@ -194,6 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun saveTransportSettings(relayUrl: String, torEnabled: Boolean, proxyUrl: String) {
     val cleanRelay = relayUrl.trim()
     val cleanProxy = proxyUrl.trim().ifEmpty { TransportClient.DEFAULT_TOR_PROXY }
+    val legacyV2 = _uiState.value.transportSettings.allowLegacyV2
     prefs.edit()
       .putString("relayUrl", cleanRelay)
       .putBoolean("torEnabled", torEnabled)
@@ -201,8 +204,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       .apply()
     _uiState.update {
       it.copy(
-        transportSettings = TransportSettings(cleanRelay, torEnabled, cleanProxy),
+        transportSettings = TransportSettings(cleanRelay, torEnabled, cleanProxy, legacyV2),
       )
+    }
+  }
+
+  fun setAllowLegacyV2(enabled: Boolean) {
+    prefs.edit().putBoolean("allowLegacyV2", enabled).apply()
+    _uiState.update { st ->
+      st.copy(transportSettings = st.transportSettings.copy(allowLegacyV2 = enabled))
     }
   }
 
@@ -591,6 +601,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
               graceKey = graceKey,
               priorEpochKeys = priorEpochKeys,
               seenSenderSeq = seenSenderSeq,
+              allowLegacyV2 = _uiState.value.transportSettings.allowLegacyV2,
             )
           }
           if (session == null) return
