@@ -931,17 +931,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     when (val check = BtcEngine.validateBtcAddress(address)) {
       is BtcAddressResult.Invalid -> _uiState.update { it.copy(notice = NoticeBanner(check.reason, true)) }
       is BtcAddressResult.Valid -> {
-        localVerifications["${block.height}:${res.txid}"] = SettlementEntry(
-        alias = active.alias,
-        at = java.time.Instant.now().toString(),
-        state = res.state,
-        txid = res.txid,
-        verifiedOnChain = res.confirmedMatch,
-        paidSats = res.paidSats,
-        confirmations = res.confirmations,
-        verificationSource = res.verificationSource,
-      )
-      sendEnvelope(
+        sendEnvelope(
           kind = "wallet",
           text = check.address,
           meta = buildJsonObject {
@@ -963,17 +953,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val active = session ?: return@launch
         val nextEpoch = active.bundle.epoch + 1
         val seed = CryptoEngine.randomHex(16)
-        localVerifications["${block.height}:${res.txid}"] = SettlementEntry(
-        alias = active.alias,
-        at = java.time.Instant.now().toString(),
-        state = res.state,
-        txid = res.txid,
-        verifiedOnChain = res.confirmedMatch,
-        paidSats = res.paidSats,
-        confirmations = res.confirmations,
-        verificationSource = res.verificationSource,
-      )
-      sendEnvelope(
+        sendEnvelope(
           kind = "rekey",
           text = "epoch key rotation (legacy PSK) → e$nextEpoch",
           meta = buildJsonObject {
@@ -1252,17 +1232,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             notice = NoticeBanner("✓ Paid via NWC (preimage ${paid.preimage.take(12)}…)"),
           )
         }
-        localVerifications["${block.height}:${res.txid}"] = SettlementEntry(
-        alias = active.alias,
-        at = java.time.Instant.now().toString(),
-        state = res.state,
-        txid = res.txid,
-        verifiedOnChain = res.confirmedMatch,
-        paidSats = res.paidSats,
-        confirmations = res.confirmations,
-        verificationSource = res.verificationSource,
-      )
-      sendEnvelope(
+        sendEnvelope(
           kind = "settle",
           text = "paid via NWC",
           meta = buildJsonObject {
