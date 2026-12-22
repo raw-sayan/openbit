@@ -1,7 +1,7 @@
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 
-CREATE TABLE public.rooms (
+CREATE TABLE IF NOT EXISTS public.rooms (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   code_hash text NOT NULL UNIQUE,
   label text NOT NULL DEFAULT 'untitled',
@@ -9,7 +9,7 @@ CREATE TABLE public.rooms (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE public.messages (
+CREATE TABLE IF NOT EXISTS public.messages (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   room_id uuid NOT NULL REFERENCES public.rooms(id) ON DELETE CASCADE,
   height bigint NOT NULL,
@@ -24,7 +24,7 @@ CREATE TABLE public.messages (
   UNIQUE (room_id, height)
 );
 
-CREATE INDEX messages_room_height_idx ON public.messages (room_id, height);
+CREATE INDEX IF NOT EXISTS messages_room_height_idx ON public.messages (room_id, height);
 
 GRANT ALL ON public.rooms TO service_role;
 GRANT ALL ON public.messages TO service_role;
@@ -34,7 +34,9 @@ ALTER TABLE public.messages ENABLE ROW LEVEL SECURITY;
 
 -- No direct table access for anon/authenticated: everything flows through the
 -- security-definer RPCs below, which require proof of the room phrase hash.
+DROP POLICY IF EXISTS "no direct room access" ON public.rooms;
 CREATE POLICY "no direct room access" ON public.rooms FOR SELECT USING (false);
+DROP POLICY IF EXISTS "no direct message access" ON public.messages;
 CREATE POLICY "no direct message access" ON public.messages FOR SELECT USING (false);
 
 CREATE OR REPLACE FUNCTION public.join_room(p_code_hash text, p_label text DEFAULT NULL)
