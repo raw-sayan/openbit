@@ -415,4 +415,40 @@ class NwcCryptoTest {
       ss.close()
     }
   }
+
+  @Test
+  fun nwcPreimageCheckRequiresValidPaymentHashAndMatchingPreimage() {
+    val preimage = "ab".repeat(32)
+    val expectedHash = CryptoEngine.sha256Hex(hexToBytes(preimage))
+    assertEquals(expectedHash, NwcClient.verifyPreimageHash(expectedHash, preimage))
+
+    // Wrong preimage fails
+    var threwMismatch = false
+    try {
+      NwcClient.verifyPreimageHash(expectedHash, "cd".repeat(32))
+    } catch (_: IllegalStateException) {
+      threwMismatch = true
+    }
+    assertTrue(threwMismatch)
+
+    // Missing / short paymentHash fails
+    for (badHash in listOf("", null, "1234")) {
+      var threwHash = false
+      try {
+        NwcClient.verifyPreimageHash(badHash, preimage)
+      } catch (_: IllegalStateException) {
+        threwHash = true
+      }
+      assertTrue(threwHash)
+    }
+
+    // Wrong-length preimage fails
+    var threwLen = false
+    try {
+      NwcClient.verifyPreimageHash(expectedHash, "ab".repeat(16))
+    } catch (_: IllegalStateException) {
+      threwLen = true
+    }
+    assertTrue(threwLen)
+  }
 }

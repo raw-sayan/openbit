@@ -623,14 +623,48 @@ export async function getNwcBalance(config, { proxyUrl = "", encryption = "auto"
   };
 }
 
+export async function verifyNwcPreimageHash(expectedPaymentHash, preimageHex) {
+  const expected = String(expectedPaymentHash ?? "")
+    .trim()
+    .toLowerCase();
+  if (!HEX64_RE.test(expected)) {
+    throw new Error("BOLT-11 invoice missing required 32-byte payment_hash");
+  }
+  const preimage = String(preimageHex ?? "")
+    .trim()
+    .toLowerCase();
+  if (!HEX64_RE.test(preimage)) {
+    throw new Error("NWC wallet returned invalid payment preimage (expected 32-byte hex)");
+  }
+  const preimageHash = await sha256Hex(Buffer.from(preimage, "hex"));
+  if (preimageHash !== expected) {
+    throw new Error(
+      `NWC preimage SHA-256 (${preimageHash.slice(0, 12)}…) does not match invoice payment_hash`,
+    );
+  }
+  return preimageHash;
+}
+
 export async function payNwcInvoice(
   config,
   bolt11,
-  { amountMsats, proxyUrl = "", encryption = "auto", nowSec } = {},
+  {
+    amountMsats,
+    proxyUrl = "",
+    encryption = "auto",
+    nowSec,
+    invoiceParser = parseLightningInvoice,
+  } = {},
 ) {
-  const parsed = parseLightningInvoice(bolt11, { nowSec });
+  const parsed = invoiceParser(bolt11, { nowSec });
   if (!parsed.valid) {
     throw new Error(`Invalid BOLT-11 invoice: ${parsed.reason}`);
+  }
+  const expectedPaymentHash = String(parsed.paymentHash ?? "")
+    .trim()
+    .toLowerCase();
+  if (!HEX64_RE.test(expectedPaymentHash)) {
+    throw new Error("BOLT-11 invoice missing required 32-byte payment_hash");
   }
   const params = { invoice: parsed.invoice };
   if (typeof amountMsats === "number" && Number.isSafeInteger(amountMsats) && amountMsats > 0) {
@@ -646,15 +680,7 @@ export async function payNwcInvoice(
   const preimage = String(result?.preimage ?? "")
     .trim()
     .toLowerCase();
-  if (!HEX64_RE.test(preimage)) {
-    throw new Error("NWC wallet returned invalid payment preimage (expected 32-byte hex)");
-  }
-  const preimageHash = await sha256Hex(Buffer.from(preimage, "hex"));
-  if (parsed.paymentHash && preimageHash !== parsed.paymentHash) {
-    throw new Error(
-      `NWC preimage SHA-256 (${preimageHash.slice(0, 12)}…) does not match invoice payment_hash`,
-    );
-  }
+  const preimageHash = await verifyNwcPreimageHash(expectedPaymentHash, preimage);
   return {
     preimage,
     preimageHash,

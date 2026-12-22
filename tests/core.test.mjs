@@ -63,6 +63,7 @@ import {
   signNostrEvent,
   signSchnorr,
   verifyNostrEvent,
+  verifyNwcPreimageHash,
   verifySchnorr,
 } from "../bin/nwc.mjs";
 import {
@@ -3233,5 +3234,41 @@ test("Item 3: legacy V2 downgrade rejected in v4 rooms and by default; V3 cross-
       })
     ).valid,
     false,
+  );
+});
+
+test("Item 4: payNwcInvoice & verifyNwcPreimageHash require unconditional 64-hex paymentHash and matching preimage", async () => {
+  const preimage = "ab".repeat(32);
+  const paymentHash = createHash("sha256").update(Buffer.from(preimage, "hex")).digest("hex");
+
+  // 1. Matching preimage succeeds
+  const okHash = await verifyNwcPreimageHash(paymentHash, preimage);
+  assert.equal(okHash, paymentHash);
+
+  // 2. Wrong preimage fails
+  await assert.rejects(() => verifyNwcPreimageHash(paymentHash, "cd".repeat(32)), /does not match/);
+
+  // 3. Missing / non-64-hex paymentHash fails (never skipped!)
+  await assert.rejects(() => verifyNwcPreimageHash("", preimage), /payment_hash/);
+  await assert.rejects(() => verifyNwcPreimageHash(null, preimage), /payment_hash/);
+  await assert.rejects(() => verifyNwcPreimageHash("1234", preimage), /payment_hash/);
+
+  // 4. Wrong-length preimage fails
+  await assert.rejects(() => verifyNwcPreimageHash(paymentHash, "ab".repeat(16)), /preimage/);
+
+  // 5. Real payNwcInvoice round-trip rejects missing paymentHash even if parser returns no paymentHash
+  const inv = makeSignedBolt11("lnbc2500u");
+  const privClient = "0000000000000000000000000000000000000000000000000000000000000003";
+  const privWallet = "b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfef";
+  const pubWallet = getPublicKeyHex(privWallet);
+  const cfg = parseNwcUri(
+    `nostr+walletconnect://${pubWallet}?relay=${encodeURIComponent("ws://127.0.0.1:1")}&secret=${privClient}`,
+  );
+  await assert.rejects(
+    () =>
+      payNwcInvoice(cfg, inv, {
+        invoiceParser: () => ({ valid: true, invoice: inv, paymentHash: "" }),
+      }),
+    /payment_hash/,
   );
 });

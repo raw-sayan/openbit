@@ -842,6 +842,22 @@ object NwcClient {
     return msats / 1000L
   }
 
+  fun verifyPreimageHash(expectedPaymentHash: String?, preimageHex: String?): String {
+    val expected = expectedPaymentHash?.trim()?.lowercase(Locale.US).orEmpty()
+    if (!HEX64_RE.matches(expected)) {
+      throw IllegalStateException("BOLT-11 invoice missing required 32-byte payment_hash")
+    }
+    val preimage = preimageHex?.trim()?.lowercase(Locale.US).orEmpty()
+    if (!HEX64_RE.matches(preimage)) {
+      throw IllegalStateException("NWC wallet returned invalid payment preimage (expected 32-byte hex)")
+    }
+    val preimageHash = CryptoEngine.sha256Hex(hexToBytes(preimage))
+    if (preimageHash != expected) {
+      throw IllegalStateException("NWC preimage SHA-256 does not match invoice payment_hash")
+    }
+    return preimageHash
+  }
+
   suspend fun payInvoice(
     config: NwcConfig,
     bolt11: String,
@@ -853,6 +869,10 @@ object NwcClient {
     val parsed = BtcEngine.parseLightningInvoice(bolt11, nowSec)
     require(parsed is LightningResult.Valid) {
       "Invalid BOLT-11 invoice: ${(parsed as LightningResult.Invalid).reason}"
+    }
+    val expectedPaymentHash = parsed.paymentHash.trim().lowercase(Locale.US)
+    if (!HEX64_RE.matches(expectedPaymentHash)) {
+      throw IllegalStateException("BOLT-11 invoice missing required 32-byte payment_hash")
     }
     val params = buildJsonObject {
       put("invoice", JsonPrimitive(parsed.invoice))
@@ -869,13 +889,7 @@ object NwcClient {
       encryption = encryption,
     )
     val preimage = result["preimage"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
-    if (!HEX64_RE.matches(preimage)) {
-      throw IllegalStateException("NWC wallet returned invalid payment preimage (expected 32-byte hex)")
-    }
-    val preimageHash = CryptoEngine.sha256Hex(hexToBytes(preimage))
-    if (preimageHash != parsed.paymentHash) {
-      throw IllegalStateException("NWC preimage SHA-256 does not match invoice payment_hash")
-    }
+    val preimageHash = verifyPreimageHash(expectedPaymentHash, preimage)
     val feesPaid = result["fees_paid"]?.jsonPrimitive?.longOrNull
     return NwcPayResult(
       preimage = preimage,
