@@ -3577,3 +3577,167 @@ test("Item 7: shared protocol-v4 JSON vectors verify v4 Argon2id+HKDF, V3 envelo
     false,
   );
 });
+
+test("Item 9: relay HTTP body/ciphertext limits, per-IP/per-room/global rate limits, room/block/byte quotas, atomic persistence & --ephemeral", async () => {
+  // 1. HTTP 413 oversized request body & >32768 ciphertext rejection
+  const rLimit = createBlindRelay({ dataFile: null, powDifficulty: 0 });
+  const srv = http.createServer((req, res) => void rLimit.handleHttp(req, res));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = srv.address().port;
+    const hugeBody = JSON.stringify({ p_code_hash: "a".repeat(64), pad: "x".repeat(70_000) });
+    const res413 = await fetch(`http://127.0.0.1:${port}/rpc/join_room`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: hugeBody,
+    });
+    assert.equal(res413.status, 413);
+
+    const fp = "a".repeat(64);
+    rLimit.joinRoom({ p_code_hash: fp });
+    assert.throws(
+      () =>
+        rLimit.commitBlock({
+          p_code_hash: fp,
+          p_alias: "nd_01020304050607",
+          p_ciphertext: "A".repeat(32_769),
+          p_iv: "aXYx",
+          p_kind: "msg",
+        }),
+      /invalid payload/,
+    );
+  } finally {
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+
+  // 2. Per-IP, per-room, and global rate limits
+  const rlRelay = createBlindRelay({
+    dataFile: null,
+    powDifficulty: 0,
+    rateLimits: {
+      commitPerIpPerMin: 2,
+      commitPerRoomPerMin: 2,
+      commitGlobalPerMin: 3,
+      rpcPerIpPerMin: 100,
+    },
+  });
+  const fpA = "a".repeat(64);
+  const fpB = "b".repeat(64);
+  rlRelay.joinRoom({ p_code_hash: fpA }, "10.0.0.1");
+  rlRelay.joinRoom({ p_code_hash: fpB }, "10.0.0.2");
+
+  // Room A hits per-room limit across two different IPs
+  rlRelay.commitBlock(
+    { p_code_hash: fpA, p_alias: "nd_1", p_ciphertext: "Y3Qx", p_iv: "aXYx" },
+    "10.0.0.1",
+  );
+  rlRelay.commitBlock(
+    { p_code_hash: fpA, p_alias: "nd_2", p_ciphertext: "Y3Qy", p_iv: "aXYy" },
+    "10.0.0.2",
+  );
+  assert.throws(
+    () =>
+      rlRelay.commitBlock(
+        { p_code_hash: fpA, p_alias: "nd_3", p_ciphertext: "Y3Qz", p_iv: "aXYz" },
+        "10.0.0.3",
+      ),
+    /Rate limit exceeded/,
+  );
+  // Global limit = 3: 3rd overall commit to Room B succeeds from IP3, 4th from fresh IP4 hits global limit
+  rlRelay.commitBlock(
+    { p_code_hash: fpB, p_alias: "nd_4", p_ciphertext: "Y3Q0", p_iv: "aXY0" },
+    "10.0.0.3",
+  );
+  assert.throws(
+    () =>
+      rlRelay.commitBlock(
+        { p_code_hash: fpB, p_alias: "nd_5", p_ciphertext: "Y3Q1", p_iv: "aXY1" },
+        "10.0.0.4",
+      ),
+    /Rate limit exceeded/,
+  );
+
+  // 3. Quota exhaustion: maxRooms, maxBlocksPerRoom, maxTotalBytes
+  const qRoom = createBlindRelay({
+    dataFile: null,
+    powDifficulty: 0,
+    quotas: { maxRooms: 1, maxBlocksPerRoom: 1, maxTotalBytes: 400 },
+  });
+  qRoom.joinRoom({ p_code_hash: fpA });
+  assert.throws(() => qRoom.joinRoom({ p_code_hash: fpB }), /room capacity reached/);
+  qRoom.commitBlock({ p_code_hash: fpA, p_alias: "nd_1", p_ciphertext: "Y3Qx", p_iv: "aXYx" });
+  assert.throws(
+    () =>
+      qRoom.commitBlock({ p_code_hash: fpA, p_alias: "nd_2", p_ciphertext: "Y3Qy", p_iv: "aXYy" }),
+    /room block limit reached/,
+  );
+
+  const qBytes = createBlindRelay({
+    dataFile: null,
+    powDifficulty: 0,
+    quotas: { maxRooms: 10, maxBlocksPerRoom: 100, maxTotalBlocks: 100, maxTotalBytes: 300 },
+  });
+  qBytes.joinRoom({ p_code_hash: fpA });
+  qBytes.commitBlock({
+    p_code_hash: fpA,
+    p_alias: "nd_1",
+    p_ciphertext: "A".repeat(40),
+    p_iv: "aXYx",
+  });
+  assert.throws(
+    () =>
+      qBytes.commitBlock({
+        p_code_hash: fpA,
+        p_alias: "nd_2",
+        p_ciphertext: "B".repeat(40),
+        p_iv: "aXYy",
+      }),
+    /storage quota reached/,
+  );
+
+  // 4. Atomic persisted snapshot (no leftover tmp files, mode 0600 on POSIX, reloads cleanly)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-relay-persist-"));
+  try {
+    const snapPath = path.join(tmpDir, "relay.json");
+    const rPersist = createBlindRelay({ dataFile: snapPath, powDifficulty: 0 });
+    rPersist.joinRoom({ p_code_hash: fpA });
+    rPersist.commitBlock({
+      p_code_hash: fpA,
+      p_alias: "nd_1",
+      p_ciphertext: "Y3Qx",
+      p_iv: "aXYx",
+    });
+    assert.equal(fs.existsSync(snapPath), true);
+    const siblings = fs.readdirSync(tmpDir);
+    assert.deepEqual(siblings, ["relay.json"]);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(snapPath).mode & 0o777, 0o600);
+    }
+    const rReload = createBlindRelay({ dataFile: snapPath, powDifficulty: 0 });
+    assert.equal(rReload.getStats().totalBlocks, 1);
+
+    // 5. --ephemeral CLI relay writes nothing to disk even if --data is passed
+    const ephPath = path.join(tmpDir, "ephemeral-should-not-exist.json");
+    const serverScript = path.resolve(process.cwd(), "relay/server.mjs");
+    const ephProc = spawn(
+      process.execPath,
+      [serverScript, "--host", "127.0.0.1", "--port", "0", "--ephemeral", "--data", ephPath],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("ephemeral relay startup timeout")), 5000);
+      ephProc.stdout.on("data", (d) => {
+        if (d.toString("utf8").includes("listening on")) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+      ephProc.on("error", reject);
+    });
+    ephProc.kill();
+    await new Promise((resolve) => ephProc.once("exit", resolve));
+    assert.equal(fs.existsSync(ephPath), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
