@@ -54,7 +54,13 @@ import {
   payNwcInvoice,
   saveNwcVault,
 } from "./nwc.mjs";
-import { createCliTransport, isLoopbackEndpoint, resolveTorTransport } from "./transport.mjs";
+import {
+  createCliTransport,
+  isLoopbackEndpoint,
+  parseProxyUrl,
+  resolveTorTransport,
+  validateRelayEndpointUrl,
+} from "./transport.mjs";
 import {
   DEFAULT_MIN_CONFIRMATIONS,
   HIGH_VALUE_THRESHOLD_SATS,
@@ -2859,7 +2865,18 @@ function clearDurableIdentity() {
 function loadCliConfig() {
   try {
     if (!fs.existsSync(CLI_CONFIG_FILE)) return {};
-    return JSON.parse(fs.readFileSync(CLI_CONFIG_FILE, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(CLI_CONFIG_FILE, "utf8"));
+    if (!parsed || typeof parsed !== "object") return {};
+    if (typeof parsed.relayUrl === "string" && parsed.relayUrl.trim()) {
+      try {
+        parsed.relayUrl = validateRelayEndpointUrl(parsed.relayUrl, { hasProxy: true });
+      } catch {
+        parsed.relayUrl = "";
+      }
+    } else {
+      parsed.relayUrl = "";
+    }
+    return parsed;
   } catch {
     return {};
   }
@@ -2897,29 +2914,65 @@ async function runSetupWizard() {
   console.log(
     `${C.green}${C.bold}openbit quick setup${C.reset} ${C.dim}(passcodes & room names are NEVER saved)${C.reset}\n`,
   );
-  const relayInput = await ask(
-    rl,
-    `${C.bold}Server / Relay URL${C.reset} ${C.dim}(Enter = automatic, or http://...onion:8787)${C.reset}: `,
-  );
-  const torInput = await ask(
-    rl,
-    `${C.bold}Always require Tor privacy?${C.reset} ${C.dim}[y/N, or custom host:port — by default Tor is used automatically whenever running]${C.reset}: `,
-  );
-  rl.close();
 
-  const relayUrl = relayInput.trim() || prev.relayUrl || "";
-  const torClean = torInput.trim();
+  let relayUrl = prev.relayUrl || "";
+  const relayPromptHint = relayUrl
+    ? `(Enter = keep ${relayUrl}, "auto" = automatic, or paste https://...)`
+    : `(Enter = automatic, or paste https://... / http://...onion:8787)`;
+
+  while (true) {
+    const relayInput = await ask(
+      rl,
+      `${C.bold}Server / Relay URL${C.reset} ${C.dim}${relayPromptHint}${C.reset}: `,
+    );
+    const trimmedRelay = relayInput.trim();
+    if (!trimmedRelay) {
+      break;
+    }
+    if (/^(n|no|none|auto|clear|reset)$/i.test(trimmedRelay)) {
+      relayUrl = "";
+      break;
+    }
+    try {
+      relayUrl = validateRelayEndpointUrl(trimmedRelay, { hasProxy: true });
+      break;
+    } catch (err) {
+      console.log(
+        `${C.alert}✗ ${err instanceof Error ? err.message : "Invalid relay URL"}${C.reset}`,
+      );
+    }
+  }
+
   let proxyUrl = "";
   let preferTor = false;
-  if (/^n(o)?$/i.test(torClean) || !torClean) {
-    proxyUrl = "";
-    preferTor = false;
-  } else if (/^y(es)?$/i.test(torClean)) {
-    proxyUrl = "";
-    preferTor = true;
-  } else {
-    proxyUrl = torClean.includes("://") ? torClean : `socks5h://${torClean}`;
+  while (true) {
+    const torInput = await ask(
+      rl,
+      `${C.bold}Always require Tor privacy?${C.reset} ${C.dim}[y/N, or custom host:port — by default Tor is used automatically whenever running]${C.reset}: `,
+    );
+    const torClean = torInput.trim();
+    if (/^n(o)?$/i.test(torClean) || !torClean) {
+      proxyUrl = "";
+      preferTor = false;
+      break;
+    }
+    if (/^y(es)?$/i.test(torClean)) {
+      proxyUrl = "";
+      preferTor = true;
+      break;
+    }
+    try {
+      const candidate = torClean.includes("://") ? torClean : `socks5h://${torClean}`;
+      parseProxyUrl(candidate);
+      proxyUrl = candidate;
+      break;
+    } catch (err) {
+      console.log(
+        `${C.alert}✗ ${err instanceof Error ? err.message : "Invalid SOCKS5 proxy"}${C.reset}`,
+      );
+    }
   }
+  rl.close();
 
   saveCliConfig({ relayUrl, proxyUrl, preferTor });
   console.log(`\n${C.green}✓ Saved settings to ${CLI_CONFIG_FILE}.${C.reset}\n`);

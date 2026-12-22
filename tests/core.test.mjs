@@ -2682,3 +2682,50 @@ test("Phase 2.2 regression: random room secrets use >=128-256 bit CSPRNG entropy
     fs.rmSync(relayDir, { recursive: true, force: true });
   }
 });
+
+test("openbit setup treats N/auto as automatic relay and ignores invalid saved config relayUrl", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  await withIsolatedCliEnv(async (cliEnv) => {
+    const cfgFile = path.join(cliEnv.OPENBIT_CONFIG_DIR, "config.json");
+    fs.writeFileSync(cfgFile, JSON.stringify({ relayUrl: "N", proxyUrl: "" }));
+
+    const run = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cliPath, "6123"], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: {
+          ...cliEnv,
+          SUPABASE_URL: "",
+          VITE_SUPABASE_URL: "",
+          SUPABASE_PUBLISHABLE_KEY: "",
+          VITE_SUPABASE_PUBLISHABLE_KEY: "",
+        },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("error", reject);
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("CLI hung with invalid config relayUrl"));
+      }, 12_000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        resolve({ status: code, stdout, stderr });
+      });
+      child.stdin.end("HEALPASS1\nHEALPASS1\n/quit\n");
+    });
+    assert.equal(run.status, 0, `Heal stderr: ${run.stderr}`);
+    assert.doesNotMatch(run.stderr, /Invalid relay URL/);
+
+    const setupRes = spawnSync(process.execPath, [cliPath, "setup"], {
+      input: "N\nN\n",
+      encoding: "utf8",
+      env: cliEnv,
+    });
+    assert.equal(setupRes.status, 0, `Setup stderr: ${setupRes.stderr}`);
+    const saved = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+    assert.equal(saved.relayUrl, "");
+    assert.equal(saved.preferTor, false);
+  });
+});
