@@ -677,9 +677,25 @@ class TransportClient(
         )
       }
       if (txRes.status !in 200..299) {
-        return MempoolVerifyResult(false, false, cleanTx, error = "Mempool API returned HTTP ${txRes.status}")
+        return MempoolVerifyResult(
+          ok = false,
+          found = false,
+          txid = cleanTx,
+          state = SettlementState.UNVERIFIED,
+          error = "Mempool API returned HTTP ${txRes.status}",
+        )
       }
       val txJson = json.parseToJsonElement(txRes.body).jsonObject
+      val returnedTxid = txJson["txid"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+      if (returnedTxid != null && returnedTxid != cleanTx) {
+        return MempoolVerifyResult(
+          ok = false,
+          found = false,
+          txid = cleanTx,
+          state = SettlementState.INVALID,
+          error = "Mempool API returned mismatched transaction ID",
+        )
+      }
       val vout = txJson["vout"] as? JsonArray ?: JsonArray(emptyList())
       var paidSats = 0L
       for (item in vout) {
@@ -729,7 +745,7 @@ class TransportClient(
         authoritative = false,
       )
     } catch (e: Exception) {
-      MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = e.message ?: "Mempool lookup failed")
+      MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, error = e.message ?: "Mempool lookup failed")
     }
   }
 }

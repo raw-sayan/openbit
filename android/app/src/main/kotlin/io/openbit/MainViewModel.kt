@@ -987,7 +987,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     _uiState.update { it.copy(notice = NoticeBanner("Verifying txid on mempool.space (provider-reported)…")) }
     viewModelScope.launch {
-      val res = active.transport.verifyTxOnMempool(cleanTx, resolved.address, minSats, DEFAULT_MIN_CONFIRMATIONS)
+      val previouslyConfirmed = localVerifications["${block.height}:$cleanTx"]?.verifiedOnChain == true
+      val res = active.transport.verifyTxOnMempool(
+        cleanTx,
+        resolved.address,
+        minSats,
+        DEFAULT_MIN_CONFIRMATIONS,
+        previouslyConfirmed = previouslyConfirmed,
+      )
       if (!res.ok || !res.found) {
         _uiState.update { it.copy(notice = NoticeBanner(res.error ?: "Tx not found", true)) }
         return@launch

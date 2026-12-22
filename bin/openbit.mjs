@@ -2647,12 +2647,14 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
         const txSpin = startSpinner(
           `Verifying txid against ${btcRpcUrl ? "Bitcoin Core RPC" : "mempool.space (provider-reported)"} (min ${formatSats(minSats)}, min ${minConfirmations} conf)…`,
         );
+        const prevLocal = ledgerState.localVerifications?.get(`${block.height}:${cryptoCmd.txid}`);
         const res = await verifyTxOnMempool(
           {
             txid: cryptoCmd.txid,
             address: resolved.address,
             minSats,
             minConfirmations,
+            previouslyConfirmed: Boolean(prevLocal?.verifiedOnChain),
             btcRpcUrl,
             btcRpcAuth,
           },

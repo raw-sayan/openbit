@@ -2765,3 +2765,309 @@ test("Node 22/24 compatibility: deriveArgon2id matches @noble/hashes and native 
     assert.deepEqual(Buffer.from(nativeOut), Buffer.from(nobleOut));
   }
 });
+
+test("Item 2: Bitcoin Core RPC & mempool.space distinguish UNVERIFIED vs INVALID/REORGED and preserve prior confirmations", async () => {
+  const addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+  const otherAddr = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+  const txid = "f".repeat(64);
+  const rpcUrl = "http://127.0.0.1:8332/";
+  const rpcAuth = "user:pass";
+
+  assert.equal(SETTLEMENT_STATES.UNVERIFIED, "UNVERIFIED");
+
+  const rpcFetch = (handler) => async (_url, init) => {
+    const body = JSON.parse(init?.body ?? "{}");
+    return handler(body, init);
+  };
+
+  // 1. 0-conf -> MEMPOOL_SEEN; 1-conf with minConfirmations=1 -> CONFIRMED; minConfirmations=6 stays CONFIRMING until 6 -> FINAL
+  const r0 = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      minConfirmations: 1,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    rpcFetch(
+      (body) =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { txid, vout: [{ value: 0.00025, scriptPubKey: { address: addr1 } }] },
+          }),
+          { status: 200 },
+        ),
+    ),
+  );
+  assert.equal(r0.state, SETTLEMENT_STATES.MEMPOOL_SEEN);
+  assert.equal(r0.confirmed, false);
+
+  const r1 = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      minConfirmations: 1,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    rpcFetch(
+      (body) =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              txid,
+              confirmations: 1,
+              vout: [{ value: 0.00025, scriptPubKey: { address: addr1 } }],
+            },
+          }),
+          { status: 200 },
+        ),
+    ),
+  );
+  assert.equal(r1.state, SETTLEMENT_STATES.CONFIRMED);
+  assert.equal(r1.confirmed, true);
+
+  const rConfirming = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      minConfirmations: 6,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    rpcFetch(
+      (body) =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              txid,
+              confirmations: 3,
+              vout: [{ value: 0.00025, scriptPubKey: { address: addr1 } }],
+            },
+          }),
+          { status: 200 },
+        ),
+    ),
+  );
+  assert.equal(rConfirming.state, SETTLEMENT_STATES.CONFIRMING);
+  assert.equal(rConfirming.confirmed, false);
+
+  // 2. Underpayment and wrong address -> INVALID
+  const rUnder = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      minConfirmations: 1,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    rpcFetch(
+      (body) =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              txid,
+              confirmations: 2,
+              vout: [{ value: 0.0001, scriptPubKey: { address: addr1 } }],
+            },
+          }),
+          { status: 200 },
+        ),
+    ),
+  );
+  assert.equal(rUnder.state, SETTLEMENT_STATES.INVALID);
+
+  const rWrongAddr = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      minConfirmations: 1,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    rpcFetch(
+      (body) =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              txid,
+              confirmations: 2,
+              vout: [{ value: 0.00025, scriptPubKey: { address: otherAddr } }],
+            },
+          }),
+          { status: 200 },
+        ),
+    ),
+  );
+  assert.equal(rWrongAddr.state, SETTLEMENT_STATES.INVALID);
+
+  // 3. Missing -txindex (Bitcoin Core v28.1 exact -5 message), wrong auth (HTTP 401), RPC -28 error, and timeout -> UNVERIFIED (never INVALID or REORGED)
+  const rNoTxIndex = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      previouslyConfirmed: true,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    rpcFetch((body) => {
+      if (body.method === "getindexinfo") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          error: {
+            code: -5,
+            message:
+              "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.",
+          },
+        }),
+        { status: 200 },
+      );
+    }),
+  );
+  assert.equal(rNoTxIndex.ok, false);
+  assert.equal(rNoTxIndex.state, SETTLEMENT_STATES.UNVERIFIED);
+  assert.equal(rNoTxIndex.authoritative, false);
+
+  const rAuthFail = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      previouslyConfirmed: true,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    async () => new Response("", { status: 401 }),
+  );
+  assert.equal(rAuthFail.ok, false);
+  assert.equal(rAuthFail.state, SETTLEMENT_STATES.UNVERIFIED);
+  assert.equal(rAuthFail.authoritative, false);
+
+  const rTimeout = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      previouslyConfirmed: true,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    async () => {
+      throw new Error("ETIMEDOUT");
+    },
+  );
+  assert.equal(rTimeout.ok, false);
+  assert.equal(rTimeout.state, SETTLEMENT_STATES.UNVERIFIED);
+  assert.equal(rTimeout.authoritative, false);
+
+  // 4. Real reorg (RPC -5 with txindex enabled) -> REORGED
+  const rRealReorg = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      previouslyConfirmed: true,
+      btcRpcUrl: rpcUrl,
+      btcRpcAuth: rpcAuth,
+    },
+    rpcFetch((body) => {
+      if (body.method === "getindexinfo") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { txindex: { synced: true, best_block_height: 870000 } },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          error: {
+            code: -5,
+            message:
+              "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
+          },
+        }),
+        { status: 200 },
+      );
+    }),
+  );
+  assert.equal(rRealReorg.ok, false);
+  assert.equal(rRealReorg.found, false);
+  assert.equal(rRealReorg.state, SETTLEMENT_STATES.REORGED);
+  assert.equal(rRealReorg.authoritative, true);
+
+  // 5. mempool.space 500 & network failure -> UNVERIFIED (never INVALID/REORGED)
+  const m500 = await verifyTxOnMempool(
+    { txid, address: addr1, minSats: 25_000, previouslyConfirmed: true },
+    async () => new Response("Internal Server Error", { status: 500 }),
+  );
+  assert.equal(m500.ok, false);
+  assert.equal(m500.state, SETTLEMENT_STATES.UNVERIFIED);
+
+  const mErr = await verifyTxOnMempool(
+    { txid, address: addr1, minSats: 25_000, previouslyConfirmed: true },
+    async () => {
+      throw new Error("ECONNRESET");
+    },
+  );
+  assert.equal(mErr.ok, false);
+  assert.equal(mErr.state, SETTLEMENT_STATES.UNVERIFIED);
+
+  // 6. Prior CONFIRMED settlement must not be downgraded by transient UNVERIFIED result
+  const ledger = createTerminalLedgerState();
+  recordLocalSettlementVerification(ledger, { target: 5, actor: "fp_peer", verification: r1 });
+  recordLocalSettlementVerification(ledger, {
+    target: 5,
+    actor: "fp_peer",
+    verification: rTimeout,
+  });
+  const saved = ledger.settlements.get(5)?.get("fp_peer");
+  assert.equal(saved?.state, SETTLEMENT_STATES.CONFIRMED);
+  assert.equal(saved?.verifiedOnChain, true);
+
+  // 7. Integration check: peer-supplied verifiedOnChain:true is ignored
+  applyBlockToLedgerState(ledger, {
+    height: 6,
+    alias: "alice",
+    pubFp: "a".repeat(64),
+    kind: "pay",
+    text: "25000 sats",
+    meta: { sats: 25_000, address: addr1 },
+  });
+  const peerRes = applyBlockToLedgerState(ledger, {
+    height: 7,
+    alias: "bob",
+    pubFp: "b".repeat(64),
+    kind: "settle",
+    text: "paid",
+    meta: { target: 6, txid, verifiedOnChain: true, confirmations: 10, state: "CONFIRMED" },
+  });
+  assert.equal(peerRes.settlement?.verifiedOnChain, false);
+  assert.equal(peerRes.settlement?.state, SETTLEMENT_STATES.CLAIMED_UNVERIFIED);
+});

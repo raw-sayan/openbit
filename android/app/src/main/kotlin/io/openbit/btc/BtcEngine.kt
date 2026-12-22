@@ -26,6 +26,7 @@ enum class SettlementState {
   FINAL,
   REORGED,
   INVALID,
+  UNVERIFIED,
   CLAIMED_UNVERIFIED,
   REPLAY_BLOCKED,
 }

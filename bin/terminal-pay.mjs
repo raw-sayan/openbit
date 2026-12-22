@@ -17,6 +17,7 @@ export const SETTLEMENT_STATES = Object.freeze({
   FINAL: "FINAL",
   REORGED: "REORGED",
   INVALID: "INVALID",
+  UNVERIFIED: "UNVERIFIED",
   CLAIMED_UNVERIFIED: "CLAIMED_UNVERIFIED",
   REPLAY_BLOCKED: "REPLAY_BLOCKED",
 });
@@ -1281,6 +1282,15 @@ export function recordLocalSettlementVerification(state, { target, actor, verifi
   if (!state || typeof target !== "number" || !actor || !verification) return null;
   const map = state.settlements.get(target) ?? new Map();
   const prev = map.get(actor);
+  if (
+    verification.state === SETTLEMENT_STATES.UNVERIFIED &&
+    prev &&
+    (prev.verifiedOnChain ||
+      prev.state === SETTLEMENT_STATES.CONFIRMED ||
+      prev.state === SETTLEMENT_STATES.FINAL)
+  ) {
+    return prev;
+  }
   const next = {
     ...(prev ?? { alias: actor, at: new Date().toISOString() }),
     txid: verification.txid,
@@ -1314,6 +1324,7 @@ export async function verifyTxOnMempool(
     previouslyConfirmed = false,
     btcRpcUrl = "",
     btcRpcAuth = "",
+    blockHash = "",
   },
   fetcher = fetch,
 ) {
@@ -1345,14 +1356,29 @@ export async function verifyTxOnMempool(
       : DEFAULT_MIN_CONFIRMATIONS;
 
   const normTxId = txid.toLowerCase();
+  const normBlockHash =
+    typeof blockHash === "string" && /^[0-9a-f]{64}$/i.test(blockHash.trim())
+      ? blockHash.trim().toLowerCase()
+      : "";
 
-  // Optional independent Bitcoin Core JSON-RPC verification when configured
+  // Optional independent Bitcoin Core JSON-RPC verification when configured.
+  // Note: querying confirmed transactions without blockHash requires bitcoind -txindex=1.
   if (btcRpcUrl) {
+    const rpcUnverified = (error) => ({
+      ok: false,
+      found: null,
+      txid: normTxId,
+      state: SETTLEMENT_STATES.UNVERIFIED,
+      verificationSource: "bitcoin-core-rpc",
+      authoritative: false,
+      error,
+    });
     try {
       const headers = { "content-type": "application/json" };
       if (btcRpcAuth) {
         headers.authorization = `Basic ${Buffer.from(btcRpcAuth, "utf8").toString("base64")}`;
       }
+      const rpcParams = normBlockHash ? [normTxId, true, normBlockHash] : [normTxId, true];
       const res = await fetcher(btcRpcUrl, {
         method: "POST",
         headers,
@@ -1360,23 +1386,88 @@ export async function verifyTxOnMempool(
           jsonrpc: "2.0",
           id: "openbit",
           method: "getrawtransaction",
-          params: [normTxId, true],
+          params: rpcParams,
         }),
         signal: AbortSignal.timeout(7000),
       });
+      if (!res.ok) {
+        return rpcUnverified(
+          res.status === 401 || res.status === 403
+            ? `Bitcoin Core RPC authentication failed (HTTP ${res.status})`
+            : `Bitcoin Core RPC returned HTTP ${res.status}`,
+        );
+      }
       const rpcJson = await res.json();
       if (rpcJson?.error) {
+        const rpcCode = rpcJson.error.code;
+        const rpcMsg = String(rpcJson.error.message || "");
+        if (rpcCode === -5) {
+          // Error -5 without -txindex returns "No such mempool transaction. Use -txindex or provide a block hash..."
+          if (!normBlockHash && /txindex/i.test(rpcMsg)) {
+            return rpcUnverified(
+              "Bitcoin Core node lacks -txindex=1 for confirmed tx lookup (or supply blockHash)",
+            );
+          }
+          // When message does not explicitly mention "mempool or blockchain", check getindexinfo if available
+          let hasSyncedTxIndex = Boolean(normBlockHash) || /blockchain transaction/i.test(rpcMsg);
+          if (!hasSyncedTxIndex) {
+            try {
+              const idxRes = await fetcher(btcRpcUrl, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: "openbit-idx",
+                  method: "getindexinfo",
+                  params: [],
+                }),
+                signal: AbortSignal.timeout(4000),
+              });
+              if (idxRes.ok) {
+                const idxJson = await idxRes.json();
+                hasSyncedTxIndex = Boolean(idxJson?.result?.txindex?.synced);
+              }
+            } catch {
+              hasSyncedTxIndex = false;
+            }
+          }
+          if (!hasSyncedTxIndex) {
+            return rpcUnverified(
+              "Bitcoin Core node does not have a synced -txindex=1 to verify confirmed transactions",
+            );
+          }
+          return {
+            ok: false,
+            found: false,
+            txid: normTxId,
+            state: previouslyConfirmed ? SETTLEMENT_STATES.REORGED : SETTLEMENT_STATES.INVALID,
+            verificationSource: "bitcoin-core-rpc",
+            authoritative: true,
+            error: previouslyConfirmed
+              ? "Previously confirmed transaction missing on Bitcoin Core node (possible reorg)"
+              : rpcMsg || "Transaction not found on Bitcoin Core node",
+          };
+        }
+        return rpcUnverified(
+          `Bitcoin Core RPC error (${rpcCode ?? "unknown"}): ${rpcMsg || "verification failed"}`,
+        );
+      }
+      const txResult = rpcJson?.result;
+      if (
+        !txResult ||
+        typeof txResult.txid !== "string" ||
+        txResult.txid.toLowerCase() !== normTxId
+      ) {
         return {
           ok: false,
           found: false,
           txid: normTxId,
-          state: previouslyConfirmed ? SETTLEMENT_STATES.REORGED : SETTLEMENT_STATES.INVALID,
+          state: SETTLEMENT_STATES.INVALID,
           verificationSource: "bitcoin-core-rpc",
           authoritative: true,
-          error: rpcJson.error.message || "Transaction not found on Bitcoin Core node",
+          error: "Bitcoin Core RPC returned mismatched or missing transaction ID",
         };
       }
-      const txResult = rpcJson?.result;
       const vout = Array.isArray(txResult?.vout) ? txResult.vout : [];
       let paidSats = 0;
       for (const output of vout) {
@@ -1387,10 +1478,13 @@ export async function verifyTxOnMempool(
           outAddr.toLowerCase() === addrCheck.address &&
           typeof valBtc === "number" &&
           Number.isFinite(valBtc) &&
-          valBtc > 0
+          valBtc > 0 &&
+          valBtc <= 21_000_000
         ) {
           const outSats = Math.round(valBtc * SATS_PER_BTC);
-          if (outSats > 0 && outSats <= MAX_BTC_SATS) paidSats += outSats;
+          if (Number.isSafeInteger(outSats) && outSats > 0 && outSats <= MAX_BTC_SATS) {
+            paidSats += outSats;
+          }
         }
       }
       const confirmations =
@@ -1425,13 +1519,7 @@ export async function verifyTxOnMempool(
         blockHeight: null,
       };
     } catch {
-      return {
-        ok: false,
-        state: SETTLEMENT_STATES.INVALID,
-        verificationSource: "bitcoin-core-rpc",
-        authoritative: true,
-        error: "Could not reach configured Bitcoin Core RPC node",
-      };
+      return rpcUnverified("Could not reach configured Bitcoin Core RPC node");
     }
   }
 
@@ -1459,10 +1547,29 @@ export async function verifyTxOnMempool(
       };
     }
     if (!txRes.ok) {
-      return { ok: false, error: `Mempool verification failed (HTTP ${txRes.status})` };
+      return {
+        ok: false,
+        found: null,
+        txid: normTxId,
+        state: SETTLEMENT_STATES.UNVERIFIED,
+        verificationSource: "mempool.space (provider-reported)",
+        authoritative: false,
+        error: `Mempool verification failed (HTTP ${txRes.status})`,
+      };
     }
 
     const txData = await txRes.json();
+    if (typeof txData?.txid === "string" && txData.txid.toLowerCase() !== normTxId) {
+      return {
+        ok: false,
+        found: false,
+        txid: normTxId,
+        state: SETTLEMENT_STATES.INVALID,
+        verificationSource: "mempool.space (provider-reported)",
+        authoritative: false,
+        error: "Mempool API returned mismatched transaction ID",
+      };
+    }
     const vout = Array.isArray(txData?.vout) ? txData.vout : [];
     let paidSats = 0;
     for (const output of vout) {
@@ -1526,7 +1633,11 @@ export async function verifyTxOnMempool(
   } catch {
     return {
       ok: false,
-      state: SETTLEMENT_STATES.INVALID,
+      found: null,
+      txid: normTxId,
+      state: SETTLEMENT_STATES.UNVERIFIED,
+      verificationSource: "mempool.space (provider-reported)",
+      authoritative: false,
       error: "Could not reach Bitcoin mempool verification service",
     };
   }
