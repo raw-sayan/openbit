@@ -64,6 +64,16 @@ openbit setup
 sha256sum -c apk/SHA256SUMS.txt
 ```
 
+### App Screenshots
+
+| Dialer Keypad | Room & Tor Settings | Passcode Gate | Encrypted Ledger |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/01-dialer.png" width="210" alt="Dialer Keypad" /> | <img src="docs/screenshots/02-options-tor.png" width="210" alt="Room and Tor Settings" /> | <img src="docs/screenshots/03-passcode-gate.png" width="210" alt="Passcode Gate" /> | <img src="docs/screenshots/04-chat-ledger.png" width="210" alt="Encrypted Ledger" /> |
+
+| Bitcoin /pay Sheet | NWC 1-Click Wallet | Payment QR |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/05-pay-sheet.png" width="210" alt="Bitcoin Pay Sheet" /> | <img src="docs/screenshots/06-wallet-nwc.png" width="210" alt="NWC Wallet" /> | <img src="docs/screenshots/07-payment-qr.png" width="210" alt="Payment QR" /> |
+
 ### Build Android APK from Source
 
 ```sh
