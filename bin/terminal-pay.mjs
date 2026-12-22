@@ -1308,7 +1308,7 @@ export function parseTerminalCryptoCommand(rawLine, state) {
   if (head === "/verifytx") {
     const tokens = rest.split(/\s+/).filter(Boolean);
     if (tokens.length === 1 && isValidTxId(tokens[0])) {
-      return { type: "verifytx", height: null, txid: tokens[0].toLowerCase(), blockHash: "" };
+      return { type: "verifytx", height: null, txid: tokens[0].toLowerCase() };
     }
     if (tokens.length === 2) {
       if (isValidTxId(tokens[0]) && isValidTxId(tokens[1])) {
@@ -1333,7 +1333,6 @@ export function parseTerminalCryptoCommand(rawLine, state) {
         type: "verifytx",
         height: Number(hStr),
         txid: tokens[1].toLowerCase(),
-        blockHash: "",
       };
     }
     if (tokens.length === 3) {
