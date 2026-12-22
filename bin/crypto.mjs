@@ -512,8 +512,8 @@ export function epochAad(bundle) {
 
 /**
  * Legacy PSK epoch key rotation.
- * NOTE: Does NOT provide MLS RFC 9420 TreeKEM post-compromise or true per-message
- * forward secrecy against passive observers who hold the prior epoch key.
+ * NOTE: Does NOT provide MLS RFC 9420 TreeKEM post-compromise security
+ * against passive observers who hold the prior epoch key.
  */
 export async function ratchetBundle(bundle, nextEpoch, seed) {
   if (!Number.isInteger(nextEpoch) || nextEpoch <= bundle.epoch || nextEpoch - bundle.epoch > 64) {

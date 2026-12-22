@@ -255,7 +255,7 @@ test("fixed-bucket ciphertext padding and unlinkable per-block p_alias preserve 
   assert.equal(new Set(aliases).size, 20);
 });
 
-test("forward-secrecy epoch ratcheting isolates keys across epochs and rejects large jumps", async () => {
+test("epoch-key rotation isolates keys across epochs and rejects large jumps", async () => {
   const e0Bundle = await deriveRoomBundle("amber beacon cipher drift");
   const e1Bundle = await ratchetBundle(e0Bundle, 1, "deadbeef01020304");
   assert.equal(e1Bundle.epoch, 1);

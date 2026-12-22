@@ -417,8 +417,8 @@ object CryptoEngine {
 
   /**
    * Legacy PSK epoch key rotation.
-   * NOTE: Does NOT provide MLS RFC 9420 TreeKEM post-compromise or true per-message
-   * forward secrecy against observers who held the prior epoch key.
+   * NOTE: Does NOT provide MLS RFC 9420 TreeKEM post-compromise security
+   * against observers who held the prior epoch key.
    */
   fun ratchetBundle(bundle: RoomBundle, nextEpoch: Int, seed: String): RoomBundle {
     require(nextEpoch > bundle.epoch && nextEpoch - bundle.epoch <= 64) {
