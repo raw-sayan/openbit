@@ -6,10 +6,13 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createHash, randomBytes } from "node:crypto";
+import * as nodeCrypto from "node:crypto";
+import { promisify } from "node:util";
+import { argon2idAsync as nobleArgon2idAsync } from "@noble/hashes/argon2.js";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { bech32 } from "@scure/base";
 import {
+  ARGON2_V4_PARAMS,
   DIAL_WORDS,
   MAX_TTL_SEC,
   canonicalEnvelopeV3,
@@ -17,6 +20,7 @@ import {
   computeGateId,
   createIdentity,
   decryptLocalSecret,
+  deriveArgon2id,
   deriveRoomBundle,
   dialCodeToPhrase,
   encryptLocalSecret,
@@ -93,6 +97,8 @@ import {
   validateRelayEndpointUrl,
 } from "../bin/transport.mjs";
 import { createBlindRelay } from "../relay/server.mjs";
+
+const { createHash, randomBytes } = nodeCrypto;
 
 async function withIsolatedCliEnv(fn) {
   const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-test-cfg-"));
@@ -2728,4 +2734,34 @@ test("openbit setup treats N/auto as automatic relay and ignores invalid saved c
     assert.equal(saved.relayUrl, "");
     assert.equal(saved.preferTor, false);
   });
+});
+
+test("Node 22/24 compatibility: deriveArgon2id matches @noble/hashes and native node:crypto.argon2", async () => {
+  const pw = "openbit-argon2-parity-passcode";
+  const saltHex = "0102030405060708090a0b0c0d0e0f10";
+  const saltBytes = Buffer.from(saltHex, "hex");
+  const expectedHex = "4da167136d471e9f587d8de806b5d6c2e4ab328ad14e1dc57402c74698a260bf";
+
+  const derived = await deriveArgon2id(pw, saltHex, ARGON2_V4_PARAMS);
+  const nobleOut = await nobleArgon2idAsync(Buffer.from(pw, "utf8"), saltBytes, {
+    m: ARGON2_V4_PARAMS.m,
+    t: ARGON2_V4_PARAMS.t,
+    p: ARGON2_V4_PARAMS.p,
+    dkLen: ARGON2_V4_PARAMS.dkLen,
+  });
+  assert.deepEqual(Buffer.from(derived), Buffer.from(nobleOut));
+  assert.equal(Buffer.from(derived).toString("hex"), expectedHex);
+
+  if (typeof nodeCrypto.argon2 === "function") {
+    const argon2Async = promisify(nodeCrypto.argon2);
+    const nativeOut = await argon2Async("argon2id", {
+      message: Buffer.from(pw, "utf8"),
+      nonce: saltBytes,
+      memory: ARGON2_V4_PARAMS.m,
+      passes: ARGON2_V4_PARAMS.t,
+      parallelism: ARGON2_V4_PARAMS.p,
+      tagLength: ARGON2_V4_PARAMS.dkLen,
+    });
+    assert.deepEqual(Buffer.from(nativeOut), Buffer.from(nobleOut));
+  }
 });

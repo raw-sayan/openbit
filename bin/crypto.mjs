@@ -3,14 +3,16 @@
  * Wire-compatible with openbit-android (CryptoEngine.kt).
  */
 
-import { argon2 as nativeArgon2, createHash, webcrypto } from "node:crypto";
+import * as nodeCrypto from "node:crypto";
 import { promisify } from "node:util";
 import { argon2idAsync as nobleArgon2idAsync } from "@noble/hashes/argon2.js";
 
+const { createHash, webcrypto } = nodeCrypto;
 const subtle = webcrypto.subtle;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-const nativeArgon2Async = typeof nativeArgon2 === "function" ? promisify(nativeArgon2) : null;
+const nativeArgon2Async =
+  typeof nodeCrypto.argon2 === "function" ? promisify(nodeCrypto.argon2) : null;
 
 export const MIN_TTL_SEC = 1;
 export const MAX_TTL_SEC = 86_400;
