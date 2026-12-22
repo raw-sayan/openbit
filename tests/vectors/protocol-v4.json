@@ -36,7 +36,8 @@
     "epoch": 2,
     "roomFp": "f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed",
     "canonicalJson": "[3,\"pay\",\"kazo42\",\"6c60097fb4951490cc05b23cf55986ca5b147b62d74c3ef907181c767ddf2fea\",\"seqv3_vector_01\",\"25000 sats\",{\"a\":{\"b\":2,\"c\":3},\"z\":1},300,2,\"f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed\"]",
-    "sigB64": "SDt5C0Glm04P6bk3NDPAogKoWZ+ENoTk/4pc7Te83ypqWwfdtjz/qWIYaUrrMR7vgcPJVrzbk1FHF9hMB+enYw=="
+    "sigB64": "SDt5C0Glm04P6bk3NDPAogKoWZ+ENoTk/4pc7Te83ypqWwfdtjz/qWIYaUrrMR7vgcPJVrzbk1FHF9hMB+enYw==",
+    "safetyNumber": "6950-5634-1228"
   },
   "paddingBuckets": [
     {

@@ -109,6 +109,7 @@ object BtcEngine {
     SlashCommandSpec("/location", "[--exact] [note]", "Encrypted location drop", "security"),
     SlashCommandSpec("/paniccall", "[--geo] [msg]", "Emergency beacon to the room", "security"),
     SlashCommandSpec("/verify", "", "Audit chain, PoW & ECDSA signatures", "security"),
+    SlashCommandSpec("/verifypeer", "[#N|@alias] [confirm]", "Verify peer key safety number out-of-band", "security"),
     SlashCommandSpec("/ttl", "[5s..24h|off]", "Set default message auto-burn TTL (300s)", "security"),
     SlashCommandSpec("/rekey", "[auto <N|off>]", "Rotate legacy PSK epoch key", "security"),
     SlashCommandSpec("/nick", "<alias>", "Rotate ephemeral handle", "local"),
@@ -904,7 +905,7 @@ object BtcEngine {
         )
       }
 
-      "/verify", "/rekey", "/ttl", "/lock", "/nuke", "/nick", "/who", "/clear", "/help" ->
+      "/verify", "/verifypeer", "/rekey", "/ttl", "/lock", "/nuke", "/nick", "/who", "/clear", "/help" ->
         ParsedCommand.Local(head, rest)
 
       else -> ParsedCommand.Error("unknown command $head — try /help")

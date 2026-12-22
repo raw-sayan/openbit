@@ -603,6 +603,7 @@ export function createTerminalLedgerState() {
   return {
     aliasOwner: new Map(),
     peers: new Map(),
+    verifiedPeers: new Set(),
     wallets: new Map(),
     payBlocks: new Map(),
     payOrder: [],
@@ -611,6 +612,96 @@ export function createTerminalLedgerState() {
     usedTxIds: new Set(),
     txIdFirstClaim: new Map(),
     conflictHeights: new Set(),
+  };
+}
+
+export function computePeerSafetyNumber(pubFp) {
+  const norm = String(pubFp ?? "")
+    .trim()
+    .toLowerCase();
+  if (!norm) return "";
+  const digest = createHash("sha256").update(`openbit:safety:v1|${norm}`).digest();
+  const a = ((digest[0] << 16) | (digest[1] << 8) | digest[2]) % 10000;
+  const b = ((digest[3] << 16) | (digest[4] << 8) | digest[5]) % 10000;
+  const c = ((digest[6] << 16) | (digest[7] << 8) | digest[8]) % 10000;
+  return [a, b, c].map((n) => String(n).padStart(4, "0")).join("-");
+}
+
+export function isPeerVerified(state, pubFp) {
+  if (!state?.verifiedPeers || !(state.verifiedPeers instanceof Set)) return false;
+  const norm = String(pubFp ?? "")
+    .trim()
+    .toLowerCase();
+  if (!norm) return false;
+  return state.verifiedPeers.has(norm);
+}
+
+export function verifyPeerFingerprint(state, pubFp) {
+  const norm = String(pubFp ?? "")
+    .trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(norm)) {
+    return { ok: false, error: "Invalid 256-bit peer fingerprint (expected 64 hex chars)" };
+  }
+  if (!state.verifiedPeers) state.verifiedPeers = new Set();
+  state.verifiedPeers.add(norm);
+  return {
+    ok: true,
+    pubFp: norm,
+    safetyNumber: computePeerSafetyNumber(norm),
+  };
+}
+
+export function getBlockTargetKeyStatus(state, block, myPubFp = "") {
+  if (!block) {
+    return { required: false, verified: true, pubFp: null, alias: null, safetyNumber: null };
+  }
+  const selfFp = String(myPubFp ?? "")
+    .trim()
+    .toLowerCase();
+  let targetFp =
+    typeof block.meta?.toPubFp === "string" ? block.meta.toPubFp.trim().toLowerCase() : "";
+  let targetAlias =
+    typeof block.meta?.to === "string" && block.meta.to.startsWith("@")
+      ? block.meta.to.slice(1)
+      : null;
+
+  if (!targetFp && targetAlias && state) {
+    const matched =
+      resolveWalletForAlias(state, `@${targetAlias}`) ??
+      resolvePeerByAlias(state, `@${targetAlias}`);
+    if (matched?.pubFp) targetFp = matched.pubFp.toLowerCase();
+  }
+  if (!targetFp) {
+    const blockFp = typeof block.pubFp === "string" ? block.pubFp.trim().toLowerCase() : "";
+    if (
+      blockFp &&
+      blockFp !== selfFp &&
+      (block.kind === "split" || block.kind === "pay" || block.kind === "wallet")
+    ) {
+      targetFp = blockFp;
+      targetAlias = targetAlias || block.alias || null;
+    }
+  }
+  if (!targetFp || (selfFp && targetFp === selfFp)) {
+    return {
+      required: false,
+      verified: true,
+      pubFp: targetFp || null,
+      alias: targetAlias,
+      safetyNumber: targetFp ? computePeerSafetyNumber(targetFp) : null,
+    };
+  }
+  if (!targetAlias && state?.peers) {
+    const peer = state.peers.get(targetFp);
+    if (peer?.alias) targetAlias = peer.alias;
+  }
+  return {
+    required: true,
+    verified: isPeerVerified(state, targetFp),
+    pubFp: targetFp,
+    alias: targetAlias,
+    safetyNumber: computePeerSafetyNumber(targetFp),
   };
 }
 
@@ -763,8 +854,12 @@ export function getBlockExpectedSats(state, block) {
   return rawSats;
 }
 
-export function getBlockWalletUri(state, block) {
+export function getBlockWalletUri(state, block, opts = {}) {
   if (!block || block.keyCompromised) return null;
+  if (opts?.requireVerified && !opts?.allowUnverified) {
+    const keyStatus = getBlockTargetKeyStatus(state, block, opts.myPubFp ?? "");
+    if (keyStatus.required && !keyStatus.verified) return null;
+  }
   const sats = getBlockExpectedSats(state, block);
   if (sats === null) return null;
   const rail = block.meta?.rail === "lightning" ? "lightning" : "onchain";

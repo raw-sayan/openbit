@@ -467,6 +467,11 @@ class CryptoParityTest {
       assertEquals(paddedLen, CryptoEngine.padPlaintext(ByteArray(inputLen)).size)
     }
 
+    assertEquals(
+      env["safetyNumber"]!!.jsonPrimitive.content,
+      ChainEngine.computePeerSafetyNumber(env["pubFp"]!!.jsonPrimitive.content),
+    )
+
     // 4. BOLT-11 parse results
     val bolt = doc["bolt11"]!!.jsonObject
     val validVec = bolt["valid"]!!.jsonObject
@@ -579,5 +584,76 @@ class CryptoParityTest {
     for ((obj, rfp) in cases) {
       assertFalse(CryptoEngine.verifyPayloadEnvelope(obj, rfp).valid)
     }
+  }
+
+  @Test
+  fun peerKeyVerificationBlocksUnverifiedPayUntilConfirmed() {
+    val alice = CryptoEngine.createIdentity()
+    val attacker = CryptoEngine.createIdentity()
+    val addr = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+    val wBlock = io.openbit.state.DecodedBlock(
+      id = "w1",
+      height = 1L,
+      alias = "bob",
+      pubFp = attacker.pubFp,
+      kind = "wallet",
+      text = addr,
+      meta = buildJsonObject {
+        put("address", JsonPrimitive(addr))
+        put("type", JsonPrimitive("P2WPKH"))
+      },
+      hash = "h1",
+      prevHash = "g0",
+      nonce = 1L,
+      createdAt = "2026-01-01T00:00:00Z",
+      mine = false,
+      sigValid = true,
+    )
+    val payBlock = io.openbit.state.DecodedBlock(
+      id = "p1",
+      height = 2L,
+      alias = "alice",
+      pubFp = alice.pubFp,
+      kind = "pay",
+      text = "15,000 sats -> @bob",
+      meta = buildJsonObject {
+        put("sats", JsonPrimitive(15000L))
+        put("rail", JsonPrimitive("onchain"))
+        put("to", JsonPrimitive("@bob"))
+        put("toPubFp", JsonPrimitive(attacker.pubFp))
+        put("address", JsonPrimitive(addr))
+      },
+      hash = "h2",
+      prevHash = "h1",
+      nonce = 1L,
+      createdAt = "2026-01-01T00:00:01Z",
+      mine = true,
+      sigValid = true,
+    )
+
+    val unverifiedState = ChainEngine.foldBlocks(
+      listOf(wBlock, payBlock),
+      myPubFp = alice.pubFp,
+      myAlias = "alice",
+      verifiedPeers = emptySet(),
+    )
+    val statusBefore = ChainEngine.getTargetKeyStatus(unverifiedState, payBlock, alice.pubFp)
+    assertTrue(statusBefore.required)
+    assertFalse(statusBefore.verified)
+    assertEquals(ChainEngine.computePeerSafetyNumber(attacker.pubFp), statusBefore.safetyNumber)
+    assertNull(ChainEngine.getBlockWalletUri(unverifiedState, payBlock, requireVerified = true, myPubFp = alice.pubFp))
+
+    val verifiedState = ChainEngine.foldBlocks(
+      listOf(wBlock, payBlock),
+      myPubFp = alice.pubFp,
+      myAlias = "alice",
+      verifiedPeers = setOf(attacker.pubFp),
+    )
+    val statusAfter = ChainEngine.getTargetKeyStatus(verifiedState, payBlock, alice.pubFp)
+    assertTrue(statusAfter.verified)
+    assertEquals(
+      "bitcoin:$addr?amount=0.00015",
+      ChainEngine.getBlockWalletUri(verifiedState, payBlock, requireVerified = true, myPubFp = alice.pubFp),
+    )
   }
 }

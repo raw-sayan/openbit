@@ -68,6 +68,7 @@ import {
   applyBlockToLedgerState,
   buildBip21Uri,
   buildLightningUri,
+  computePeerSafetyNumber,
   createSplitSnapshot,
   createTerminalLedgerState,
   fetchBtcPriceUsd,
@@ -76,17 +77,21 @@ import {
   formatFiatEstimate,
   formatSats,
   getBlockExpectedSats,
+  getBlockTargetKeyStatus,
   getBlockWalletUri,
   hasAliasConflict,
+  isPeerVerified,
   parseInteractiveAmount,
   parseLightningInvoice,
   parseTerminalCryptoCommand,
   recordLocalSettlementVerification,
+  resolvePeerByAlias,
   resolveTargetAddressForBlock,
   satsToBtc,
   shortBtcAddress,
   validateBtcAddress,
   validateLightningBlockAmount,
+  verifyPeerFingerprint,
   verifyTxOnMempool,
 } from "./terminal-pay.mjs";
 
@@ -480,6 +485,7 @@ async function startTerminalChat(
     explicitTor = false,
     allowDirect = false,
     allowLegacyV2 = false,
+    allowUnverifiedPay = false,
     showInvalid = false,
     defaultTtl = DEFAULT_MESSAGE_TTL_SEC,
     autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL,
@@ -888,6 +894,12 @@ async function startTerminalChat(
     pubFp: identity.pubFp,
     at: new Date().toISOString(),
   });
+  ledgerState.verifiedPeers.add(identity.pubFp.toLowerCase());
+  if (identity.durable) {
+    for (const savedFp of loadDurableVerifiedPeers()) {
+      ledgerState.verifiedPeers.add(savedFp);
+    }
+  }
   let btcUsd = null;
   let btcPricePromise = null;
   let nwcConfig = null;
@@ -1213,8 +1225,13 @@ async function startTerminalChat(
               `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.alert}${sender}${C.reset}${tag}${warn} ${C.cyan}[wallet]${C.reset}: ${C.alert}⚠ forged or invalid /wallet address blocked${C.reset}`,
             );
           } else {
+            const safety = computePeerSafetyNumber(payload.pubFp);
+            const verified = stateRes.mine || isPeerVerified(ledgerState, payload.pubFp);
+            const trustNote = verified
+              ? `${C.green}✓ key verified${C.reset} ${C.dim}(safety ${safety})${C.reset}`
+              : `${C.alert}⚠ UNVERIFIED KEY · safety ${safety}${C.reset} ${C.dim}(/verifypeer)${C.reset}`;
             logLine(
-              `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.green}${sender}${C.reset}${tag} ${C.cyan}[wallet]${C.reset}: ${C.btcOrange}₿${C.reset} ${formatAddressEdgesAnsi(stateRes.addrCheck.address, C)} ${C.dim}(${stateRes.addrCheck.type})${C.reset}`,
+              `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.green}${sender}${C.reset}${tag} ${C.cyan}[wallet]${C.reset}: ${C.btcOrange}₿${C.reset} ${formatAddressEdgesAnsi(stateRes.addrCheck.address, C)} ${C.dim}(${stateRes.addrCheck.type})${C.reset} · ${trustNote}`,
             );
           }
           continue;
@@ -1250,11 +1267,16 @@ async function startTerminalChat(
           const toLabel = sanitizeTerminalText(payload.meta?.to ?? "room", { maxLen: 64 });
           const fiat = formatFiatEstimate(sats, btcUsd);
           const resolved = resolveTargetAddressForBlock(ledgerState, decodedBlock);
+          const keyStatus = getBlockTargetKeyStatus(ledgerState, decodedBlock, identity.pubFp);
+          const unverifiedWarn =
+            keyStatus.required && !keyStatus.verified
+              ? `\n   ${C.alert}⚠ UNVERIFIED KEY${keyStatus.alias ? ` (@${sanitizeTerminalText(keyStatus.alias)})` : ""} · safety ${keyStatus.safetyNumber} — verify out-of-band via /verifypeer before paying${C.reset}`
+              : "";
 
           if (kind === "split") {
             const perPerson = getBlockExpectedSats(ledgerState, decodedBlock) ?? sats;
             logLine(
-              `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.amber}${sender}${C.reset}${tag} ${C.cyan}[split]${C.reset}: ${C.btcOrange}₿${C.reset} ${C.bold}${formatSats(sats)}${C.reset} ${C.btcOrange}(${formatBtc(sats)})${C.reset} · ${C.green}~${formatSats(perPerson)} / ea${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""} · ${cleanText}`,
+              `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.amber}${sender}${C.reset}${tag} ${C.cyan}[split]${C.reset}: ${C.btcOrange}₿${C.reset} ${C.bold}${formatSats(sats)}${C.reset} ${C.btcOrange}(${formatBtc(sats)})${C.reset} · ${C.green}~${formatSats(perPerson)} / ea${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""} · ${cleanText}${unverifiedWarn}`,
             );
             if (resolved.address) {
               logLine(
@@ -1271,7 +1293,7 @@ async function startTerminalChat(
             }
           } else {
             logLine(
-              `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.amber}${sender}${C.reset}${tag} ${C.cyan}[${rail === "lightning" ? "lightning" : "pay"}]${C.reset}: ${C.btcOrange}₿${C.reset} ${C.bold}${formatSats(sats)}${C.reset} ${C.btcOrange}(${formatBtc(sats)})${C.reset} → ${C.bold}${toLabel}${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""}${note ? ` ${C.dim}· ${note}${C.reset}` : ""}`,
+              `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.amber}${sender}${C.reset}${tag} ${C.cyan}[${rail === "lightning" ? "lightning" : "pay"}]${C.reset}: ${C.btcOrange}₿${C.reset} ${C.bold}${formatSats(sats)}${C.reset} ${C.btcOrange}(${formatBtc(sats)})${C.reset} → ${C.bold}${toLabel}${C.reset}${fiat ? ` ${C.dim}${fiat}${C.reset}` : ""}${note ? ` ${C.dim}· ${note}${C.reset}` : ""}${unverifiedWarn}`,
             );
             if (rail === "lightning" && invoice) {
               const lnCheck = validateLightningBlockAmount(decodedBlock);
@@ -1933,14 +1955,29 @@ async function startTerminalChat(
             const idx = Number(t) - 1;
             if (idx >= 0 && idx < otherPeers.length) {
               const peer = otherPeers[idx];
+              if (!isPeerVerified(ledgerState, peer.pubFp)) {
+                const safety = computePeerSafetyNumber(peer.pubFp);
+                if (!allowUnverifiedPay) {
+                  console.log(
+                    `  ${C.alert}⚠ UNVERIFIED KEY for @${peer.alias} · safety ${safety}. Blocked payment to unverified key — verify via /verifypeer first (or pass --allow-unverified-pay).${C.reset}`,
+                  );
+                  continue;
+                }
+                console.log(
+                  `  ${C.alert}⚠ WARNING: @${peer.alias} has an UNVERIFIED KEY (safety ${safety}) — override active (--allow-unverified-pay).${C.reset}`,
+                );
+              }
               toAlias = peer.alias;
               toPubFp = peer.pubFp;
               const pw = ledgerState.wallets.get(peer.pubFp);
               if (pw) {
                 address = pw.address;
                 addressType = pw.type;
+                const badge = isPeerVerified(ledgerState, peer.pubFp)
+                  ? `${C.green}✓ Verified key for @${peer.alias}${C.reset}`
+                  : `${C.amber}Selected @${peer.alias}${C.reset}`;
                 console.log(
-                  `  ${C.green}✓ Selected @${peer.alias} #${peer.pubFp.slice(0, 4)}:${C.reset} ${formatAddressEdgesAnsi(pw.address, C)}`,
+                  `  ${badge} #${peer.pubFp.slice(0, 4)}:${C.reset} ${formatAddressEdgesAnsi(pw.address, C)}`,
                 );
               } else {
                 console.log(
@@ -1968,13 +2005,27 @@ async function startTerminalChat(
             }
             toAlias = matching[0]?.alias ?? name;
             toPubFp = matching[0]?.pubFp;
+            if (toPubFp && !isPeerVerified(ledgerState, toPubFp)) {
+              const safety = computePeerSafetyNumber(toPubFp);
+              if (!allowUnverifiedPay) {
+                console.log(
+                  `  ${C.alert}⚠ UNVERIFIED KEY for @${toAlias} · safety ${safety}. Blocked payment to unverified key — verify via /verifypeer first (or pass --allow-unverified-pay).${C.reset}`,
+                );
+                continue;
+              }
+              console.log(
+                `  ${C.alert}⚠ WARNING: @${toAlias} has an UNVERIFIED KEY (safety ${safety}) — override active (--allow-unverified-pay).${C.reset}`,
+              );
+            }
             const pw = toPubFp ? ledgerState.wallets.get(toPubFp) : undefined;
             if (pw) {
               address = pw.address;
               addressType = pw.type;
-              console.log(
-                `  ${C.green}✓ Verified @${toAlias} wallet:${C.reset} ${formatAddressEdgesAnsi(pw.address, C)}`,
-              );
+              const badge =
+                toPubFp && isPeerVerified(ledgerState, toPubFp)
+                  ? `${C.green}✓ Verified key for @${toAlias} wallet:${C.reset}`
+                  : `${C.amber}⚠ Unverified @${toAlias} wallet:${C.reset}`;
+              console.log(`  ${badge} ${formatAddressEdgesAnsi(pw.address, C)}`);
             }
             break;
           }
@@ -2236,6 +2287,11 @@ async function startTerminalChat(
         /* ignore */
       }
       try {
+        clearDurableVerifiedPeers();
+      } catch {
+        /* ignore */
+      }
+      try {
         if (fs.existsSync(CLI_CONFIG_FILE)) fs.unlinkSync(CLI_CONFIG_FILE);
       } catch {
         /* ignore */
@@ -2345,13 +2401,89 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
   ${C.bold}/vibe${C.reset} <status>               Set your status
   ${C.bold}/nick${C.reset} <name>                 Change your display name
   ${C.bold}/who${C.reset}                         List active peers & signed wallets
+  ${C.bold}/verifypeer${C.reset} [#N|@alias]      Verify peer key safety number out-of-band
   ${C.bold}/verify${C.reset}                      Check message chain integrity
   ${C.bold}/clear${C.reset}  ${C.bold}/lock${C.reset}  ${C.bold}/nuke${C.reset}  ${C.bold}/quit${C.reset}  Wipe scrollback / lock / nuke vault / exit`);
       return;
     }
     if (text === "/whoami") {
       logLine(
-        `${C.green}Identity:${C.reset} @${sanitizeTerminalText(alias)} · ${identity.durable ? "durable" : "ephemeral session"}\n  ${C.dim}256-bit pubFp:${C.reset} ${identity.pubFp}`,
+        `${C.green}Identity:${C.reset} @${sanitizeTerminalText(alias)} · ${identity.durable ? "durable" : "ephemeral session"}\n  ${C.dim}256-bit pubFp:${C.reset} ${identity.pubFp}\n  ${C.dim}Safety number:${C.reset} ${computePeerSafetyNumber(identity.pubFp)}`,
+      );
+      return;
+    }
+    if (text === "/verifypeer" || text.startsWith("/verifypeer ")) {
+      const rest = text.slice(11).trim();
+      const otherPeers = Array.from(ledgerState.peers.values())
+        .filter((p) => p.pubFp !== identity.pubFp)
+        .sort((a, b) => a.pubFp.localeCompare(b.pubFp));
+      if (!rest) {
+        if (otherPeers.length === 0) {
+          logLine(`${C.dim}No other peers observed yet in this room.${C.reset}`);
+          return;
+        }
+        const lines = otherPeers.map((p, idx) => {
+          const safety = computePeerSafetyNumber(p.pubFp);
+          const verified = isPeerVerified(ledgerState, p.pubFp);
+          const status = verified
+            ? `${C.green}✓ VERIFIED${C.reset}`
+            : `${C.alert}⚠ UNVERIFIED${C.reset}`;
+          return `  [#${idx + 1}] @${sanitizeTerminalText(p.alias)} ${C.dim}#${p.pubFp.slice(0, 8)}${C.reset} · safety ${C.bold}${safety}${C.reset} · ${status}`;
+        });
+        logLine(
+          `${C.green}Peer Safety Numbers (${otherPeers.length}):${C.reset}\n${lines.join("\n")}\n${C.dim}Compare out-of-band, then run /verifypeer <#N|@alias> confirm${C.reset}`,
+        );
+        return;
+      }
+      const tokens = rest.split(/\s+/).filter(Boolean);
+      const confirm =
+        tokens.length >= 2 &&
+        ["confirm", "yes", "verify"].includes(tokens[tokens.length - 1].toLowerCase());
+      const selector = confirm ? tokens.slice(0, -1).join(" ").trim() : rest;
+      let targetPeer = null;
+      if (/^#?\d+$/.test(selector)) {
+        const idx = Number(selector.replace(/^#/, "")) - 1;
+        if (idx >= 0 && idx < otherPeers.length) targetPeer = otherPeers[idx];
+      } else if (/^[0-9a-f]{64}$/i.test(selector)) {
+        targetPeer = otherPeers.find((p) => p.pubFp.toLowerCase() === selector.toLowerCase()) ?? {
+          alias: "peer",
+          pubFp: selector.toLowerCase(),
+        };
+      } else if (selector.startsWith("@") || selector.length > 0) {
+        const name = selector.replace(/^@/, "").toLowerCase();
+        const matches = otherPeers.filter((p) => p.alias.toLowerCase() === name);
+        if (matches.length > 1) {
+          logLine(
+            `${C.alert}✗ Multiple keys use @${sanitizeTerminalText(name)} — select by #N or full 64-hex pubFp.${C.reset}`,
+          );
+          return;
+        }
+        targetPeer = matches[0] ?? null;
+      }
+      if (!targetPeer) {
+        logLine(`${C.alert}✗ Peer not found. Run /verifypeer to list peer #s.${C.reset}`);
+        return;
+      }
+      const safety = computePeerSafetyNumber(targetPeer.pubFp);
+      if (!confirm) {
+        logLine(
+          `${C.amber}Out-of-band verification for @${sanitizeTerminalText(targetPeer.alias)}:${C.reset}\n  ${C.dim}Safety number:${C.reset} ${C.bold}${safety}${C.reset}\n  ${C.dim}256-bit pubFp:${C.reset} ${targetPeer.pubFp}\n${C.dim}Run /verifypeer ${selector} confirm once verified out-of-band.${C.reset}`,
+        );
+        return;
+      }
+      const vr = verifyPeerFingerprint(ledgerState, targetPeer.pubFp);
+      if (!vr.ok) {
+        logLine(`${C.alert}✗ ${vr.error}${C.reset}`);
+        return;
+      }
+      let persistNote =
+        "session-only (ephemeral keys rotate every restart; use --durable-id for persistent trust)";
+      if (identity.durable) {
+        saveDurableVerifiedPeers(ledgerState.verifiedPeers);
+        persistNote = "persisted to ~/.openbit/verified_peers.json (--durable-id)";
+      }
+      logLine(
+        `${C.green}✓ Verified @${sanitizeTerminalText(targetPeer.alias)} · safety ${vr.safetyNumber}${C.reset} ${C.dim}(${persistNote})${C.reset}`,
       );
       return;
     }
@@ -2359,11 +2491,18 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
       const peerLines = Array.from(ledgerState.peers.values()).map((p) => {
         const w = ledgerState.wallets.get(p.pubFp);
         const me = p.pubFp === identity.pubFp ? ` ${C.green}(you)${C.reset}` : "";
+        const safety = computePeerSafetyNumber(p.pubFp);
+        const trust =
+          p.pubFp === identity.pubFp
+            ? ""
+            : isPeerVerified(ledgerState, p.pubFp)
+              ? ` ${C.green}[verified]${C.reset}`
+              : ` ${C.alert}[unverified]${C.reset}`;
         const conflict = hasAliasConflict(ledgerState, p.alias)
           ? ` ${C.alert}[key mismatch]${C.reset}`
           : "";
         const wTxt = w ? ` · ${C.btcOrange}₿${C.reset} ${shortBtcAddress(w.address)}` : "";
-        return `  @${sanitizeTerminalText(p.alias)} ${C.dim}#${p.pubFp.slice(0, 8)}${C.reset}${me}${conflict}${C.dim}${wTxt}${C.reset}`;
+        return `  @${sanitizeTerminalText(p.alias)} ${C.dim}#${p.pubFp.slice(0, 8)} (${safety})${C.reset}${me}${trust}${conflict}${C.dim}${wTxt}${C.reset}`;
       });
       logLine(`${C.green}Peers (${peerLines.length}):${C.reset}\n${peerLines.join("\n")}`);
       return;
@@ -2428,6 +2567,28 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
         return;
       }
       if (cryptoCmd.type === "commit") {
+        if (cryptoCmd.kind === "pay" || cryptoCmd.kind === "split") {
+          const targetFp =
+            (typeof cryptoCmd.meta?.toPubFp === "string" ? cryptoCmd.meta.toPubFp : "") ||
+            resolvePeerByAlias(ledgerState, cryptoCmd.meta?.to)?.pubFp ||
+            "";
+          if (
+            targetFp &&
+            targetFp.toLowerCase() !== identity.pubFp.toLowerCase() &&
+            !isPeerVerified(ledgerState, targetFp)
+          ) {
+            const safety = computePeerSafetyNumber(targetFp);
+            if (!allowUnverifiedPay) {
+              logLine(
+                `${C.alert}⚠ UNVERIFIED KEY (safety ${safety}) — Blocked payment to unverified key. Verify peer first via /verifypeer (or pass --allow-unverified-pay).${C.reset}`,
+              );
+              return;
+            }
+            logLine(
+              `${C.alert}⚠ UNVERIFIED KEY override active (--allow-unverified-pay) · safety ${safety}${C.reset}`,
+            );
+          }
+        }
         await sendEnvelope(cryptoCmd.kind, cryptoCmd.text, cryptoCmd.meta);
         return;
       }
@@ -2506,6 +2667,18 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
           logLine(`${C.alert}⚠ Key mismatch / forged sig — NWC payment blocked.${C.reset}`);
           return;
         }
+        const nwcKeyStatus = getBlockTargetKeyStatus(ledgerState, block, identity.pubFp);
+        if (nwcKeyStatus.required && !nwcKeyStatus.verified) {
+          if (!allowUnverifiedPay) {
+            logLine(
+              `${C.alert}⚠ UNVERIFIED KEY (safety ${nwcKeyStatus.safetyNumber}) — Blocked payment to unverified key. Verify peer first via /verifypeer (or pass --allow-unverified-pay).${C.reset}`,
+            );
+            return;
+          }
+          logLine(
+            `${C.alert}⚠ UNVERIFIED KEY override active (--allow-unverified-pay) · safety ${nwcKeyStatus.safetyNumber}${C.reset}`,
+          );
+        }
         if (block.meta?.rail !== "lightning") {
           logLine(
             `${C.alert}Block #${block.height} is on-chain — use /open ${block.height} or /qr ${block.height}.${C.reset}`,
@@ -2582,7 +2755,23 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
           logLine(`${C.alert}⚠ Key mismatch / forged sig — blocked for safety.${C.reset}`);
           return;
         }
-        const uri = getBlockWalletUri(ledgerState, block);
+        const openKeyStatus = getBlockTargetKeyStatus(ledgerState, block, identity.pubFp);
+        if (openKeyStatus.required && !openKeyStatus.verified) {
+          if (!allowUnverifiedPay) {
+            logLine(
+              `${C.alert}⚠ UNVERIFIED KEY (safety ${openKeyStatus.safetyNumber}) — Blocked payment to unverified key. Verify peer first via /verifypeer (or pass --allow-unverified-pay).${C.reset}`,
+            );
+            return;
+          }
+          logLine(
+            `${C.alert}⚠ UNVERIFIED KEY override active (--allow-unverified-pay) · safety ${openKeyStatus.safetyNumber}${C.reset}`,
+          );
+        }
+        const uri = getBlockWalletUri(ledgerState, block, {
+          requireVerified: true,
+          myPubFp: identity.pubFp,
+          allowUnverified: allowUnverifiedPay,
+        });
         if (!uri) {
           logLine(`${C.dim}Waiting for recipient to sign a /wallet bc1 address first.${C.reset}`);
           return;
@@ -2608,7 +2797,23 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
           logLine(`${C.alert}⚠ Key mismatch / forged sig — QR blocked for safety.${C.reset}`);
           return;
         }
-        const uri = getBlockWalletUri(ledgerState, block);
+        const qrKeyStatus = getBlockTargetKeyStatus(ledgerState, block, identity.pubFp);
+        if (qrKeyStatus.required && !qrKeyStatus.verified) {
+          if (!allowUnverifiedPay) {
+            logLine(
+              `${C.alert}⚠ UNVERIFIED KEY (safety ${qrKeyStatus.safetyNumber}) — Blocked payment to unverified key. Verify peer first via /verifypeer (or pass --allow-unverified-pay).${C.reset}`,
+            );
+            return;
+          }
+          logLine(
+            `${C.alert}⚠ UNVERIFIED KEY override active (--allow-unverified-pay) · safety ${qrKeyStatus.safetyNumber}${C.reset}`,
+          );
+        }
+        const uri = getBlockWalletUri(ledgerState, block, {
+          requireVerified: true,
+          myPubFp: identity.pubFp,
+          allowUnverified: allowUnverifiedPay,
+        });
         if (!uri) {
           const resolved = resolveTargetAddressForBlock(ledgerState, block);
           logLine(
@@ -2860,6 +3065,41 @@ const CLI_CONFIG_DIR =
 const CLI_CONFIG_FILE = path.join(CLI_CONFIG_DIR, "config.json");
 const DURABLE_ID_FILE = path.join(CLI_CONFIG_DIR, "identity.enc");
 const DURABLE_ID_KEY_FILE = path.join(CLI_CONFIG_DIR, "identity.key");
+const DURABLE_VERIFIED_PEERS_FILE = path.join(CLI_CONFIG_DIR, "verified_peers.json");
+
+function loadDurableVerifiedPeers() {
+  try {
+    if (!fs.existsSync(DURABLE_VERIFIED_PEERS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(DURABLE_VERIFIED_PEERS_FILE, "utf8"));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((fp) =>
+        String(fp ?? "")
+          .trim()
+          .toLowerCase(),
+      )
+      .filter((fp) => /^[0-9a-f]{64}$/.test(fp));
+  } catch {
+    return [];
+  }
+}
+
+function saveDurableVerifiedPeers(set) {
+  fs.mkdirSync(CLI_CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const list = Array.from(set ?? []).filter((fp) => /^[0-9a-f]{64}$/.test(fp));
+  const tmp = `${DURABLE_VERIFIED_PEERS_FILE}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, DURABLE_VERIFIED_PEERS_FILE);
+  try {
+    fs.chmodSync(DURABLE_VERIFIED_PEERS_FILE, 0o600);
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearDurableVerifiedPeers() {
+  if (fs.existsSync(DURABLE_VERIFIED_PEERS_FILE)) fs.unlinkSync(DURABLE_VERIFIED_PEERS_FILE);
+}
 
 async function loadOrCreateDurableIdentity() {
   fs.mkdirSync(CLI_CONFIG_DIR, { recursive: true, mode: 0o700 });
@@ -3087,6 +3327,7 @@ ${C.bold}Quick start:${C.reset}
   let explicitTor = false;
   let allowDirect = false;
   let allowLegacyV2 = false;
+  let allowUnverifiedPay = false;
   let showInvalid = false;
   let defaultTtl = DEFAULT_MESSAGE_TTL_SEC;
   let autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL;
@@ -3106,6 +3347,8 @@ ${C.bold}Quick start:${C.reset}
       allowDirect = true;
     } else if (a === "--allow-legacy-v2") {
       allowLegacyV2 = true;
+    } else if (a === "--allow-unverified-pay") {
+      allowUnverifiedPay = true;
     } else if (a === "--show-invalid") {
       showInvalid = true;
     } else if (a === "--duress") {
@@ -3156,6 +3399,7 @@ ${C.bold}Quick start:${C.reset}
     explicitTor,
     allowDirect,
     allowLegacyV2,
+    allowUnverifiedPay,
     showInvalid,
     defaultTtl,
     autoRekeyEvery,

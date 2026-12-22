@@ -112,6 +112,7 @@ data class FoldedChainState(
   val visibleBlocks: List<DecodedBlock>,
   val peers: Map<String, PeerInfo>,
   val wallets: Map<String, WalletBinding>,
+  val verifiedPeers: Set<String> = emptySet(),
   val reactions: Map<Long, Map<String, List<String>>>,
   val pollVotes: Map<Long, Map<String, Int>>,
   val rsvps: Map<Long, Map<String, Pair<String, String>>>,
@@ -138,6 +139,14 @@ data class LightningBlockCheck(
   val invoice: String? = null,
   val invoiceSats: Long? = null,
   val reason: String? = null,
+)
+
+data class TargetKeyStatus(
+  val required: Boolean,
+  val verified: Boolean,
+  val pubFp: String? = null,
+  val alias: String? = null,
+  val safetyNumber: String? = null,
 )
 
 object ChainEngine {
@@ -382,6 +391,7 @@ object ChainEngine {
     nowMs: Long = System.currentTimeMillis(),
     localVerifications: Map<String, SettlementEntry> = emptyMap(),
     showInvalid: Boolean = false,
+    verifiedPeers: Set<String> = emptySet(),
   ): FoldedChainState {
     val peers = LinkedHashMap<String, PeerInfo>()
     if (myPubFp != null && myAlias != null) {
@@ -546,6 +556,7 @@ object ChainEngine {
       visibleBlocks = visibleBlocks,
       peers = peers,
       wallets = wallets,
+      verifiedPeers = verifiedPeers.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet(),
       reactions = reactions,
       pollVotes = pollVotes,
       rsvps = rsvps,
@@ -642,8 +653,79 @@ object ChainEngine {
     return Triple(participants, count, perPeer)
   }
 
-  fun getBlockWalletUri(state: FoldedChainState, block: DecodedBlock): String? {
+  fun computePeerSafetyNumber(pubFp: String?): String {
+    val norm = pubFp?.trim()?.lowercase(Locale.US).orEmpty()
+    if (norm.isEmpty()) return ""
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+      .digest("openbit:safety:v1|$norm".toByteArray(Charsets.UTF_8))
+    val a = (((digest[0].toInt() and 0xff) shl 16) or ((digest[1].toInt() and 0xff) shl 8) or (digest[2].toInt() and 0xff)) % 10000
+    val b = (((digest[3].toInt() and 0xff) shl 16) or ((digest[4].toInt() and 0xff) shl 8) or (digest[5].toInt() and 0xff)) % 10000
+    val c = (((digest[6].toInt() and 0xff) shl 16) or ((digest[7].toInt() and 0xff) shl 8) or (digest[8].toInt() and 0xff)) % 10000
+    return String.format(Locale.US, "%04d-%04d-%04d", a, b, c)
+  }
+
+  fun isPeerVerified(state: FoldedChainState, pubFp: String?): Boolean {
+    val norm = pubFp?.trim()?.lowercase(Locale.US).orEmpty()
+    if (norm.isEmpty()) return false
+    return state.verifiedPeers.contains(norm)
+  }
+
+  fun getTargetKeyStatus(state: FoldedChainState, block: DecodedBlock, myPubFp: String = ""): TargetKeyStatus {
+    val selfFp = myPubFp.trim().lowercase(Locale.US)
+    var targetFp = block.meta?.get("toPubFp")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+    var targetAlias = block.meta?.get("to")?.jsonPrimitive?.contentOrNull?.let {
+      if (it.startsWith("@")) it.substring(1) else null
+    }
+    if (targetFp.isEmpty() && targetAlias != null) {
+      val lower = targetAlias.lowercase(Locale.US)
+      val wMatches = state.wallets.entries.filter { it.value.alias.lowercase(Locale.US) == lower }
+      if (wMatches.size == 1) {
+        targetFp = wMatches[0].key.lowercase(Locale.US)
+      } else {
+        val pMatches = state.peers.values.filter { it.alias.lowercase(Locale.US) == lower }
+        if (pMatches.size == 1) targetFp = pMatches[0].pubFp.lowercase(Locale.US)
+      }
+    }
+    if (targetFp.isEmpty()) {
+      val blockFp = block.pubFp?.trim()?.lowercase(Locale.US).orEmpty()
+      if (blockFp.isNotEmpty() && blockFp != selfFp && (block.kind == "split" || block.kind == "pay" || block.kind == "wallet")) {
+        targetFp = blockFp
+        if (targetAlias == null) targetAlias = block.alias
+      }
+    }
+    if (targetFp.isEmpty() || (selfFp.isNotEmpty() && targetFp == selfFp)) {
+      return TargetKeyStatus(
+        required = false,
+        verified = true,
+        pubFp = targetFp.ifEmpty { null },
+        alias = targetAlias,
+        safetyNumber = if (targetFp.isNotEmpty()) computePeerSafetyNumber(targetFp) else null,
+      )
+    }
+    if (targetAlias == null) {
+      targetAlias = state.peers.entries.firstOrNull { it.key.lowercase(Locale.US) == targetFp }?.value?.alias
+    }
+    return TargetKeyStatus(
+      required = true,
+      verified = isPeerVerified(state, targetFp),
+      pubFp = targetFp,
+      alias = targetAlias,
+      safetyNumber = computePeerSafetyNumber(targetFp),
+    )
+  }
+
+  fun getBlockWalletUri(
+    state: FoldedChainState,
+    block: DecodedBlock,
+    requireVerified: Boolean = false,
+    myPubFp: String = "",
+    allowUnverified: Boolean = false,
+  ): String? {
     if (!block.sigValid || block.aliasConflict) return null
+    if (requireVerified && !allowUnverified) {
+      val keyStatus = getTargetKeyStatus(state, block, myPubFp)
+      if (keyStatus.required && !keyStatus.verified) return null
+    }
     val sats = getBlockExpectedSats(state, block) ?: return null
     val rail = block.meta?.get("rail")?.jsonPrimitive?.contentOrNull
     val invoice = block.meta?.get("invoice")?.jsonPrimitive?.contentOrNull

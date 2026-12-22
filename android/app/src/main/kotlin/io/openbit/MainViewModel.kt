@@ -52,6 +52,7 @@ data class TransportSettings(
   val proxyUrl: String = TransportClient.DEFAULT_TOR_PROXY,
   val allowLegacyV2: Boolean = false,
   val showInvalid: Boolean = false,
+  val allowUnverifiedPay: Boolean = false,
 )
 
 data class VaultSession(
@@ -131,6 +132,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           .orEmpty().ifBlank { TransportClient.DEFAULT_TOR_PROXY },
         allowLegacyV2 = prefs.getBoolean("allowLegacyV2", false),
         showInvalid = prefs.getBoolean("showInvalid", false),
+        allowUnverifiedPay = prefs.getBoolean("allowUnverifiedPay", false),
       ),
     ),
   )
@@ -141,6 +143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   private var graceKey: GraceKey? = null
   private val priorEpochKeys = LinkedHashMap<Int, GraceKey>()
   private val seenSenderSeq = HashSet<String>()
+  private val verifiedPeers = HashSet<String>()
   private val decodedHistory = ArrayList<DecodedBlock>()
   private val seenIds = HashSet<String>()
   private val localVerifications = LinkedHashMap<String, SettlementEntry>()
@@ -206,7 +209,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       .apply()
     _uiState.update {
       it.copy(
-        transportSettings = TransportSettings(cleanRelay, torEnabled, cleanProxy, cur.allowLegacyV2, cur.showInvalid),
+        transportSettings = TransportSettings(
+          cleanRelay,
+          torEnabled,
+          cleanProxy,
+          cur.allowLegacyV2,
+          cur.showInvalid,
+          cur.allowUnverifiedPay,
+        ),
       )
     }
   }
@@ -215,6 +225,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     prefs.edit().putBoolean("allowLegacyV2", enabled).apply()
     _uiState.update { st ->
       st.copy(transportSettings = st.transportSettings.copy(allowLegacyV2 = enabled))
+    }
+  }
+
+  fun setAllowUnverifiedPay(enabled: Boolean) {
+    prefs.edit().putBoolean("allowUnverifiedPay", enabled).apply()
+    _uiState.update { st ->
+      st.copy(transportSettings = st.transportSettings.copy(allowUnverifiedPay = enabled))
+    }
+  }
+
+  fun verifyPeer(pubFp: String) {
+    val norm = pubFp.trim().lowercase(Locale.US)
+    if (!Regex("^[0-9a-f]{64}$").matches(norm)) return
+    verifiedPeers.add(norm)
+    val s = session
+    if (s != null) {
+      val folded = ChainEngine.foldBlocks(
+        decodedHistory,
+        s.identity.pubFp,
+        s.alias,
+        localVerifications = localVerifications,
+        showInvalid = _uiState.value.transportSettings.showInvalid,
+        verifiedPeers = verifiedPeers,
+      )
+      _uiState.update {
+        it.copy(
+          folded = folded,
+          notice = NoticeBanner(
+            "✓ Verified key (${ChainEngine.computePeerSafetyNumber(norm)}) — session-only (ephemeral keys)",
+          ),
+        )
+      }
     }
   }
 
@@ -230,6 +272,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           s.alias,
           localVerifications = localVerifications,
           showInvalid = enabled,
+          verifiedPeers = verifiedPeers,
         )
       } else {
         st.folded
@@ -519,7 +562,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           pubFp = identity.pubFp,
           modeLabel = client.modeLabel,
           totalHeight = room.height,
-          folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias),
+          folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias, verifiedPeers = verifiedPeers),
           nwc = if (loadedNwc != null) {
             NwcUiState(
               connected = true,
@@ -599,6 +642,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             now,
             localVerifications,
             showInvalid = _uiState.value.transportSettings.showInvalid,
+            verifiedPeers = verifiedPeers,
           )
           for (i in decodedHistory.indices) {
             if (decodedHistory[i].height in folded.burnedHeights && !decodedHistory[i].burnedLocally) {
@@ -692,6 +736,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             s.alias,
             localVerifications = localVerifications,
             showInvalid = _uiState.value.transportSettings.showInvalid,
+            verifiedPeers = verifiedPeers,
           )
           _uiState.update {
             it.copy(
@@ -735,6 +780,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       is ParsedCommand.Error -> _uiState.update { it.copy(notice = NoticeBanner(parsed.message, true)) }
       is ParsedCommand.OpenPaySheet -> openPaySheet(parsed.tab)
       is ParsedCommand.Commit -> {
+        if (parsed.kind == "pay") {
+          val toPubFp = parsed.meta?.get("toPubFp")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)
+          if (
+            !toPubFp.isNullOrEmpty() &&
+            toPubFp != active.identity.pubFp.lowercase(Locale.US) &&
+            !verifiedPeers.contains(toPubFp) &&
+            !_uiState.value.transportSettings.allowUnverifiedPay
+          ) {
+            val safety = ChainEngine.computePeerSafetyNumber(toPubFp)
+            _uiState.update {
+              it.copy(
+                notice = NoticeBanner(
+                  "⚠ UNVERIFIED KEY (safety $safety) — Blocked payment to unverified key. Verify via /verifypeer first.",
+                  true,
+                ),
+              )
+            }
+            return
+          }
+        }
         if (parsed.kind == "split") {
           val sats = parsed.meta?.get("sats")?.jsonPrimitive?.longOrNull
           if (sats != null && sats > 0L) {
@@ -776,7 +841,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         decodedHistory.clear()
         _uiState.update {
           it.copy(
-            folded = ChainEngine.foldBlocks(emptyList(), active.identity.pubFp, active.alias),
+            folded = ChainEngine.foldBlocks(emptyList(), active.identity.pubFp, active.alias, verifiedPeers = verifiedPeers),
             notice = NoticeBanner("Local view wiped (chain untouched)"),
           )
         }
@@ -793,6 +858,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             next,
             localVerifications = localVerifications,
             showInvalid = _uiState.value.transportSettings.showInvalid,
+            verifiedPeers = verifiedPeers,
           )
           _uiState.update {
             it.copy(alias = next, folded = folded, notice = NoticeBanner("Alias rotated → @$next"))
@@ -800,9 +866,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
       }
       "/who" -> {
+        val selfFp = active.identity.pubFp.lowercase(Locale.US)
         val peers = _uiState.value.folded.peers.values
-        val summary = peers.joinToString(" · ") { "@${it.alias}#${it.pubFp.take(4)}" }
+        val summary = peers.joinToString(" · ") { p ->
+          val tag = when {
+            p.pubFp.lowercase(Locale.US) == selfFp -> "you"
+            verifiedPeers.contains(p.pubFp.lowercase(Locale.US)) -> "verified"
+            else -> "unverified"
+          }
+          "@${p.alias}#${p.pubFp.take(4)} ($tag)"
+        }
         _uiState.update { it.copy(notice = NoticeBanner("Peers (${peers.size}): $summary")) }
+      }
+      "/verifypeer" -> {
+        val selfFp = active.identity.pubFp.lowercase(Locale.US)
+        val otherPeers = _uiState.value.folded.peers.values
+          .filter { it.pubFp.lowercase(Locale.US) != selfFp }
+          .sortedBy { it.pubFp }
+        if (rest.isBlank()) {
+          if (otherPeers.isEmpty()) {
+            _uiState.update { it.copy(notice = NoticeBanner("No other peers observed yet")) }
+          } else {
+            val lines = otherPeers.mapIndexed { idx, p ->
+              val safety = ChainEngine.computePeerSafetyNumber(p.pubFp)
+              val mark = if (verifiedPeers.contains(p.pubFp.lowercase(Locale.US))) "✓" else "⚠"
+              "#${idx + 1} @${p.alias}: $safety ($mark)"
+            }
+            _uiState.update {
+              it.copy(notice = NoticeBanner("Peers: ${lines.joinToString(" · ")} · /verifypeer #N confirm"))
+            }
+          }
+        } else {
+          val tokens = rest.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+          val confirm = tokens.size >= 2 && tokens.last().lowercase(Locale.US) in setOf("confirm", "yes", "verify")
+          val selector = if (confirm) tokens.dropLast(1).joinToString(" ").trim() else rest.trim()
+          val matched = when {
+            Regex("^#?\\d+$").matches(selector) -> {
+              val idx = selector.removePrefix("#").toIntOrNull()?.minus(1) ?: -1
+              if (idx in otherPeers.indices) otherPeers[idx] else null
+            }
+            Regex("^[0-9a-fA-F]{64}$").matches(selector) -> {
+              otherPeers.firstOrNull { it.pubFp.equals(selector, ignoreCase = true) }
+            }
+            else -> {
+              val name = selector.removePrefix("@").lowercase(Locale.US)
+              val ms = otherPeers.filter { it.alias.lowercase(Locale.US) == name }
+              if (ms.size == 1) ms[0] else null
+            }
+          }
+          if (matched == null) {
+            _uiState.update { it.copy(notice = NoticeBanner("Peer not found — run /verifypeer to list", true)) }
+          } else if (!confirm) {
+            val safety = ChainEngine.computePeerSafetyNumber(matched.pubFp)
+            _uiState.update {
+              it.copy(notice = NoticeBanner("Safety for @${matched.alias}: $safety — run /verifypeer $selector confirm"))
+            }
+          } else {
+            verifyPeer(matched.pubFp)
+          }
+        }
       }
       "/verify" -> verifyChainIntegrity()
       "/ttl" -> {
@@ -1196,7 +1318,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun payBlockWithNwc(block: DecodedBlock) {
-    if (session == null) return
+    val active = session ?: return
     val cfg = nwcConfig ?: run {
       _uiState.update { it.copy(notice = NoticeBanner("Connect an NWC wallet first (Wallet tab)", true)) }
       return
@@ -1204,6 +1326,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     if (_uiState.value.nwc.payingBlockHeight != null) return
     if (!block.sigValid || block.aliasConflict) {
       _uiState.update { it.copy(notice = NoticeBanner("⚠ Key mismatch / forged sig — NWC payment blocked", true)) }
+      return
+    }
+    val keyStatus = ChainEngine.getTargetKeyStatus(_uiState.value.folded, block, active.identity.pubFp)
+    if (keyStatus.required && !keyStatus.verified && !_uiState.value.transportSettings.allowUnverifiedPay) {
+      _uiState.update {
+        it.copy(
+          notice = NoticeBanner(
+            "⚠ UNVERIFIED KEY (safety ${keyStatus.safetyNumber}) — Blocked NWC payment. Verify peer key first.",
+            true,
+          ),
+        )
+      }
       return
     }
     val lnCheck = ChainEngine.validateLightningBlockAmount(block)
@@ -1263,6 +1397,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     priorEpochKeys.values.forEach { it.wipe() }
     priorEpochKeys.clear()
     seenSenderSeq.clear()
+    verifiedPeers.clear()
     localVerifications.clear()
     session = null
     nwcConfig = null

@@ -71,10 +71,13 @@ import {
   applyBlockToLedgerState,
   btcToSats,
   buildBip21Uri,
+  computePeerSafetyNumber,
   createSplitSnapshot,
   createTerminalLedgerState,
   getBlockExpectedSats,
+  getBlockTargetKeyStatus,
   getBlockWalletUri,
+  isPeerVerified,
   parseInteractiveAmount,
   parseLightningInvoice,
   parseSatsInput,
@@ -85,6 +88,7 @@ import {
   splitAddressEdges,
   validateBtcAddress,
   validateLightningBlockAmount,
+  verifyPeerFingerprint,
   verifyTxOnMempool,
 } from "../bin/terminal-pay.mjs";
 import {
@@ -3860,5 +3864,245 @@ test("Item 10: table-driven negative tests for verifyPayloadEnvelope", async () 
   for (const c of negativeCases) {
     const res = await verifyPayloadEnvelope(c.payload, { roomFp: c.roomFp });
     assert.equal(res.valid, false, `Expected failure for case: ${c.name}`);
+  }
+});
+
+test("Task 1: alias race & unverified peer wallet pay blocked until /verifypeer or explicit override", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const relay = createBlindRelay({ dataFile: null });
+  const creds = await computeGateCredentials("apex comet halo galaxy", "INDD-4829");
+  const bundle = creds.bundle;
+  const claimPow = mineGatePow("claim_gate_and_join", creds.gateId);
+  relay.claimGateAndJoin({
+    p_gate_id: creds.gateId,
+    p_verifier: creds.verifier,
+    p_code_hash: bundle.fingerprint,
+    p_label: "dial-4829",
+    p_pow_ts: claimPow.ts,
+    p_pow_nonce: claimPow.nonce,
+  });
+
+  // Attacker enters room first claiming alias "bob" and signs a malicious wallet address
+  const attacker = await createIdentity();
+  const attackerAddr = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+  const seqW = "seq_att_w1";
+  const canW = canonicalEnvelopeV3({
+    version: 3,
+    kind: "wallet",
+    alias: "bob",
+    pubFp: attacker.pubFp,
+    clientSeq: seqW,
+    t: attackerAddr,
+    meta: { address: attackerAddr, type: "P2WPKH" },
+    ttl: null,
+    epoch: 0,
+    roomFp: bundle.fingerprint,
+  });
+  const sWallet = await seal(
+    bundle.aesKey,
+    {
+      v: 3,
+      kind: "wallet",
+      alias: "bob",
+      pubFp: attacker.pubFp,
+      clientSeq: seqW,
+      t: attackerAddr,
+      meta: { address: attackerAddr, type: "P2WPKH" },
+      ttl: null,
+      epoch: 0,
+      pub: attacker.pub,
+      sig: await signEnvelope(attacker.signKey, canW),
+    },
+    epochAad(bundle),
+  );
+  relay.commitBlock({
+    p_code_hash: bundle.fingerprint,
+    p_alias: ephemeralBlockAlias(),
+    p_ciphertext: sWallet.ciphertext,
+    p_iv: sWallet.iv,
+    p_kind: "msg",
+  });
+
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = server.address().port;
+    const runCli = (cmds, extraArgs = []) =>
+      withIsolatedCliEnv(
+        (cliEnv) =>
+          new Promise((resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              [
+                cliPath,
+                "4829",
+                "--relay",
+                `http://127.0.0.1:${port}`,
+                "--pass",
+                "INDD-4829",
+                "--nick",
+                "alice",
+                ...extraArgs,
+              ],
+              { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+            );
+            let stdout = "";
+            let stderr = "";
+            child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+            child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+            child.on("error", reject);
+            const t = setTimeout(() => child.kill("SIGTERM"), 15_000);
+            child.on("exit", (code) => {
+              clearTimeout(t);
+              resolve({ status: code, stdout, stderr });
+            });
+            child.stdin.end(cmds.join("\n") + "\n/quit\n");
+          }),
+      );
+
+    // 0. Unit check on peer verification & target key resolution
+    const unitState = createTerminalLedgerState();
+    assert.equal(isPeerVerified(unitState, attacker.pubFp), false);
+    const badVerify = verifyPeerFingerprint(unitState, "not-64-hex");
+    assert.equal(badVerify.ok, false);
+    const payMetaBlock = {
+      height: 2,
+      kind: "pay",
+      pubFp: "b".repeat(64),
+      alias: "alice",
+      meta: { sats: 15000, to: "@bob", toPubFp: attacker.pubFp, address: attackerAddr },
+    };
+    assert.equal(getBlockTargetKeyStatus(unitState, payMetaBlock, "b".repeat(64)).verified, false);
+    assert.equal(
+      getBlockWalletUri(unitState, payMetaBlock, {
+        requireVerified: true,
+        myPubFp: "b".repeat(64),
+      }),
+      null,
+    );
+    assert.equal(verifyPeerFingerprint(unitState, attacker.pubFp).ok, true);
+    assert.equal(isPeerVerified(unitState, attacker.pubFp), true);
+    assert.equal(getBlockTargetKeyStatus(unitState, payMetaBlock, "b".repeat(64)).verified, true);
+
+    // 1. Paying unverified @bob must warn and block by default (neither commit pay nor emit QR)
+    const blocked = await runCli(["/pay 15000 sats @bob", "/qr"]);
+    assert.equal(blocked.status, 0, `stderr=${blocked.stderr} stdout=${blocked.stdout}`);
+    assert.match(blocked.stdout, /UNVERIFIED KEY/);
+    assert.match(
+      blocked.stdout,
+      /Blocked payment to unverified key|Verify peer first via \/verifypeer/i,
+    );
+    assert.doesNotMatch(blocked.stdout, new RegExp(`bitcoin:${attackerAddr}`));
+
+    // 2. Real out-of-band /verifypeer #1 confirm marks the key verified and enables payment + QR
+    const expectedSn = computePeerSafetyNumber(attacker.pubFp);
+    assert.ok(expectedSn && /^\d{4}-\d{4}-\d{4}$/.test(expectedSn));
+    const verifiedRun = await runCli([
+      "/verifypeer",
+      "/verifypeer #1 confirm",
+      "/pay 15000 sats @bob",
+      "/qr",
+    ]);
+    assert.equal(verifiedRun.status, 0, `stderr=${verifiedRun.stderr}`);
+    assert.ok(verifiedRun.stdout.includes(expectedSn));
+    assert.match(verifiedRun.stdout, /session-only/i);
+    assert.match(verifiedRun.stdout, new RegExp(`bitcoin:${attackerAddr}`));
+
+    // 3. Explicit --allow-unverified-pay override permits payment with loud warning
+    const runCliAs = (nick, cmds, extraArgs = []) =>
+      withIsolatedCliEnv(
+        (cliEnv) =>
+          new Promise((resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              [
+                cliPath,
+                "4829",
+                "--relay",
+                `http://127.0.0.1:${port}`,
+                "--pass",
+                "INDD-4829",
+                "--nick",
+                nick,
+                ...extraArgs,
+              ],
+              { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+            );
+            let stdout = "";
+            let stderr = "";
+            child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+            child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+            child.on("error", reject);
+            const t = setTimeout(() => child.kill("SIGTERM"), 15_000);
+            child.on("exit", (code) => {
+              clearTimeout(t);
+              resolve({ status: code, stdout, stderr });
+            });
+            child.stdin.end(cmds.join("\n") + "\n/quit\n");
+          }),
+      );
+    const overrideRun = await runCliAs(
+      "carol",
+      ["/pay 15000 sats @bob", "/qr"],
+      ["--allow-unverified-pay"],
+    );
+    assert.equal(overrideRun.status, 0, `stderr=${overrideRun.stderr}`);
+    assert.match(overrideRun.stdout, /UNVERIFIED KEY override active/);
+    assert.match(overrideRun.stdout, new RegExp(`bitcoin:${attackerAddr}`));
+
+    // 4. Durable verified peer persistence only happens with --durable-id, never ephemeral
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const spawnWithEnv = (nick, cmds, extraArgs = []) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              cliPath,
+              "4829",
+              "--relay",
+              `http://127.0.0.1:${port}`,
+              "--pass",
+              "INDD-4829",
+              "--nick",
+              nick,
+              ...extraArgs,
+            ],
+            { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const t = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(t);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end(cmds.join("\n") + "\n/quit\n");
+        });
+
+      const vpPath = path.join(cliEnv.OPENBIT_CONFIG_DIR, "verified_peers.json");
+
+      // Ephemeral session must NOT write verified_peers.json
+      const ephemRes = await spawnWithEnv("ephem1", ["/verifypeer #1 confirm"]);
+      assert.equal(ephemRes.status, 0);
+      assert.equal(fs.existsSync(vpPath), false);
+
+      // Durable identity session persists verified_peers.json across restart, and /nuke deletes it
+      const dur1 = await spawnWithEnv("durable1", ["/verifypeer @bob confirm"], ["--durable-id"]);
+      assert.equal(dur1.status, 0);
+      assert.equal(fs.existsSync(vpPath), true);
+
+      const dur2 = await spawnWithEnv("durable1", ["/pay 12000 sats @bob"], ["--durable-id"]);
+      assert.equal(dur2.status, 0);
+      assert.doesNotMatch(dur2.stdout, /Blocked payment to unverified key/);
+
+      const nukeRes = await spawnWithEnv("durable1", ["/nuke"], ["--durable-id"]);
+      assert.equal(nukeRes.status, 0);
+      assert.equal(fs.existsSync(vpPath), false);
+    });
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
   }
 });

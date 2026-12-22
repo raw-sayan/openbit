@@ -112,6 +112,7 @@ fun ChatScreen(
   onDisconnectNwc: () -> Unit,
   onPayWithNwc: (DecodedBlock) -> Unit,
   onVerifyChain: () -> Unit,
+  onVerifyPeer: (String) -> Unit = {},
   onRekey: () -> Unit,
   onPanicLock: () -> Unit,
   onDismissNotice: () -> Unit,
@@ -129,6 +130,7 @@ fun ChatScreen(
   var qrUri by remember { mutableStateOf<String?>(null) }
   var verifyTxBlockHeight by remember { mutableStateOf<Long?>(null) }
   var confirmNwcBlock by remember { mutableStateOf<DecodedBlock?>(null) }
+  var verifyPeerPrompt by remember { mutableStateOf<Pair<String, String>?>(null) }
   val listState = rememberLazyListState()
 
   val visibleBlocks = state.folded.visibleBlocks
@@ -306,6 +308,7 @@ fun ChatScreen(
             }
           },
           onShowQr = { uri -> qrUri = uri },
+          onVerifyPeerClick = { pubFp, aliasName -> verifyPeerPrompt = pubFp to aliasName },
           onVerifyTxClick = { height -> verifyTxBlockHeight = height },
           onSettleLightning = { height -> onSettle(height.toInt()) },
           onVote = { pollHeight, optIdx ->
@@ -528,6 +531,57 @@ fun ChatScreen(
       },
     )
   }
+
+  val pendingVerifyPeer = verifyPeerPrompt
+  if (pendingVerifyPeer != null) {
+    val (targetFp, targetAliasName) = pendingVerifyPeer
+    val safety = ChainEngine.computePeerSafetyNumber(targetFp)
+    AlertDialog(
+      onDismissRequest = { verifyPeerPrompt = null },
+      containerColor = OpenBitColors.Surface,
+      title = {
+        Text("Verify @$targetAliasName Key", color = OpenBitColors.TextPrimary, fontWeight = FontWeight.Bold)
+      },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Compare this safety number out-of-band before trusting addresses or payments from this key (session-only for ephemeral keys):",
+            color = OpenBitColors.TextMuted,
+            fontSize = 12.5.sp,
+          )
+          Text(
+            "Safety: $safety",
+            color = OpenBitColors.Amber,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 16.sp,
+          )
+          Text(
+            "pubFp: $targetFp",
+            color = OpenBitColors.TextMuted,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.5.sp,
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
+          onClick = {
+            verifyPeerPrompt = null
+            onVerifyPeer(targetFp)
+          },
+        ) {
+          Text("Confirm Verified", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { verifyPeerPrompt = null }) {
+          Text("Cancel", color = OpenBitColors.TextMuted)
+        }
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -542,6 +596,7 @@ private fun BlockCard(
   onOpenWallet: (String) -> Unit,
   onPayNwc: (DecodedBlock) -> Unit,
   onShowQr: (String) -> Unit,
+  onVerifyPeerClick: (pubFp: String, alias: String) -> Unit,
   onVerifyTxClick: (Long) -> Unit,
   onSettleLightning: (Long) -> Unit,
   onVote: (Long, Int) -> Unit,
@@ -619,7 +674,31 @@ private fun BlockCard(
           val check = BtcEngine.validateBtcAddress(rawAddr)
           if (check is BtcAddressResult.Valid && block.sigValid && !block.aliasConflict) {
             AddressEdgesText(check.address)
-            Text("Verified mainnet ${check.type} receive address", color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
+            val peerFp = block.pubFp.orEmpty()
+            val safety = ChainEngine.computePeerSafetyNumber(peerFp)
+            val keyVerified = block.mine || ChainEngine.isPeerVerified(state, peerFp)
+            if (keyVerified) {
+              Text(
+                "✓ Key verified · mainnet ${check.type}${if (safety.isNotEmpty()) " (safety $safety)" else ""}",
+                color = OpenBitColors.Green,
+                fontSize = 11.5.sp,
+              )
+            } else {
+              Text(
+                "⚠ UNVERIFIED KEY · safety $safety — compare out-of-band before paying",
+                color = OpenBitColors.Alert,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+              )
+              if (peerFp.length == 64) {
+                OutlinedButton(
+                  onClick = { onVerifyPeerClick(peerFp, block.alias) },
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                  Text("Verify Key", fontSize = 11.5.sp)
+                }
+              }
+            }
           } else {
             Text("⚠ Invalid or forged /wallet blocked", color = OpenBitColors.Alert, fontSize = 12.sp)
           }
@@ -650,7 +729,30 @@ private fun BlockCard(
           }
           val mySettlement = state.settlements[block.height]?.get(myPubFp)
           val alreadyPaidViaNwc = mySettlement != null && !mySettlement.replayBlocked && mySettlement.settledVia == "nwc"
-          val walletUri = ChainEngine.getBlockWalletUri(state, block)
+          val keyStatus = ChainEngine.getTargetKeyStatus(state, block, myPubFp)
+          val blockedUnverified = keyStatus.required && !keyStatus.verified
+          val walletUri = ChainEngine.getBlockWalletUri(
+            state,
+            block,
+            requireVerified = true,
+            myPubFp = myPubFp,
+          )
+          if (blockedUnverified) {
+            Text(
+              "⚠ UNVERIFIED KEY${keyStatus.alias?.let { " (@$it)" }.orEmpty()} · safety ${keyStatus.safetyNumber.orEmpty()} — verify out-of-band before paying",
+              color = OpenBitColors.Alert,
+              fontSize = 11.5.sp,
+              fontWeight = FontWeight.Bold,
+            )
+            if (keyStatus.pubFp != null) {
+              OutlinedButton(
+                onClick = { onVerifyPeerClick(keyStatus.pubFp, keyStatus.alias ?: block.alias) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              ) {
+                Text("Verify Key", fontSize = 11.5.sp)
+              }
+            }
+          }
           if (walletUri != null) {
             FlowRow(
               horizontalArrangement = Arrangement.spacedBy(8.dp),
