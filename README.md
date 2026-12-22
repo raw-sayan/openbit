@@ -47,7 +47,7 @@ openbit setup
 
 ## 2. Native Android Stealth APK (`android/`)
 
-- **Direct Download (Signed APK):** [openbit-stealth.apk](apk/openbit-stealth.apk) (tap **"View raw"** / download and install on Android 8+)
+- **Direct Download (Signed APK):** [Download openbit-stealth.apk](https://github.com/raw-sayan/openbit/raw/main/apk/openbit-stealth.apk) (or browse [`apk/openbit-stealth.apk`](apk/openbit-stealth.apk) — tap and install on Android 8+; zero Server/Relay setup needed)
 - **Release Checksum:** [SHA256SUMS.txt](apk/SHA256SUMS.txt) (or build from source with `./gradlew assembleDebug`)
 
 ### Stealth & Hardening Features

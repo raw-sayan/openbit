@@ -341,8 +341,8 @@ class TransportClient(
   private val supabaseKey: String = DEFAULT_SUPABASE_KEY,
 ) {
   companion object {
-    const val DEFAULT_SUPABASE_URL = ""
-    const val DEFAULT_SUPABASE_KEY = ""
+    const val DEFAULT_SUPABASE_URL = "https://ysibtufnczfizyxwdkzt.supabase.co"
+    const val DEFAULT_SUPABASE_KEY = "sb_publishable_KHycO2YnnoskJZbYdGP_8A_d3A4OO-7"
     const val DEFAULT_TOR_PROXY = "socks5h://127.0.0.1:9050"
 
     fun isLoopbackHost(host: String): Boolean {

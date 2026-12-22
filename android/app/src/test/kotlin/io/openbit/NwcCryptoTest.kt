@@ -243,6 +243,13 @@ class NwcCryptoTest {
       }
       assertTrue(wrongBlocked)
 
+      // Built-in default Supabase config must be HTTPS + publishable key (never secret key)
+      assertTrue(TransportClient.DEFAULT_SUPABASE_URL.startsWith("https://"))
+      assertTrue(TransportClient.DEFAULT_SUPABASE_KEY.startsWith("sb_publishable_"))
+      assertFalse(TransportClient.DEFAULT_SUPABASE_KEY.contains("sb_secret_"))
+      val defaultClient = TransportClient()
+      assertEquals("supabase", defaultClient.modeLabel)
+
       val ok = client.verifyGateAndJoin(creds.gateId, creds.verifier, creds.bundle.fingerprint, null)
       assertEquals(1L, ok.height)
 

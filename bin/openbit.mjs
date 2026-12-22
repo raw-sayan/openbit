@@ -98,6 +98,8 @@ import {
 } from "./terminal-pay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_SUPABASE_URL = "https://ysibtufnczfizyxwdkzt.supabase.co";
+const DEFAULT_SUPABASE_KEY = "sb_publishable_KHycO2YnnoskJZbYdGP_8A_d3A4OO-7";
 const DEFAULT_MESSAGE_TTL_SEC = 300;
 const DEFAULT_AUTO_REKEY_INTERVAL = 20;
 const PERSISTENT_KINDS = new Set([
@@ -496,9 +498,18 @@ async function startTerminalChat(
 ) {
   loadEnv();
   const cfg = loadCliConfig();
-  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
-  const key =
-    process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || "";
+  const hasUrlEnv =
+    Object.prototype.hasOwnProperty.call(process.env, "SUPABASE_URL") ||
+    Object.prototype.hasOwnProperty.call(process.env, "VITE_SUPABASE_URL");
+  const hasKeyEnv =
+    Object.prototype.hasOwnProperty.call(process.env, "SUPABASE_PUBLISHABLE_KEY") ||
+    Object.prototype.hasOwnProperty.call(process.env, "VITE_SUPABASE_PUBLISHABLE_KEY");
+  const url = hasUrlEnv
+    ? process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || ""
+    : DEFAULT_SUPABASE_URL;
+  const key = hasKeyEnv
+    ? process.env.SUPABASE_PUBLISHABLE_KEY || process.env.VITE_SUPABASE_PUBLISHABLE_KEY || ""
+    : DEFAULT_SUPABASE_KEY;
   let resolvedRelay =
     relayUrl || process.env.OPENBIT_RELAY || process.env.BITCHAIN_RELAY || cfg.relayUrl || "";
   const configuredProxy =
