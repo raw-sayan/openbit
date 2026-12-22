@@ -1257,6 +1257,9 @@ export function parseTerminalCryptoCommand(rawLine, state) {
     if (sub === "disconnect") {
       return { type: "nwc_disconnect" };
     }
+    if (sub === "migrate") {
+      return { type: "nwc_migrate" };
+    }
     const addrCheck = validateBtcAddress(rest);
     if (!addrCheck.valid) {
       return {

@@ -49,10 +49,12 @@ import {
   clearNwcVault,
   getNwcBalance,
   loadNwcVault,
+  migrateNwcVault,
   openDesktopWalletUri,
   parseNwcUri,
   payNwcInvoice,
   saveNwcVault,
+  validateWalletPassphrase,
 } from "./nwc.mjs";
 import {
   createCliTransport,
@@ -486,6 +488,7 @@ async function startTerminalChat(
     allowDirect = false,
     allowLegacyV2 = false,
     allowUnverifiedPay = false,
+    allowDeviceKeyWallet = false,
     showInvalid = false,
     defaultTtl = DEFAULT_MESSAGE_TTL_SEC,
     autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL,
@@ -919,6 +922,11 @@ async function startTerminalChat(
     if (initialVault.exists) {
       if (initialVault.config) nwcConfig = initialVault.config;
       else if (initialVault.locked) nwcLocked = true;
+      if (initialVault.mode === "device") {
+        console.log(
+          `${C.amber}⚠ Legacy v1 device-key wallet vault (~/.openbit/wallet.key stores plaintext AES key) — run /wallet migrate to upgrade to Argon2id passphrase encryption.${C.reset}`,
+        );
+      }
     }
   } catch {
     /* ignore corrupt local wallet vault */
@@ -1639,11 +1647,32 @@ async function startTerminalChat(
             );
           }
         }
-        const pinInput = await askModal(
-          `${C.bold}Optional local wallet unlock PIN${C.reset} ${C.dim}(Enter = instant device-key mode)${C.reset}: `,
-        );
-        if (pinInput === null) return;
-        const saved = await saveNwcVault(parsed, { unlockPin: pinInput.trim() });
+        let chosenPass = "";
+        while (true) {
+          const promptLabel = allowDeviceKeyWallet
+            ? `${C.bold}Wallet vault passphrase${C.reset} ${C.dim}(min 10 chars, not all digits; Enter = insecure --allow-device-key-wallet): ${C.reset}`
+            : `${C.bold}Set NWC wallet vault passphrase${C.reset} ${C.dim}(min 10 chars, not all digits): ${C.reset}`;
+          const p1 = await askModal(promptLabel);
+          if (p1 === null) return;
+          const clean = p1.replace(/^[\r\n]+|[\r\n]+$/g, "");
+          if (!clean && allowDeviceKeyWallet) {
+            console.log(
+              `${C.amber}⚠ Saving wallet using legacy device-key mode (--allow-device-key-wallet). ~/.openbit/wallet.key stores the raw AES key on disk.${C.reset}`,
+            );
+            break;
+          }
+          const check = validateWalletPassphrase(clean);
+          if (!check.ok) {
+            console.log(`${C.alert}✗ ${check.reason}${C.reset}`);
+            continue;
+          }
+          chosenPass = check.passphrase;
+          break;
+        }
+        const saved = await saveNwcVault(parsed, {
+          unlockPin: chosenPass,
+          allowDeviceKey: allowDeviceKeyWallet,
+        });
         nwcConfig = saved;
         nwcLocked = false;
         nwcBalanceSats = null;
@@ -2593,14 +2622,42 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
         return;
       }
       if (cryptoCmd.type === "nwc_connect") {
+        inModal = true;
+        modalAborted = false;
         try {
           const parsed = parseNwcUri(cryptoCmd.uri);
-          const saved = await saveNwcVault(parsed);
+          let chosenPass = "";
+          while (true) {
+            const p1 = await askModal(
+              allowDeviceKeyWallet
+                ? `${C.bold}Wallet vault passphrase${C.reset} ${C.dim}(min 10 chars; Enter = insecure device-key): ${C.reset}`
+                : `${C.bold}Set NWC wallet vault passphrase${C.reset} ${C.dim}(min 10 chars, not all digits): ${C.reset}`,
+            );
+            if (p1 === null) return;
+            const clean = p1.replace(/^[\r\n]+|[\r\n]+$/g, "");
+            if (!clean && allowDeviceKeyWallet) {
+              console.log(
+                `${C.amber}⚠ Legacy device-key wallet mode (--allow-device-key-wallet): ~/.openbit/wallet.key stores raw AES key on disk.${C.reset}`,
+              );
+              break;
+            }
+            const check = validateWalletPassphrase(clean);
+            if (!check.ok) {
+              console.log(`${C.alert}✗ ${check.reason}${C.reset}`);
+              continue;
+            }
+            chosenPass = check.passphrase;
+            break;
+          }
+          const saved = await saveNwcVault(parsed, {
+            unlockPin: chosenPass,
+            allowDeviceKey: allowDeviceKeyWallet,
+          });
           nwcConfig = saved;
           nwcLocked = false;
           nwcBalanceSats = null;
           logLine(
-            `${C.green}✓ Paired NWC wallet${C.reset} (${saved.lud16 ?? `${saved.walletPubkey.slice(0, 12)}…`}) → ~/.openbit/wallet.enc`,
+            `${C.green}✓ Paired NWC wallet${C.reset} (${saved.lud16 ?? `${saved.walletPubkey.slice(0, 12)}…`}) → ~/.openbit/wallet.enc (0600)`,
           );
           try {
             const bal = await getNwcBalance(saved, { proxyUrl: resolvedProxy });
@@ -2613,6 +2670,33 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
           }
         } catch (err) {
           logLine(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+        } finally {
+          modalPromptResolve = null;
+          flushModalLogs();
+        }
+        return;
+      }
+      if (cryptoCmd.type === "nwc_migrate") {
+        inModal = true;
+        modalAborted = false;
+        try {
+          const p1 = await askModal(
+            `${C.bold}New Argon2id wallet passphrase${C.reset} ${C.dim}(min 10 chars, not all digits): ${C.reset}`,
+          );
+          if (p1 === null) return;
+          const res = await migrateNwcVault({ unlockPin: p1 });
+          if (res.migrated) {
+            logLine(
+              `${C.green}✓ Migrated ~/.openbit/wallet.enc to Argon2id v2 and deleted legacy wallet.key.${C.reset}`,
+            );
+          } else {
+            logLine(`${C.dim}${res.reason}${C.reset}`);
+          }
+        } catch (err) {
+          logLine(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+        } finally {
+          modalPromptResolve = null;
+          flushModalLogs();
         }
         return;
       }
@@ -3121,6 +3205,12 @@ async function loadOrCreateDurableIdentity() {
   const sealed = await encryptLocalSecret(JSON.stringify(exported), keyHex);
   fs.writeFileSync(DURABLE_ID_KEY_FILE, keyHex, { mode: 0o600 });
   fs.writeFileSync(DURABLE_ID_FILE, JSON.stringify(sealed), { mode: 0o600 });
+  try {
+    fs.chmodSync(DURABLE_ID_KEY_FILE, 0o600);
+    fs.chmodSync(DURABLE_ID_FILE, 0o600);
+  } catch {
+    /* ignore */
+  }
   return id;
 }
 
@@ -3151,7 +3241,14 @@ function loadCliConfig() {
 
 function saveCliConfig(cfg) {
   fs.mkdirSync(CLI_CONFIG_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(CLI_CONFIG_FILE, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+  const tmp = `${CLI_CONFIG_FILE}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, CLI_CONFIG_FILE);
+  try {
+    fs.chmodSync(CLI_CONFIG_FILE, 0o600);
+  } catch {
+    /* ignore */
+  }
 }
 
 function ask(rl, question) {
@@ -3328,6 +3425,7 @@ ${C.bold}Quick start:${C.reset}
   let allowDirect = false;
   let allowLegacyV2 = false;
   let allowUnverifiedPay = false;
+  let allowDeviceKeyWallet = false;
   let showInvalid = false;
   let defaultTtl = DEFAULT_MESSAGE_TTL_SEC;
   let autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL;
@@ -3349,6 +3447,8 @@ ${C.bold}Quick start:${C.reset}
       allowLegacyV2 = true;
     } else if (a === "--allow-unverified-pay") {
       allowUnverifiedPay = true;
+    } else if (a === "--allow-device-key-wallet") {
+      allowDeviceKeyWallet = true;
     } else if (a === "--show-invalid") {
       showInvalid = true;
     } else if (a === "--duress") {
@@ -3400,6 +3500,7 @@ ${C.bold}Quick start:${C.reset}
     allowDirect,
     allowLegacyV2,
     allowUnverifiedPay,
+    allowDeviceKeyWallet,
     showInvalid,
     defaultTtl,
     autoRekeyEvery,

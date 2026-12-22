@@ -1233,7 +1233,7 @@ test("NWC BIP-340 Schnorr vectors, NIP-04, parseNwcUri, and encrypted wallet.enc
     parseNwcUri(`nostr+walletconnect://${pubB}?relay=wss://x.com&secret=${"0".repeat(64)}`),
   );
 
-  // Local AES-GCM secret helper + wallet.enc vault (device-key mode 0600 + PIN mode)
+  // Local AES-GCM secret helper + wallet.enc vault (explicit device-key mode 0600 + default Argon2id passphrase mode)
   const keyHex = randomBytes(32).toString("hex");
   const sealed = await encryptLocalSecret("secret-nwc-payload", keyHex);
   assert.equal(await decryptLocalSecret(sealed, keyHex), "secret-nwc-payload");
@@ -1241,7 +1241,9 @@ test("NWC BIP-340 Schnorr vectors, NIP-04, parseNwcUri, and encrypted wallet.enc
 
   const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "bitchain-nwc-vault-"));
   try {
-    await saveNwcVault(parsed, { vaultDir: tmpVault });
+    // Task 2: device-key mode requires explicit opt-in; default without passphrase throws
+    await assert.rejects(saveNwcVault(parsed, { vaultDir: tmpVault }));
+    await saveNwcVault(parsed, { vaultDir: tmpVault, allowDeviceKey: true });
     const rawEnc = fs.readFileSync(path.join(tmpVault, "wallet.enc"), "utf8");
     assert.equal(rawEnc.includes(privA), false);
     const walletMode = fs.statSync(path.join(tmpVault, "wallet.enc")).mode & 0o777;
@@ -1256,17 +1258,19 @@ test("NWC BIP-340 Schnorr vectors, NIP-04, parseNwcUri, and encrypted wallet.enc
     assert.equal(loaded.locked, false);
     assert.equal(loaded.config?.walletPubkey, pubB);
 
-    // PIN-protected mode
-    await saveNwcVault(parsed, { unlockPin: "9876", vaultDir: tmpVault });
+    // Weak numeric PIN "9876" is rejected; strong 10+ char passphrase succeeds
+    await assert.rejects(saveNwcVault(parsed, { unlockPin: "9876", vaultDir: tmpVault }));
+    const strongPin = "vault-horse-9876!";
+    await saveNwcVault(parsed, { unlockPin: strongPin, vaultDir: tmpVault });
     const lockedRes = await loadNwcVault({ vaultDir: tmpVault });
     assert.equal(lockedRes.locked, true);
     assert.equal(lockedRes.config, null);
 
-    const badPinRes = await loadNwcVault({ unlockPin: "0000", vaultDir: tmpVault });
+    const badPinRes = await loadNwcVault({ unlockPin: "wrong-passphrase-0", vaultDir: tmpVault });
     assert.equal(badPinRes.locked, true);
     assert.equal(badPinRes.config, null);
 
-    const unlockedRes = await loadNwcVault({ unlockPin: "9876", vaultDir: tmpVault });
+    const unlockedRes = await loadNwcVault({ unlockPin: strongPin, vaultDir: tmpVault });
     assert.equal(unlockedRes.locked, false);
     assert.equal(unlockedRes.config?.secret, privA);
 
@@ -4104,5 +4108,49 @@ test("Task 1: alias race & unverified peer wallet pay blocked until /verifypeer 
     });
   } finally {
     await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("Task 2: NWC vault requires strong passphrase by default, enforces atomic 0600, and migrates v1 device vaults", async () => {
+  const { validateWalletPassphrase, migrateNwcVault } = await import("../bin/nwc.mjs");
+  const privA = "0000000000000000000000000000000000000000000000000000000000000003";
+  const pubB = "dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659";
+  const parsed = parseNwcUri(
+    `nostr+walletconnect://${pubB}?relay=wss%3A%2F%2Frelay.getalby.com%2Fv1&secret=${privA}`,
+  );
+  const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-task2-vault-"));
+  try {
+    // 1. Default saveNwcVault without passphrase or explicit allowDeviceKey must reject
+    await assert.rejects(saveNwcVault(parsed, { vaultDir: tmpVault }), /passphrase/i);
+
+    // 2. Weak passphrases must reject
+    for (const weak of ["9876", "shortpin", "1234567890", "password123", "aaaaaaaaaa"]) {
+      assert.equal(validateWalletPassphrase(weak).ok, false);
+      await assert.rejects(saveNwcVault(parsed, { unlockPin: weak, vaultDir: tmpVault }));
+    }
+    const strongPass = "correct-horse-91!";
+    assert.equal(validateWalletPassphrase(strongPass).ok, true);
+
+    // 3. Legacy device mode works ONLY with explicit allowDeviceKey: true, and migrates cleanly to v2
+    await saveNwcVault(parsed, { allowDeviceKey: true, vaultDir: tmpVault });
+    assert.equal(fs.existsSync(path.join(tmpVault, "wallet.key")), true);
+    if (process.platform !== "win32") {
+      fs.chmodSync(path.join(tmpVault, "wallet.enc"), 0o644);
+    }
+
+    const mig = await migrateNwcVault({ unlockPin: strongPass, vaultDir: tmpVault });
+    assert.equal(mig.migrated, true);
+    assert.equal(fs.existsSync(path.join(tmpVault, "wallet.key")), false);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(path.join(tmpVault, "wallet.enc")).mode & 0o777, 0o600);
+    }
+    const leftoverTmp = fs.readdirSync(tmpVault).filter((f) => f.includes(".tmp-"));
+    assert.equal(leftoverTmp.length, 0);
+
+    const unlocked = await loadNwcVault({ unlockPin: strongPass, vaultDir: tmpVault });
+    assert.equal(unlocked.locked, false);
+    assert.equal(unlocked.config?.secret, privA);
+  } finally {
+    fs.rmSync(tmpVault, { recursive: true, force: true });
   }
 });

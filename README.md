@@ -41,7 +41,7 @@ openbit setup
 ```
 
 - **Creator Passcode Gate (`v4` Argon2id)**: Starting a fresh room (`openbit 4982`) prompts the creator to set and confirm an 8–64 character case-sensitive passcode; subsequent peers must match it (exponential rate-limited cooldown after 5 wrong tries).
-- **1-Click NWC Wallet Linking**: Pair your external Lightning wallet (`Alby Hub`, `Phoenixd`, `Zeus`, `Mutiny`, `Umbrel`) via `/wallet connect nostr+walletconnect://...` (stored AES-256-GCM encrypted in `~/.openbit/wallet.enc`, mode `0600`), or launch `bitcoin:` desktop wallet URIs.
+- **1-Click NWC Wallet Linking**: Pair your external Lightning wallet (`Alby Hub`, `Phoenixd`, `Zeus`, `Mutiny`, `Umbrel`) via `/wallet connect nostr+walletconnect://...` (by default encrypted with an Argon2id passphrase >=10 chars in `~/.openbit/wallet.enc`, atomic writes mode `0600`; legacy device-key mode `--allow-device-key-wallet` stores raw AES key in `~/.openbit/wallet.key` and should only be used on disposable hosts, upgradable via `/wallet migrate`), or launch `bitcoin:` desktop wallet URIs.
 
 ---
 

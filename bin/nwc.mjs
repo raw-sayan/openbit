@@ -41,6 +41,99 @@ const subtle = webcrypto.subtle;
 const enc = new TextEncoder();
 
 const HEX64_RE = /^[0-9a-f]{64}$/i;
+export const MIN_WALLET_PASSPHRASE_LEN = 10;
+export const MAX_WALLET_PASSPHRASE_LEN = 128;
+const COMMON_WEAK_WALLET_PASSPHRASES = new Set([
+  "password123",
+  "password1234",
+  "password12345",
+  "1234567890",
+  "0123456789",
+  "0987654321",
+  "9876543210",
+  "qwerty1234",
+  "qwerty12345",
+  "qwertyuiop",
+  "letmein123",
+  "openbit123",
+  "bitcoin123",
+  "lightning123",
+  "passphrase",
+  "changeme123",
+  "admin12345",
+  "iloveyou12",
+  "welcome123",
+]);
+
+export function validateWalletPassphrase(raw) {
+  const clean = String(raw ?? "").replace(/^[\r\n]+|[\r\n]+$/g, "");
+  if (clean.length < MIN_WALLET_PASSPHRASE_LEN || clean.length > MAX_WALLET_PASSPHRASE_LEN) {
+    return {
+      ok: false,
+      reason: `Wallet passphrase must be ${MIN_WALLET_PASSPHRASE_LEN}–${MAX_WALLET_PASSPHRASE_LEN} characters.`,
+    };
+  }
+  if (/^\d+$/.test(clean)) {
+    return {
+      ok: false,
+      reason:
+        "All-digit wallet PINs are rejected; use at least 10 characters including letters or symbols.",
+    };
+  }
+  if (new Set(clean).size < 3) {
+    return {
+      ok: false,
+      reason: "Wallet passphrase must contain at least 3 distinct characters.",
+    };
+  }
+  const lower = clean.toLowerCase();
+  const collapsed = lower.replace(/[\s\-_!?.]+/g, "");
+  if (COMMON_WEAK_WALLET_PASSPHRASES.has(lower) || COMMON_WEAK_WALLET_PASSPHRASES.has(collapsed)) {
+    return {
+      ok: false,
+      reason: "Trivially common wallet passphrase rejected; choose a unique passphrase.",
+    };
+  }
+  return { ok: true, passphrase: clean };
+}
+
+function writeFileAtomic0600(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    /* ignore */
+  }
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    const fd = fs.openSync(tmpPath, "w", 0o600);
+    try {
+      fs.writeSync(fd, content, 0, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      /* ignore */
+    }
+    fs.renameSync(tmpPath, filePath);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      /* ignore */
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
 const HEX128_RE = /^[0-9a-f]{128}$/i;
 const MAX_WS_MESSAGE_BYTES = 1024 * 1024; // 1 MiB strict max accumulated message size
 const MAX_NWC_REPLAY_CACHE = 4096;
@@ -712,10 +805,18 @@ async function derivePinKeyHexArgon2(pin, saltBytes) {
   return Buffer.from(bits).toString("hex");
 }
 
-export async function saveNwcVault(config, { unlockPin = "", vaultDir } = {}) {
+export async function saveNwcVault(
+  config,
+  { unlockPin = "", vaultDir, allowDeviceKey = false } = {},
+) {
   const parsed = parseNwcUri(config.uri ?? config);
   const paths = getDefaultWalletPaths(vaultDir);
   fs.mkdirSync(paths.dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(paths.dir, 0o700);
+  } catch {
+    /* ignore */
+  }
   const payloadStr = JSON.stringify({
     uri: parsed.uri,
     walletPubkey: parsed.walletPubkey,
@@ -726,15 +827,19 @@ export async function saveNwcVault(config, { unlockPin = "", vaultDir } = {}) {
   const cleanPin = String(unlockPin ?? "").replace(/^[\r\n]+|[\r\n]+$/g, "");
   let record;
   if (cleanPin.length > 0) {
+    const strength = validateWalletPassphrase(cleanPin);
+    if (!strength.ok) {
+      throw new Error(strength.reason);
+    }
     const saltHex = generateKdfSaltHex();
     const salt = Buffer.from(saltHex, "hex");
-    const keyHex = await derivePinKeyHexArgon2(cleanPin, salt);
+    const keyHex = await derivePinKeyHexArgon2(strength.passphrase, salt);
     const sealed = await encryptLocalSecret(payloadStr, keyHex);
     record = { v: 2, mode: "pin", kdf: "argon2id", salt: b64(salt), iv: sealed.iv, ct: sealed.ct };
     if (fs.existsSync(paths.keyFile)) {
       fs.unlinkSync(paths.keyFile);
     }
-  } else {
+  } else if (allowDeviceKey) {
     let keyHex = "";
     if (fs.existsSync(paths.keyFile)) {
       const candidate = fs.readFileSync(paths.keyFile, "utf8").trim();
@@ -742,20 +847,45 @@ export async function saveNwcVault(config, { unlockPin = "", vaultDir } = {}) {
     }
     if (!keyHex) {
       keyHex = randomBytes(32).toString("hex");
-      fs.writeFileSync(paths.keyFile, keyHex, { mode: 0o600 });
     }
+    writeFileAtomic0600(paths.keyFile, keyHex);
     const sealed = await encryptLocalSecret(payloadStr, keyHex);
     record = { v: 1, mode: "device", iv: sealed.iv, ct: sealed.ct };
+  } else {
+    throw new Error(
+      "Wallet passphrase required (min 10 characters, not all digits). Pass allowDeviceKey: true only for explicit legacy device-key mode.",
+    );
   }
 
-  fs.writeFileSync(paths.walletFile, JSON.stringify(record), { mode: 0o600 });
+  writeFileAtomic0600(paths.walletFile, JSON.stringify(record));
   return parsed;
+}
+
+export async function migrateNwcVault({ unlockPin = "", vaultDir } = {}) {
+  const strength = validateWalletPassphrase(unlockPin);
+  if (!strength.ok) {
+    throw new Error(strength.reason);
+  }
+  const loaded = await loadNwcVault({ vaultDir });
+  if (!loaded.exists || !loaded.config) {
+    return { migrated: false, reason: "No readable legacy wallet vault found" };
+  }
+  if (loaded.mode !== "device") {
+    return { migrated: false, reason: "Wallet vault already uses passphrase encryption" };
+  }
+  await saveNwcVault(loaded.config, { unlockPin: strength.passphrase, vaultDir });
+  return { migrated: true, mode: "pin" };
 }
 
 export async function loadNwcVault({ unlockPin = "", vaultDir } = {}) {
   const paths = getDefaultWalletPaths(vaultDir);
   if (!fs.existsSync(paths.walletFile)) {
     return { exists: false, locked: false, mode: null, config: null };
+  }
+  try {
+    fs.chmodSync(paths.walletFile, 0o600);
+  } catch {
+    /* ignore */
   }
   let record;
   try {
@@ -807,6 +937,11 @@ export async function loadNwcVault({ unlockPin = "", vaultDir } = {}) {
   if (!fs.existsSync(paths.keyFile)) {
     return { exists: false, locked: false, mode: null, config: null };
   }
+  try {
+    fs.chmodSync(paths.keyFile, 0o600);
+  } catch {
+    /* ignore */
+  }
   const keyHex = fs.readFileSync(paths.keyFile, "utf8").trim();
   const plain = await decryptLocalSecret({ v: 1, iv: record.iv, ct: record.ct }, keyHex);
   if (!plain) {
@@ -814,7 +949,13 @@ export async function loadNwcVault({ unlockPin = "", vaultDir } = {}) {
   }
   try {
     const parsed = parseNwcUri(JSON.parse(plain).uri);
-    return { exists: true, locked: false, mode: "device", config: parsed };
+    return {
+      exists: true,
+      locked: false,
+      mode: "device",
+      insecureLegacyDeviceKey: true,
+      config: parsed,
+    };
   } catch {
     return { exists: false, locked: false, mode: null, config: null };
   }
