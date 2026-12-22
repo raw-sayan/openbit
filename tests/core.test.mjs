@@ -3596,6 +3596,7 @@ test("Item 7: shared protocol-v4 JSON vectors verify v4 Argon2id+HKDF, V3 envelo
   );
   assert.equal(res.valid, true);
   assert.equal(res.derivedPubFp, v3.pubFp);
+  assert.equal(computePeerSafetyNumber(v3.pubFp), v3.safetyNumber);
 
   // 3. Ciphertext padding buckets
   for (const row of vec.paddingBuckets) {
