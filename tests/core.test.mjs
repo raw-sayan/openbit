@@ -3741,3 +3741,124 @@ test("Item 9: relay HTTP body/ciphertext limits, per-IP/per-room/global rate lim
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Item 10: table-driven negative tests for verifyPayloadEnvelope", async () => {
+  const id = await createIdentity();
+  const roomFp = "a".repeat(64);
+  const metaOrig = { z: "café 🚀", a: { c: 3, b: 2 } };
+  const canonical = canonicalEnvelopeV3({
+    version: 3,
+    kind: "msg",
+    alias: "alice",
+    pubFp: id.pubFp,
+    clientSeq: "seq_neg_1",
+    t: "hello table",
+    meta: metaOrig,
+    ttl: 300,
+    epoch: 1,
+    roomFp,
+  });
+  const sig = await signEnvelope(id.signKey, canonical);
+  const validPayload = {
+    v: 3,
+    kind: "msg",
+    alias: "alice",
+    pubFp: id.pubFp,
+    clientSeq: "seq_neg_1",
+    t: "hello table",
+    meta: metaOrig,
+    ttl: 300,
+    epoch: 1,
+    pub: id.pub,
+    sig,
+  };
+
+  // Baseline valid
+  assert.equal((await verifyPayloadEnvelope(validPayload, { roomFp })).valid, true);
+  // Key-order differences in meta preserve signature validity
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(
+        { ...validPayload, meta: { a: { b: 2, c: 3 }, z: "café 🚀" } },
+        { roomFp },
+      )
+    ).valid,
+    true,
+  );
+
+  // Secp256k1 pubkey (valid 65-byte 0x04 key, but wrong curve) & key not starting with 0x04
+  const nonP256Priv = Buffer.from("00".repeat(31) + "03", "hex");
+  const secp256k1PubB64 = Buffer.from(secp256k1.getPublicKey(nonP256Priv, false)).toString(
+    "base64",
+  );
+  const compressedPubB64 = Buffer.from(secp256k1.getPublicKey(nonP256Priv, true)).toString(
+    "base64",
+  );
+  const rawPub = Buffer.from(id.pub, "base64");
+  const rawSig = Buffer.from(sig, "base64");
+
+  const negativeCases = [
+    { name: "mutate kind", payload: { ...validPayload, kind: "pay" }, roomFp },
+    { name: "mutate alias", payload: { ...validPayload, alias: "mallory" }, roomFp },
+    { name: "mutate pubFp", payload: { ...validPayload, pubFp: "b".repeat(64) }, roomFp },
+    { name: "mutate clientSeq", payload: { ...validPayload, clientSeq: "seq_other" }, roomFp },
+    { name: "mutate t", payload: { ...validPayload, t: "tampered" }, roomFp },
+    {
+      name: "mutate meta value",
+      payload: { ...validPayload, meta: { z: "café 🚀", a: { c: 9, b: 2 } } },
+      roomFp,
+    },
+    {
+      name: "mutate unicode NFC->NFD in meta",
+      payload: { ...validPayload, meta: { z: "cafe\u0301 🚀", a: { c: 3, b: 2 } } },
+      roomFp,
+    },
+    { name: "mutate ttl", payload: { ...validPayload, ttl: 301 }, roomFp },
+    { name: "mutate epoch", payload: { ...validPayload, epoch: 2 }, roomFp },
+    { name: "wrong roomFp", payload: validPayload, roomFp: "b".repeat(64) },
+    { name: "missing roomFp for V3", payload: validPayload, roomFp: "" },
+    {
+      name: "truncated sig",
+      payload: { ...validPayload, sig: rawSig.subarray(0, 63).toString("base64") },
+      roomFp,
+    },
+    {
+      name: "oversized sig",
+      payload: {
+        ...validPayload,
+        sig: Buffer.concat([rawSig, Buffer.from([0])]).toString("base64"),
+      },
+      roomFp,
+    },
+    { name: "empty sig", payload: { ...validPayload, sig: "" }, roomFp },
+    {
+      name: "truncated key",
+      payload: { ...validPayload, pub: rawPub.subarray(0, 64).toString("base64") },
+      roomFp,
+    },
+    {
+      name: "oversized key",
+      payload: {
+        ...validPayload,
+        pub: Buffer.concat([rawPub, Buffer.from([0])]).toString("base64"),
+      },
+      roomFp,
+    },
+    { name: "empty key", payload: { ...validPayload, pub: "" }, roomFp },
+    {
+      name: "non-P-256 key (secp256k1)",
+      payload: { ...validPayload, pub: secp256k1PubB64 },
+      roomFp,
+    },
+    {
+      name: "key not starting with 0x04",
+      payload: { ...validPayload, pub: compressedPubB64 },
+      roomFp,
+    },
+  ];
+
+  for (const c of negativeCases) {
+    const res = await verifyPayloadEnvelope(c.payload, { roomFp: c.roomFp });
+    assert.equal(res.valid, false, `Expected failure for case: ${c.name}`);
+  }
+});

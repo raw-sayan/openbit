@@ -540,8 +540,14 @@ object CryptoEngine {
 
   fun importRawPublicKey(raw: ByteArray): PublicKey {
     require(raw.size == 65 && raw[0] == 0x04.toByte()) { "Expected 65-byte uncompressed P-256 key" }
+    val p = BigInteger("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 16)
+    val b = BigInteger("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16)
     val x = BigInteger(1, raw.copyOfRange(1, 33))
     val y = BigInteger(1, raw.copyOfRange(33, 65))
+    require(x > BigInteger.ZERO && x < p && y > BigInteger.ZERO && y < p) { "Coordinate out of P-256 field" }
+    val lhs = y.multiply(y).mod(p)
+    val rhs = x.multiply(x).multiply(x).subtract(x.multiply(BigInteger.valueOf(3))).add(b).mod(p)
+    require(lhs == rhs) { "Point is not on P-256 curve" }
     val spec = ECPublicKeySpec(ECPoint(x, y), secp256r1Spec)
     return KeyFactory.getInstance("EC").generatePublic(spec)
   }

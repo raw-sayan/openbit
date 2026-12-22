@@ -6,6 +6,7 @@ import io.openbit.crypto.CryptoEngine
 import io.openbit.net.RawBlock
 import io.openbit.state.ChainEngine
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
@@ -21,6 +22,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.Base64
 
 class CryptoParityTest {
   companion object {
@@ -491,5 +493,91 @@ class CryptoParityTest {
         nowSec = testnetVec["nowSec"]!!.jsonPrimitive.long,
       ) is LightningResult.Invalid,
     )
+  }
+
+  @Test
+  fun tableDrivenNegativeTestsForVerifyPayloadEnvelope() {
+    val id = CryptoEngine.createIdentity()
+    val roomFp = "a".repeat(64)
+    val metaOrig = buildJsonObject {
+      put("z", JsonPrimitive("café 🚀"))
+      put("a", buildJsonObject {
+        put("c", JsonPrimitive(3))
+        put("b", JsonPrimitive(2))
+      })
+    }
+    val canonical = CryptoEngine.canonicalEnvelopeV3(
+      version = 3,
+      kind = "msg",
+      alias = "alice",
+      pubFp = id.pubFp,
+      clientSeq = "seq_neg_1",
+      t = "hello table",
+      meta = metaOrig,
+      ttl = 300,
+      epoch = 1,
+      roomFp = roomFp,
+    )
+    val sig = CryptoEngine.signEnvelope(id.privateKey, canonical)
+    val baseObj = buildJsonObject {
+      put("v", JsonPrimitive(3))
+      put("kind", JsonPrimitive("msg"))
+      put("alias", JsonPrimitive("alice"))
+      put("pubFp", JsonPrimitive(id.pubFp))
+      put("clientSeq", JsonPrimitive("seq_neg_1"))
+      put("t", JsonPrimitive("hello table"))
+      put("meta", metaOrig)
+      put("ttl", JsonPrimitive(300))
+      put("epoch", JsonPrimitive(1))
+      put("pub", JsonPrimitive(id.pub))
+      put("sig", JsonPrimitive(sig))
+    }
+
+    assertTrue(CryptoEngine.verifyPayloadEnvelope(baseObj, roomFp).valid)
+
+    // Key-order difference in meta preserves validity
+    val reorderedMeta = buildJsonObject {
+      put("a", buildJsonObject {
+        put("b", JsonPrimitive(2))
+        put("c", JsonPrimitive(3))
+      })
+      put("z", JsonPrimitive("café 🚀"))
+    }
+    assertTrue(
+      CryptoEngine.verifyPayloadEnvelope(
+        JsonObject(baseObj + ("meta" to reorderedMeta)),
+        roomFp,
+      ).valid,
+    )
+
+    val rawPub = Base64.getDecoder().decode(id.pub)
+    val rawSig = Base64.getDecoder().decode(sig)
+    val enc = Base64.getEncoder()
+    val badCurvePub = enc.encodeToString(byteArrayOf(0x04) + ByteArray(64) { 0x01 })
+    val non04Pub = enc.encodeToString(byteArrayOf(0x02) + rawPub.copyOfRange(1, 65))
+
+    val cases: List<Pair<JsonObject, String>> = listOf(
+      JsonObject(baseObj + ("kind" to JsonPrimitive("pay"))) to roomFp,
+      JsonObject(baseObj + ("alias" to JsonPrimitive("mallory"))) to roomFp,
+      JsonObject(baseObj + ("pubFp" to JsonPrimitive("b".repeat(64)))) to roomFp,
+      JsonObject(baseObj + ("clientSeq" to JsonPrimitive("seq_other"))) to roomFp,
+      JsonObject(baseObj + ("t" to JsonPrimitive("tampered"))) to roomFp,
+      JsonObject(baseObj + ("meta" to buildJsonObject { put("z", JsonPrimitive("cafe\u0301 🚀")) })) to roomFp,
+      JsonObject(baseObj + ("ttl" to JsonPrimitive(301))) to roomFp,
+      JsonObject(baseObj + ("epoch" to JsonPrimitive(2))) to roomFp,
+      baseObj to "b".repeat(64),
+      baseObj to "",
+      JsonObject(baseObj + ("sig" to JsonPrimitive(enc.encodeToString(rawSig.copyOfRange(0, 63))))) to roomFp,
+      JsonObject(baseObj + ("sig" to JsonPrimitive(enc.encodeToString(rawSig + byteArrayOf(0))))) to roomFp,
+      JsonObject(baseObj + ("sig" to JsonPrimitive(""))) to roomFp,
+      JsonObject(baseObj + ("pub" to JsonPrimitive(enc.encodeToString(rawPub.copyOfRange(0, 64))))) to roomFp,
+      JsonObject(baseObj + ("pub" to JsonPrimitive(enc.encodeToString(rawPub + byteArrayOf(0))))) to roomFp,
+      JsonObject(baseObj + ("pub" to JsonPrimitive(""))) to roomFp,
+      JsonObject(baseObj + ("pub" to JsonPrimitive(badCurvePub))) to roomFp,
+      JsonObject(baseObj + ("pub" to JsonPrimitive(non04Pub))) to roomFp,
+    )
+    for ((obj, rfp) in cases) {
+      assertFalse(CryptoEngine.verifyPayloadEnvelope(obj, rfp).valid)
+    }
   }
 }
