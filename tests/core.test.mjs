@@ -3272,3 +3272,217 @@ test("Item 4: payNwcInvoice & verifyNwcPreimageHash require unconditional 64-hex
     /payment_hash/,
   );
 });
+
+test("Item 5: forged or replayed blocks of any kind must not mutate ledger state and are collapsed unless --show-invalid", async () => {
+  const victim = await createIdentity();
+  const attacker = await createIdentity();
+  const state = createTerminalLedgerState();
+  const addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+  // Seed one valid pay block so target=1 exists
+  applyBlockToLedgerState(state, {
+    height: 1,
+    alias: "alice",
+    pubFp: victim.pubFp,
+    kind: "pay",
+    text: "10000 sats",
+    meta: { sats: 10_000, address: addr1 },
+    createdAt: "2026-01-01T00:00:00Z",
+    sigValid: true,
+    replayAttack: false,
+  });
+
+  const beforePeers = state.peers.size;
+  const beforePayCount = state.payBlocks.size;
+  const beforeOrderLen = state.payOrder.length;
+  const beforeWallets = state.wallets.size;
+  const beforeSettlements = state.settlements.size;
+  const beforeUsedTx = state.usedTxIds.size;
+
+  // Attempt forged and replayed blocks for EVERY kind
+  let h = 2;
+  for (const kind of [
+    "msg",
+    "wallet",
+    "pay",
+    "split",
+    "settle",
+    "vote",
+    "react",
+    "rsvp",
+    "ack",
+    "rekey",
+  ]) {
+    const forgedRes = applyBlockToLedgerState(state, {
+      height: h++,
+      alias: "evil",
+      pubFp: attacker.pubFp,
+      kind,
+      text: kind === "wallet" ? addr1 : "forged-text",
+      meta:
+        kind === "pay" || kind === "split"
+          ? { sats: 99_999, address: addr1 }
+          : kind === "settle"
+            ? { target: 1, txid: "c".repeat(64), verifiedOnChain: true }
+            : kind === "rekey"
+              ? { nextEpoch: 1, seed: "evilseed123" }
+              : { target: 1, option: 0, emoji: "👍", status: "in" },
+      createdAt: "2026-01-01T00:00:01Z",
+      sigValid: false,
+      replayAttack: false,
+    });
+    assert.equal(forgedRes.ignoredForged, true, `forged ${kind} must be ignored`);
+
+    const replayRes = applyBlockToLedgerState(state, {
+      height: h++,
+      alias: "alice",
+      pubFp: victim.pubFp,
+      kind,
+      text: "replayed-text",
+      meta:
+        kind === "pay" || kind === "split"
+          ? { sats: 88_888, address: addr1 }
+          : kind === "settle"
+            ? { target: 1, txid: "d".repeat(64), verifiedOnChain: true }
+            : { target: 1 },
+      createdAt: "2026-01-01T00:00:02Z",
+      sigValid: true,
+      replayAttack: true,
+    });
+    assert.equal(replayRes.ignoredForged, true, `replayed ${kind} must be ignored`);
+  }
+
+  assert.equal(state.peers.size, beforePeers);
+  assert.equal(state.payBlocks.size, beforePayCount);
+  assert.equal(state.payOrder.length, beforeOrderLen);
+  assert.equal(state.wallets.size, beforeWallets);
+  assert.equal(state.settlements.size, beforeSettlements);
+  assert.equal(state.usedTxIds.size, beforeUsedTx);
+
+  // CLI default collapses forged/replayed blocks behind "[N unauthenticated blocks hidden]";
+  // --show-invalid reveals the diagnostic warning lines.
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const relay = createBlindRelay({ dataFile: null });
+  const creds = await computeGateCredentials("apex comet halo galaxy", "INDD-4829");
+  const bundle = creds.bundle;
+  const claimPow = mineGatePow("claim_gate_and_join", creds.gateId);
+  relay.claimGateAndJoin({
+    p_gate_id: creds.gateId,
+    p_verifier: creds.verifier,
+    p_code_hash: bundle.fingerprint,
+    p_label: "dial-4829",
+    p_pow_ts: claimPow.ts,
+    p_pow_nonce: claimPow.nonce,
+  });
+
+  // Commit 1 valid msg + 1 forged msg + 1 replayed valid msg + 1 forged rekey
+  const senderId = await createIdentity();
+  const validSeq = "seq_valid_1";
+  const validCan = canonicalEnvelopeV3({
+    version: 3,
+    kind: "msg",
+    alias: "alice",
+    pubFp: senderId.pubFp,
+    clientSeq: validSeq,
+    t: "authentic-hello",
+    meta: null,
+    ttl: 300,
+    epoch: 0,
+    roomFp: bundle.fingerprint,
+  });
+  const validSig = await signEnvelope(senderId.signKey, validCan);
+  const validEnv = {
+    v: 3,
+    kind: "msg",
+    alias: "alice",
+    pubFp: senderId.pubFp,
+    clientSeq: validSeq,
+    t: "authentic-hello",
+    meta: null,
+    ttl: 300,
+    epoch: 0,
+    pub: senderId.pub,
+    sig: validSig,
+  };
+  const sValid = await seal(bundle.aesKey, validEnv, epochAad(bundle));
+  const sForged = await seal(
+    bundle.aesKey,
+    {
+      v: 3,
+      kind: "msg",
+      alias: "mallory",
+      pubFp: attacker.pubFp,
+      clientSeq: "seq_bad_1",
+      t: "HIDDEN_FORGED_BODY",
+      meta: null,
+      ttl: 300,
+      epoch: 0,
+      pub: attacker.pub,
+      sig: "A".repeat(88),
+    },
+    epochAad(bundle),
+  );
+  const sReplay = await seal(bundle.aesKey, validEnv, epochAad(bundle));
+  for (const s of [sValid, sForged, sReplay]) {
+    relay.commitBlock({
+      p_code_hash: bundle.fingerprint,
+      p_alias: ephemeralBlockAlias(),
+      p_ciphertext: s.ciphertext,
+      p_iv: s.iv,
+      p_kind: "msg",
+    });
+  }
+
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const runCli = (extraArgs = []) =>
+      withIsolatedCliEnv(
+        (cliEnv) =>
+          new Promise((resolve, reject) => {
+            const child = spawn(
+              process.execPath,
+              [
+                cliPath,
+                "4829",
+                "--relay",
+                `http://127.0.0.1:${addr.port}`,
+                "--pass",
+                "INDD-4829",
+                "--nick",
+                "bob",
+                ...extraArgs,
+              ],
+              { stdio: ["pipe", "pipe", "pipe"], env: cliEnv },
+            );
+            let stdout = "";
+            let stderr = "";
+            child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+            child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+            child.on("error", reject);
+            const killTimer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+            child.on("exit", (code) => {
+              clearTimeout(killTimer);
+              resolve({ status: code, stdout, stderr });
+            });
+            child.stdin.end("/verify\n/quit\n");
+          }),
+      );
+
+    const hiddenRun = await runCli([]);
+    assert.equal(hiddenRun.status, 0);
+    assert.match(hiddenRun.stdout, /authentic-hello/);
+    assert.doesNotMatch(hiddenRun.stdout, /HIDDEN_FORGED_BODY/);
+    assert.match(hiddenRun.stdout, /\[2 unauthenticated blocks hidden\]/);
+
+    const debugRun = await runCli(["--show-invalid"]);
+    assert.equal(debugRun.status, 0);
+    assert.match(debugRun.stdout, /\[forged sig\]/);
+    assert.match(debugRun.stdout, /\[replayed seq\]/);
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});

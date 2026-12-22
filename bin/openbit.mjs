@@ -480,6 +480,7 @@ async function startTerminalChat(
     explicitTor = false,
     allowDirect = false,
     allowLegacyV2 = false,
+    showInvalid = false,
     defaultTtl = DEFAULT_MESSAGE_TTL_SEC,
     autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL,
   } = {},
@@ -996,6 +997,7 @@ async function startTerminalChat(
       if (error || !rows?.length) break;
       const ordered = [...rows].sort((a, b) => Number(a.height) - Number(b.height));
       let sawEpochAdvance = false;
+      let batchHiddenInvalid = 0;
 
       for (const row of ordered) {
         if (seenIds.has(row.id)) continue;
@@ -1132,7 +1134,21 @@ async function startTerminalChat(
         };
         const stateRes = applyBlockToLedgerState(ledgerState, decodedBlock);
 
-        if (["react", "vote", "rsvp", "ack", "rekey"].includes(kind)) continue;
+        if (!sigValid || replayAttack) {
+          if (!showInvalid) {
+            batchHiddenInvalid += 1;
+            continue;
+          }
+        }
+
+        if (["react", "vote", "rsvp", "ack", "rekey"].includes(kind)) {
+          if ((!sigValid || replayAttack) && showInvalid) {
+            logLine(
+              `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.alert}${sender}${C.reset} ${C.alert}${replayAttack ? "[replayed seq]" : "[forged sig]"}${C.reset} ${C.cyan}[${kind}]${C.reset}: ⚠ blocked`,
+            );
+          }
+          continue;
+        }
 
         const tag = authoritativePubFp
           ? `${C.dim}#${authoritativePubFp.slice(0, 8)}${C.reset}`
@@ -1315,6 +1331,10 @@ async function startTerminalChat(
               logLine(`${C.amber}🔥 block #${h} burned from terminal memory${C.reset}`);
           }, delay).unref();
         }
+      }
+
+      if (!showInvalid && batchHiddenInvalid > 0) {
+        logLine(`${C.dim}[${batchHiddenInvalid} unauthenticated blocks hidden]${C.reset}`);
       }
 
       if (rows.length < 500) break;
@@ -3067,6 +3087,7 @@ ${C.bold}Quick start:${C.reset}
   let explicitTor = false;
   let allowDirect = false;
   let allowLegacyV2 = false;
+  let showInvalid = false;
   let defaultTtl = DEFAULT_MESSAGE_TTL_SEC;
   let autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL;
   const words = [];
@@ -3085,6 +3106,8 @@ ${C.bold}Quick start:${C.reset}
       allowDirect = true;
     } else if (a === "--allow-legacy-v2") {
       allowLegacyV2 = true;
+    } else if (a === "--show-invalid") {
+      showInvalid = true;
     } else if (a === "--duress") {
       duress = true;
     } else if (a === "--durable-id") {
@@ -3133,6 +3156,7 @@ ${C.bold}Quick start:${C.reset}
     explicitTor,
     allowDirect,
     allowLegacyV2,
+    showInvalid,
     defaultTtl,
     autoRekeyEvery,
   });

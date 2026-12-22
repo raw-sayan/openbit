@@ -338,4 +338,68 @@ class CryptoParityTest {
     assertTrue(CryptoEngine.verifyPayloadEnvelope(v3Obj, roomV4.fingerprint, roomKdfVersion = roomV4.kdfVersion).valid)
     assertFalse(CryptoEngine.verifyPayloadEnvelope(v3Obj, otherRoomV4.fingerprint, roomKdfVersion = otherRoomV4.kdfVersion).valid)
   }
+
+  @Test
+  fun forgedAndReplayedBlocksDoNotMutateFoldedStateAndCollapseByDefault() {
+    val validPay = io.openbit.state.DecodedBlock(
+      id = "p1",
+      height = 1L,
+      alias = "alice",
+      pubFp = "a".repeat(64),
+      kind = "pay",
+      text = "10000 sats",
+      meta = buildJsonObject { put("sats", JsonPrimitive(10000)) },
+      hash = "h1",
+      prevHash = "g",
+      nonce = 1L,
+      createdAt = "2026-01-01T00:00:00Z",
+      mine = false,
+      sigValid = true,
+    )
+    val forgedKinds = listOf("msg", "wallet", "pay", "split", "settle", "vote", "react", "rsvp", "ack", "vibe")
+    val forgedBlocks = forgedKinds.mapIndexed { idx, kind ->
+      io.openbit.state.DecodedBlock(
+        id = "f_$idx",
+        height = (idx + 2).toLong(),
+        alias = "evil",
+        pubFp = "e".repeat(64),
+        kind = kind,
+        text = "forged-$kind",
+        meta = buildJsonObject {
+          put("target", JsonPrimitive(1))
+          put("option", JsonPrimitive(0))
+          put("emoji", JsonPrimitive("👍"))
+          put("status", JsonPrimitive("in"))
+          put("sats", JsonPrimitive(99999))
+          put("address", JsonPrimitive("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"))
+          put("txid", JsonPrimitive("c".repeat(64)))
+          put("verifiedOnChain", JsonPrimitive(true))
+        },
+        hash = "hf$idx",
+        prevHash = "h1",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:01Z",
+        mine = false,
+        sigValid = false,
+      )
+    }
+    val replayed = validPay.copy(id = "r1", height = 99L, sigValid = true, replayAttack = true)
+    val all = listOf(validPay) + forgedBlocks + replayed
+
+    val hidden = ChainEngine.foldBlocks(all, showInvalid = false)
+    assertEquals(1, hidden.visibleBlocks.size)
+    assertEquals(forgedKinds.size + 1, hidden.hiddenInvalidCount)
+    assertEquals(1, hidden.peers.size)
+    assertTrue(hidden.wallets.isEmpty())
+    assertTrue(hidden.pollVotes.isEmpty())
+    assertTrue(hidden.reactions.isEmpty())
+    assertTrue(hidden.rsvps.isEmpty())
+    assertTrue(hidden.settlements.isEmpty())
+    assertTrue(hidden.acks.isEmpty())
+    assertTrue(hidden.vibes.isEmpty())
+
+    val shown = ChainEngine.foldBlocks(all, showInvalid = true)
+    assertEquals(all.size, shown.visibleBlocks.size)
+    assertEquals(1, shown.peers.size)
+  }
 }

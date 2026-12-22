@@ -809,6 +809,14 @@ export function resolvePeerByAlias(state, rawTo) {
 }
 
 export function applyBlockToLedgerState(state, block) {
+  if (block.sigValid === false || block.replayAttack === true) {
+    return {
+      aliasConflict: false,
+      keyCompromised: true,
+      ignoredForged: true,
+      ignoredReplay: block.replayAttack === true,
+    };
+  }
   if (block.height > 0 && block.pubFp && !block.shredded) {
     state.peers.set(block.pubFp, {
       alias: block.alias,

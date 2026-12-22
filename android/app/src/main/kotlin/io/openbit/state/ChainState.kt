@@ -122,6 +122,7 @@ data class FoldedChainState(
   val txIdFirstClaim: Map<String, Pair<Long, String>>,
   val burnedHeights: Set<Long>,
   val conflictHeights: Set<Long>,
+  val hiddenInvalidCount: Int = 0,
 )
 
 data class DecodeBatchResult(
@@ -380,6 +381,7 @@ object ChainEngine {
     myAlias: String? = null,
     nowMs: Long = System.currentTimeMillis(),
     localVerifications: Map<String, SettlementEntry> = emptyMap(),
+    showInvalid: Boolean = false,
   ): FoldedChainState {
     val peers = LinkedHashMap<String, PeerInfo>()
     if (myPubFp != null && myAlias != null) {
@@ -398,8 +400,17 @@ object ChainEngine {
     val conflictHeights = LinkedHashSet<Long>()
     val aliasOwner = LinkedHashMap<String, String>()
     val visibleBlocks = ArrayList<DecodedBlock>()
+    var hiddenInvalidCount = 0
 
     for (b in blocks) {
+      if (!b.shredded && !b.sealed && (!b.sigValid || b.replayAttack)) {
+        hiddenInvalidCount += 1
+        if (showInvalid) {
+          visibleBlocks.add(b)
+        }
+        continue
+      }
+
       if (!b.sealed && b.height > 0 && !b.pubFp.isNullOrEmpty()) {
         peers[b.pubFp] = PeerInfo(b.alias, b.pubFp, b.createdAt)
         val aliasKey = b.alias.lowercase(Locale.US)
@@ -545,6 +556,7 @@ object ChainEngine {
       txIdFirstClaim = txIdFirstClaim,
       burnedHeights = burnedHeights,
       conflictHeights = conflictHeights,
+      hiddenInvalidCount = hiddenInvalidCount,
     )
   }
 

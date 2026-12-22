@@ -244,6 +244,24 @@ fun ChatScreen(
       contentPadding = PaddingValues(12.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+      if (!state.transportSettings.showInvalid && state.folded.hiddenInvalidCount > 0) {
+        item(key = "__hidden_invalid__") {
+          Surface(
+            color = OpenBitColors.Surface,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              text = "[${state.folded.hiddenInvalidCount} unauthenticated blocks hidden]",
+              color = OpenBitColors.TextMuted,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 11.5.sp,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+          }
+        }
+      }
+
       if (visibleBlocks.isEmpty()) {
         item {
           Surface(

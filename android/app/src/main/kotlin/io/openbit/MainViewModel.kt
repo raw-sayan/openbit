@@ -51,6 +51,7 @@ data class TransportSettings(
   val torEnabled: Boolean = false,
   val proxyUrl: String = TransportClient.DEFAULT_TOR_PROXY,
   val allowLegacyV2: Boolean = false,
+  val showInvalid: Boolean = false,
 )
 
 data class VaultSession(
@@ -129,6 +130,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         proxyUrl = prefs.getString("proxyUrl", TransportClient.DEFAULT_TOR_PROXY)
           .orEmpty().ifBlank { TransportClient.DEFAULT_TOR_PROXY },
         allowLegacyV2 = prefs.getBoolean("allowLegacyV2", false),
+        showInvalid = prefs.getBoolean("showInvalid", false),
       ),
     ),
   )
@@ -196,7 +198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun saveTransportSettings(relayUrl: String, torEnabled: Boolean, proxyUrl: String) {
     val cleanRelay = relayUrl.trim()
     val cleanProxy = proxyUrl.trim().ifEmpty { TransportClient.DEFAULT_TOR_PROXY }
-    val legacyV2 = _uiState.value.transportSettings.allowLegacyV2
+    val cur = _uiState.value.transportSettings
     prefs.edit()
       .putString("relayUrl", cleanRelay)
       .putBoolean("torEnabled", torEnabled)
@@ -204,7 +206,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       .apply()
     _uiState.update {
       it.copy(
-        transportSettings = TransportSettings(cleanRelay, torEnabled, cleanProxy, legacyV2),
+        transportSettings = TransportSettings(cleanRelay, torEnabled, cleanProxy, cur.allowLegacyV2, cur.showInvalid),
       )
     }
   }
@@ -213,6 +215,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     prefs.edit().putBoolean("allowLegacyV2", enabled).apply()
     _uiState.update { st ->
       st.copy(transportSettings = st.transportSettings.copy(allowLegacyV2 = enabled))
+    }
+  }
+
+  fun setShowInvalid(enabled: Boolean) {
+    prefs.edit().putBoolean("showInvalid", enabled).apply()
+    _uiState.update { st ->
+      val nextSt = st.transportSettings.copy(showInvalid = enabled)
+      val s = session
+      val nextFolded = if (s != null) {
+        ChainEngine.foldBlocks(
+          decodedHistory,
+          s.identity.pubFp,
+          s.alias,
+          localVerifications = localVerifications,
+          showInvalid = enabled,
+        )
+      } else {
+        st.folded
+      }
+      st.copy(transportSettings = nextSt, folded = nextFolded)
     }
   }
 
@@ -570,7 +592,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           ttl > 0 && !b.burnedLocally
         }
         if (hasActiveDrop) {
-          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias, now, localVerifications)
+          val folded = ChainEngine.foldBlocks(
+            decodedHistory,
+            s.identity.pubFp,
+            s.alias,
+            now,
+            localVerifications,
+            showInvalid = _uiState.value.transportSettings.showInvalid,
+          )
           for (i in decodedHistory.indices) {
             if (decodedHistory[i].height in folded.burnedHeights && !decodedHistory[i].burnedLocally) {
               decodedHistory[i] = decodedHistory[i].copy(text = "", meta = null, burnedLocally = true)
@@ -657,7 +686,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sentSinceRekey = 0
           }
           val s = session ?: return
-          val folded = ChainEngine.foldBlocks(decodedHistory, s.identity.pubFp, s.alias, localVerifications = localVerifications)
+          val folded = ChainEngine.foldBlocks(
+            decodedHistory,
+            s.identity.pubFp,
+            s.alias,
+            localVerifications = localVerifications,
+            showInvalid = _uiState.value.transportSettings.showInvalid,
+          )
           _uiState.update {
             it.copy(
               epoch = s.bundle.epoch,
@@ -752,7 +787,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           _uiState.update { it.copy(notice = NoticeBanner("usage: /nick <alias>", true)) }
         } else {
           session = active.copy(alias = next)
-          val folded = ChainEngine.foldBlocks(decodedHistory, active.identity.pubFp, next, localVerifications = localVerifications)
+          val folded = ChainEngine.foldBlocks(
+            decodedHistory,
+            active.identity.pubFp,
+            next,
+            localVerifications = localVerifications,
+            showInvalid = _uiState.value.transportSettings.showInvalid,
+          )
           _uiState.update {
             it.copy(alias = next, folded = folded, notice = NoticeBanner("Alias rotated → @$next"))
           }
