@@ -1,0 +1,91 @@
+{
+  "v4Kdf": {
+    "phrase": "epoch drift flint ember",
+    "passcode": "INDD-4982",
+    "kdfSalt": "00112233445566778899aabbccddeeff",
+    "params": {
+      "m": 32768,
+      "t": 2,
+      "p": 1,
+      "dkLen": 32
+    },
+    "argon2RawHex": "8819efe760b33017698fbfa7dcab7b8e399c390208c2c047ccc94938d35c1ea2",
+    "gateId": "bd07f0915f174be445b04e4cdd815d4fea645e531f8f8b964b5b86de377f5e96",
+    "authHex": "f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed",
+    "cipherHex": "7336ef6c867e4fdb066ae6d3e4051f11733c85626ba25df13144ecba9ec788f8",
+    "tagHex": "3a67637449b3fcc78e5bc99fa6b6ecc4b0b388bffda41f1f15dda5adb3d1d443",
+    "ratchetHex": "42c2a0b492fa4f8b5effa637202aa900acd2b2c4c74272a98d594689e50fd944",
+    "gateVerifierHex": "488dc0efb840ae9db23e2fda36ad06c26a1f902a977064376585d7868bfb3a9b"
+  },
+  "v3Envelope": {
+    "version": 3,
+    "kind": "pay",
+    "alias": "kazo42",
+    "pubB64": "BOryyG3lUnZzFR8p7NYaLgLx2+F7cYK33QVTtXloOgnBMhFRCvY1zY8DaF1itRJkvXgbMIXTOR6wj7cNuKE2cEE=",
+    "pubFp": "6c60097fb4951490cc05b23cf55986ca5b147b62d74c3ef907181c767ddf2fea",
+    "clientSeq": "seqv3_vector_01",
+    "t": "25000 sats",
+    "meta": {
+      "a": {
+        "b": 2,
+        "c": 3
+      },
+      "z": 1
+    },
+    "ttl": 300,
+    "epoch": 2,
+    "roomFp": "f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed",
+    "canonicalJson": "[3,\"pay\",\"kazo42\",\"6c60097fb4951490cc05b23cf55986ca5b147b62d74c3ef907181c767ddf2fea\",\"seqv3_vector_01\",\"25000 sats\",{\"a\":{\"b\":2,\"c\":3},\"z\":1},300,2,\"f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed\"]",
+    "sigB64": "SDt5C0Glm04P6bk3NDPAogKoWZ+ENoTk/4pc7Te83ypqWwfdtjz/qWIYaUrrMR7vgcPJVrzbk1FHF9hMB+enYw=="
+  },
+  "paddingBuckets": [
+    {
+      "inputLen": 0,
+      "paddedLen": 1024
+    },
+    {
+      "inputLen": 100,
+      "paddedLen": 1024
+    },
+    {
+      "inputLen": 1024,
+      "paddedLen": 1024
+    },
+    {
+      "inputLen": 1025,
+      "paddedLen": 4096
+    },
+    {
+      "inputLen": 4096,
+      "paddedLen": 4096
+    },
+    {
+      "inputLen": 4097,
+      "paddedLen": 14400
+    },
+    {
+      "inputLen": 14400,
+      "paddedLen": 14400
+    },
+    {
+      "inputLen": 14401,
+      "paddedLen": 28800
+    }
+  ],
+  "bolt11": {
+    "valid": {
+      "invoice": "lnbc2500u1p45n5sqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqxzjvhqq3v03g537q3k5yx5g7xsz6l2arlsgal3ju6ptt29224u9phralr4jyddyp53xgq9xpd2kf5e5v23d7aqa5kfxpdkqt9pa9g2wxvr4flcpv8as62",
+      "nowSec": 1800000100,
+      "sats": 250000,
+      "paymentHash": "9a2db2e23f1504cd056606553ac049c5e718e8f9ce9233876df1a7a1821af885"
+    },
+    "expired": {
+      "invoice": "lnbc2500u1pj48ugqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqzpuh5rk9aylr2fknvcv33aanqqrpjnn4aqfstg05m9aww0vhwtq27rj0k7lwh6vqav64nxn4dk2n8uph3gudnz35uj3vgvras6mwzgc8vsqyld64g",
+      "nowSec": 1800000100
+    },
+    "testnet": {
+      "invoice": "lntb2500u1p45n5sqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqxzjvhqqsjxpv07705zwgk20cn2422efat5uhvg3ucrn4pps8y8xytnyq4ehsff70rfkwfqn5rnf8wtc58putn4czgcc8adjewps7lxn3vhmgmcp8v6tvr",
+      "nowSec": 1800000100
+    }
+  }
+}

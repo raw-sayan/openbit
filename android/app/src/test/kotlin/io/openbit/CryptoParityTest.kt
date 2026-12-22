@@ -1,13 +1,18 @@
 package io.openbit
 
+import io.openbit.btc.BtcEngine
+import io.openbit.btc.LightningResult
 import io.openbit.crypto.CryptoEngine
 import io.openbit.net.RawBlock
 import io.openbit.state.ChainEngine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -15,6 +20,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class CryptoParityTest {
   companion object {
@@ -401,5 +407,89 @@ class CryptoParityTest {
     val shown = ChainEngine.foldBlocks(all, showInvalid = true)
     assertEquals(all.size, shown.visibleBlocks.size)
     assertEquals(1, shown.peers.size)
+  }
+
+  @Test
+  fun sharedProtocolV4JsonVectorsMatchKotlinExactly() {
+    val vectorFile = listOf(
+      File("tests/vectors/protocol-v4.json"),
+      File("../tests/vectors/protocol-v4.json"),
+      File("../../tests/vectors/protocol-v4.json"),
+    ).firstOrNull { it.exists() }
+      ?: error("Cannot locate tests/vectors/protocol-v4.json from working dir ${File(".").absolutePath}")
+
+    val doc = Json.parseToJsonElement(vectorFile.readText()).jsonObject
+
+    // 1. v4 Argon2id + HKDF labels
+    val v4 = doc["v4Kdf"]!!.jsonObject
+    val phrase = v4["phrase"]!!.jsonPrimitive.content
+    val passcode = v4["passcode"]!!.jsonPrimitive.content
+    val kdfSalt = v4["kdfSalt"]!!.jsonPrimitive.content
+    val rawArgon2 = CryptoEngine.deriveArgon2id(
+      password = "$phrase::pin:$passcode",
+      saltBytes = CryptoEngine.fromHex(kdfSalt),
+    )
+    assertEquals(v4["argon2RawHex"]!!.jsonPrimitive.content, CryptoEngine.toHex(rawArgon2))
+    val creds = CryptoEngine.computeGateCredentials(phrase, passcode, version = "v4", kdfSalt = kdfSalt)
+    assertEquals(v4["gateId"]!!.jsonPrimitive.content, creds.gateId)
+    assertEquals(v4["authHex"]!!.jsonPrimitive.content, creds.bundle.fingerprint)
+    assertEquals(v4["cipherHex"]!!.jsonPrimitive.content, CryptoEngine.toHex(creds.bundle.aesKeyBytes))
+    assertEquals(v4["tagHex"]!!.jsonPrimitive.content, CryptoEngine.toHex(creds.bundle.tagKeyBytes))
+    assertEquals(v4["ratchetHex"]!!.jsonPrimitive.content, CryptoEngine.toHex(creds.bundle.ratchetKeyBytes))
+    assertEquals(v4["gateVerifierHex"]!!.jsonPrimitive.content, creds.verifier)
+
+    // 2. V3 canonical envelope, pubFp derivation & ECDSA P-256 verification
+    val env = doc["v3Envelope"]!!.jsonObject
+    val canonical = CryptoEngine.canonicalEnvelopeV3(
+      version = env["version"]!!.jsonPrimitive.int,
+      kind = env["kind"]!!.jsonPrimitive.content,
+      alias = env["alias"]!!.jsonPrimitive.content,
+      pubFp = env["pubFp"]!!.jsonPrimitive.content,
+      clientSeq = env["clientSeq"]!!.jsonPrimitive.content,
+      t = env["t"]!!.jsonPrimitive.content,
+      meta = env["meta"]!!.jsonObject,
+      ttl = env["ttl"]!!.jsonPrimitive.int,
+      epoch = env["epoch"]!!.jsonPrimitive.int,
+      roomFp = env["roomFp"]!!.jsonPrimitive.content,
+    )
+    assertEquals(env["canonicalJson"]!!.jsonPrimitive.content, canonical)
+    val pubB64 = env["pubB64"]!!.jsonPrimitive.content
+    assertEquals(env["pubFp"]!!.jsonPrimitive.content, CryptoEngine.derivePubFpFromRawPub(pubB64))
+    assertTrue(CryptoEngine.verifyEnvelope(pubB64, env["sigB64"]!!.jsonPrimitive.content, canonical))
+
+    // 3. Ciphertext padding buckets
+    for (el in doc["paddingBuckets"]!!.jsonArray) {
+      val row = el.jsonObject
+      val inputLen = row["inputLen"]!!.jsonPrimitive.int
+      val paddedLen = row["paddedLen"]!!.jsonPrimitive.int
+      assertEquals(paddedLen, CryptoEngine.padPlaintext(ByteArray(inputLen)).size)
+    }
+
+    // 4. BOLT-11 parse results
+    val bolt = doc["bolt11"]!!.jsonObject
+    val validVec = bolt["valid"]!!.jsonObject
+    val lnValid = BtcEngine.parseLightningInvoice(
+      validVec["invoice"]!!.jsonPrimitive.content,
+      nowSec = validVec["nowSec"]!!.jsonPrimitive.long,
+    )
+    assertTrue(lnValid is LightningResult.Valid)
+    val lnOk = lnValid as LightningResult.Valid
+    assertEquals(validVec["sats"]!!.jsonPrimitive.long, lnOk.sats)
+    assertEquals(validVec["paymentHash"]!!.jsonPrimitive.content, lnOk.paymentHash)
+
+    val expiredVec = bolt["expired"]!!.jsonObject
+    assertTrue(
+      BtcEngine.parseLightningInvoice(
+        expiredVec["invoice"]!!.jsonPrimitive.content,
+        nowSec = expiredVec["nowSec"]!!.jsonPrimitive.long,
+      ) is LightningResult.Invalid,
+    )
+    val testnetVec = bolt["testnet"]!!.jsonObject
+    assertTrue(
+      BtcEngine.parseLightningInvoice(
+        testnetVec["invoice"]!!.jsonPrimitive.content,
+        nowSec = testnetVec["nowSec"]!!.jsonPrimitive.long,
+      ) is LightningResult.Invalid,
+    )
   }
 }

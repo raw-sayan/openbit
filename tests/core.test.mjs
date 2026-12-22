@@ -3486,3 +3486,94 @@ test("Item 5: forged or replayed blocks of any kind must not mutate ledger state
     await new Promise((resolve) => server.close(() => resolve()));
   }
 });
+
+test("Item 7: shared protocol-v4 JSON vectors verify v4 Argon2id+HKDF, V3 envelope, pubFp, padding, and BOLT-11", async () => {
+  const vecPath = path.resolve(process.cwd(), "tests/vectors/protocol-v4.json");
+  const vec = JSON.parse(fs.readFileSync(vecPath, "utf8"));
+
+  // 1. v4 Argon2id + all HKDF label outputs
+  const k = vec.v4Kdf;
+  const rawArgon2 = await deriveArgon2id(`${k.phrase}::pin:${k.passcode}`, k.kdfSalt, k.params);
+  assert.equal(Buffer.from(rawArgon2).toString("hex"), k.argon2RawHex);
+  const creds = await computeGateCredentials(k.phrase, k.passcode, {
+    version: "v4",
+    kdfSalt: k.kdfSalt,
+  });
+  assert.equal(creds.gateId, k.gateId);
+  assert.equal(creds.bundle.fingerprint, k.authHex);
+  assert.equal(creds.verifier, k.gateVerifierHex);
+
+  const subtle = nodeCrypto.webcrypto.subtle;
+  const enc = new TextEncoder();
+  const master = await subtle.importKey("raw", rawArgon2, "HKDF", false, ["deriveBits"]);
+  const hkdfSalt = enc.encode("openbit::hkdf::v4");
+  const expandHex = async (info) =>
+    Buffer.from(
+      await subtle.deriveBits(
+        { name: "HKDF", hash: "SHA-256", salt: hkdfSalt, info: enc.encode(info) },
+        master,
+        256,
+      ),
+    ).toString("hex");
+  assert.equal(await expandHex("openbit:v4:auth"), k.authHex);
+  assert.equal(await expandHex("openbit:v4:cipher"), k.cipherHex);
+  assert.equal(await expandHex("openbit:v4:tag"), k.tagHex);
+  assert.equal(await expandHex("openbit:v4:ratchet"), k.ratchetHex);
+  assert.equal(await expandHex("openbit:v4:gate-verifier"), k.gateVerifierHex);
+
+  // 2. V3 canonical envelope, pubFp derivation & ECDSA P-256 signature verification
+  const v3 = vec.v3Envelope;
+  assert.equal(
+    canonicalEnvelopeV3({
+      version: v3.version,
+      kind: v3.kind,
+      alias: v3.alias,
+      pubFp: v3.pubFp,
+      clientSeq: v3.clientSeq,
+      t: v3.t,
+      meta: { z: 1, a: { c: 3, b: 2 } },
+      ttl: v3.ttl,
+      epoch: v3.epoch,
+      roomFp: v3.roomFp,
+    }),
+    v3.canonicalJson,
+  );
+  assert.equal(await verifyEnvelope(v3.pubB64, v3.sigB64, v3.canonicalJson), true);
+  const res = await verifyPayloadEnvelope(
+    {
+      v: v3.version,
+      kind: v3.kind,
+      alias: v3.alias,
+      pubFp: v3.pubFp,
+      clientSeq: v3.clientSeq,
+      t: v3.t,
+      meta: { z: 1, a: { c: 3, b: 2 } },
+      ttl: v3.ttl,
+      epoch: v3.epoch,
+      pub: v3.pubB64,
+      sig: v3.sigB64,
+    },
+    { roomFp: v3.roomFp, roomKdfVersion: 4 },
+  );
+  assert.equal(res.valid, true);
+  assert.equal(res.derivedPubFp, v3.pubFp);
+
+  // 3. Ciphertext padding buckets
+  for (const row of vec.paddingBuckets) {
+    assert.equal(padPlaintext(new Uint8Array(row.inputLen)).length, row.paddedLen);
+  }
+
+  // 4. BOLT-11 parse results
+  const lnOk = parseLightningInvoice(vec.bolt11.valid.invoice, { nowSec: vec.bolt11.valid.nowSec });
+  assert.equal(lnOk.valid, true);
+  assert.equal(lnOk.sats, vec.bolt11.valid.sats);
+  assert.equal(lnOk.paymentHash, vec.bolt11.valid.paymentHash);
+  assert.equal(
+    parseLightningInvoice(vec.bolt11.expired.invoice, { nowSec: vec.bolt11.expired.nowSec }).valid,
+    false,
+  );
+  assert.equal(
+    parseLightningInvoice(vec.bolt11.testnet.invoice, { nowSec: vec.bolt11.testnet.nowSec }).valid,
+    false,
+  );
+});
