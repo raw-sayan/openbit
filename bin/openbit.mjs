@@ -1202,7 +1202,7 @@ async function startTerminalChat(
             if (txid) {
               const shortTx = `${txid.slice(0, 8)}…${txid.slice(-6)}`;
               logLine(
-                `${C.dim}[${time}]${C.reset} ${C.amber}${sender}${C.reset}${tag}${warn} ${C.cyan}[settle #${targetH}]${C.reset}: ${C.amber}peer claimed txid${C.reset} (${paid}${shortTx} · unverified locally — run /verifytx ${targetH} ${txid})`,
+                `${C.dim}[${time}]${C.reset} ${C.amber}${sender}${C.reset}${tag}${warn} ${C.cyan}[settle #${targetH}]${C.reset}: ${C.amber}peer claimed txid${C.reset} (${paid}${shortTx} · unverified & claimant unproven on-chain — run /verifytx ${targetH} ${txid})`,
               );
             } else {
               logLine(
@@ -2419,7 +2419,7 @@ ${C.green}${C.bold}Bitcoin & Payments (BTC-only):${C.reset}
   ${C.bold}/wallet disconnect${C.reset}           Disconnect & wipe local NWC wallet vault
   ${C.bold}/qr${C.reset} [block#]                 Show scannable wallet QR code for a payment
   ${C.bold}/open${C.reset} [block#]               Launch Desktop Wallet (bitcoin:/lightning: URI)
-  ${C.bold}/verifytx${C.reset} [block#] <txid>    Check a Bitcoin transaction ID on Mempool
+  ${C.bold}/verifytx${C.reset} [block#] <txid> [bh] Check a Bitcoin txid on Mempool or Core RPC
   ${C.bold}/settle${C.reset} [block#]             Mark a Lightning payment as paid
 
 ${C.green}${C.bold}Chat & Security:${C.reset}
@@ -2971,11 +2971,23 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
             previouslyConfirmed: Boolean(prevLocal?.verifiedOnChain),
             btcRpcUrl,
             btcRpcAuth,
+            blockHash: cryptoCmd.blockHash ?? "",
           },
           txFetcher,
         );
         txSpin.stop();
 
+        if (res.state === SETTLEMENT_STATES.REORGED) {
+          recordLocalSettlementVerification(ledgerState, {
+            target: block.height,
+            actor: identity.pubFp,
+            verification: res,
+          });
+          logLine(
+            `${C.alert}⚠ REORGED:${C.reset} ${sanitizeTerminalText(res.error ?? "Previously confirmed tx missing on Bitcoin Core node")}`,
+          );
+          return;
+        }
         if (!res.ok || !res.found) {
           logLine(
             `${C.alert}✗ ${sanitizeTerminalText(res.error ?? "Transaction not found")}${C.reset}`,
@@ -3000,7 +3012,7 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
           return;
         }
         logLine(
-          `${C.green}✓ ${res.state}:${C.reset} ${formatSats(res.paidSats)} (${res.confirmations} conf via ${res.verificationSource})`,
+          `${C.green}✓ ${res.state}:${C.reset} addr received ${formatSats(res.paidSats)} (${res.confirmations} conf via ${res.verificationSource} · claimant self-reported)`,
         );
         await sendEnvelope("settle", `settled (${res.state})`, {
           target: block.height,

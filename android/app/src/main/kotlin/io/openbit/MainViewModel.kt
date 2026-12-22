@@ -1197,7 +1197,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           put("verificationSource", JsonPrimitive(res.verificationSource))
         },
       )
-      _uiState.update { it.copy(notice = NoticeBanner("✓ ${res.state} (${res.confirmations} conf via ${res.verificationSource})")) }
+      _uiState.update { it.copy(notice = NoticeBanner("✓ ${res.state}: addr received ${BtcEngine.formatSats(res.paidSats)} (${res.confirmations} conf · claimant self-reported)")) }
     }
   }
 

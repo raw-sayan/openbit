@@ -2012,10 +2012,41 @@ test("Phase 4: confirmation policy (0-conf MEMPOOL_SEEN vs CONFIRMED/FINAL/REORG
   assert.equal(r6.confirmations, 6);
   assert.equal(r6.state, SETTLEMENT_STATES.FINAL);
 
-  // Missing tx after prior confirm transitions to REORGED
-  const rReorg = await verifyTxOnMempool(
+  // Non-authoritative mempool.space 404 must NOT downgrade previouslyConfirmed to REORGED (Task 3a)
+  const rNonAuth404 = await verifyTxOnMempool(
     { txid, address: addr1, minSats: 25_000, previouslyConfirmed: true },
     async () => new Response("Not found", { status: 404 }),
+  );
+  assert.equal(rNonAuth404.ok, false);
+  assert.equal(rNonAuth404.state, SETTLEMENT_STATES.UNVERIFIED);
+
+  // Authoritative Bitcoin Core RPC (-5 missing tx) after prior confirm transitions to REORGED
+  const rReorg = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      previouslyConfirmed: true,
+      btcRpcUrl: "http://127.0.0.1:8332",
+    },
+    async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "getindexinfo") {
+        return new Response(
+          JSON.stringify({ result: { txindex: { synced: true } }, error: null }),
+          {
+            status: 200,
+          },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          result: null,
+          error: { code: -5, message: "No such mempool or blockchain transaction" },
+        }),
+        { status: 200 },
+      );
+    },
   );
   assert.equal(rReorg.ok, false);
   assert.equal(rReorg.state, SETTLEMENT_STATES.REORGED);
@@ -4153,4 +4184,104 @@ test("Task 2: NWC vault requires strong passphrase by default, enforces atomic 0
   } finally {
     fs.rmSync(tmpVault, { recursive: true, force: true });
   }
+});
+
+test("Task 3: on-chain split front-running reproduction, non-authoritative 404 must not downgrade to REORGED, and blockHash wired end-to-end", async () => {
+  // 1. Reproduce on-chain split txid attribution limitation (first settle claimant takes txIdFirstClaim)
+  const alice = await createIdentity();
+  const bob = await createIdentity();
+  const mallory = await createIdentity();
+  const splitAddr = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+  const txid = "d".repeat(64);
+  const st = createTerminalLedgerState();
+  applyBlockToLedgerState(st, {
+    height: 1,
+    alias: "alice",
+    pubFp: alice.pubFp,
+    kind: "split",
+    text: "dinner split",
+    meta: {
+      sats: 30_000,
+      asset: "BTC",
+      address: splitAddr,
+      participants: [alice.pubFp, bob.pubFp, mallory.pubFp].sort(),
+      participantCount: 3,
+      perPeerSats: 10_000,
+    },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  // Mallory sees txid from Bob in mempool and front-runs the settle event
+  applyBlockToLedgerState(st, {
+    height: 2,
+    alias: "mallory",
+    pubFp: mallory.pubFp,
+    kind: "settle",
+    text: "settled",
+    meta: { target: 1, txid, paidSats: 10_000, confirmations: 1 },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  applyBlockToLedgerState(st, {
+    height: 3,
+    alias: "bob",
+    pubFp: bob.pubFp,
+    kind: "settle",
+    text: "settled",
+    meta: { target: 1, txid, paidSats: 10_000, confirmations: 1 },
+    createdAt: new Date().toISOString(),
+    sigValid: true,
+    shredded: false,
+  });
+  assert.equal(Boolean(st.settlements.get(1)?.get(mallory.pubFp)?.replayBlocked), false);
+  assert.equal(st.settlements.get(1)?.get(bob.pubFp)?.replayBlocked, true);
+  assert.equal(st.txIdFirstClaim.get(txid)?.actor, mallory.pubFp);
+
+  // 2. Non-authoritative mempool.space 404 with previouslyConfirmed must return UNVERIFIED, never REORGED
+  const nonAuth404 = await verifyTxOnMempool(
+    { txid, address: splitAddr, minSats: 10_000, previouslyConfirmed: true },
+    async () => new Response("Not found", { status: 404 }),
+  );
+  assert.equal(nonAuth404.ok, false);
+  assert.equal(nonAuth404.authoritative, false);
+  assert.equal(nonAuth404.state, SETTLEMENT_STATES.UNVERIFIED);
+
+  // 3. /verifytx parser forwards optional 64-hex blockHash, which verifyTxOnMempool sends as 3rd getrawtransaction arg
+  const blockHash = "e".repeat(64);
+  const parsedVerify = parseTerminalCryptoCommand(`/verifytx 5 ${txid} ${blockHash}`, st);
+  assert.equal(parsedVerify?.type, "verifytx");
+  assert.equal(parsedVerify?.height, 5);
+  assert.equal(parsedVerify?.txid, txid);
+  assert.equal(parsedVerify?.blockHash, blockHash);
+
+  let seenRpcParams = null;
+  const rpcWithBlockHash = await verifyTxOnMempool(
+    {
+      txid: parsedVerify.txid,
+      address: splitAddr,
+      minSats: 10_000,
+      btcRpcUrl: "http://127.0.0.1:18443",
+      blockHash: parsedVerify.blockHash,
+    },
+    async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "getrawtransaction") seenRpcParams = body.params;
+      return new Response(
+        JSON.stringify({
+          result: {
+            txid,
+            confirmations: 1,
+            vout: [{ value: 0.0001, scriptPubKey: { address: splitAddr } }],
+          },
+          error: null,
+        }),
+        { status: 200 },
+      );
+    },
+  );
+  assert.deepEqual(seenRpcParams, [txid, true, blockHash]);
+  assert.equal(rpcWithBlockHash.state, SETTLEMENT_STATES.CONFIRMED);
+  assert.equal(rpcWithBlockHash.claimantUnprovenOnChain, true);
 });

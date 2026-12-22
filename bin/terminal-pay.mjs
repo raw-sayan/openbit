@@ -77,7 +77,7 @@ function convertBits(data, fromBits, toBits, pad) {
  * Rejects testnet (`tb1`), regtest (`bcrt1`), legacy (`1...`/`3...`), mixed case,
  * and any checksum or witness-program length error.
  */
-export function validateBtcAddress(raw) {
+export function validateBtcAddress(raw, { allowRegtest = false } = {}) {
   const trimmed = String(raw ?? "").trim();
   if (!trimmed) {
     return { valid: false, reason: "Bitcoin address is required" };
@@ -94,7 +94,7 @@ export function validateBtcAddress(raw) {
 
   const lower = trimmed.toLowerCase();
 
-  if (lower.startsWith("tb1") || lower.startsWith("bcrt1")) {
+  if (lower.startsWith("tb1") || (!allowRegtest && lower.startsWith("bcrt1"))) {
     return {
       valid: false,
       reason: "Testnet/regtest addresses are blocked — mainnet bc1 addresses only",
@@ -113,7 +113,7 @@ export function validateBtcAddress(raw) {
   }
 
   const hrp = lower.slice(0, pos);
-  if (hrp !== "bc") {
+  if (hrp !== "bc" && !(allowRegtest && hrp === "bcrt")) {
     return { valid: false, reason: "Only Bitcoin mainnet (bc1...) addresses are accepted" };
   }
 
@@ -1308,19 +1308,53 @@ export function parseTerminalCryptoCommand(rawLine, state) {
   if (head === "/verifytx") {
     const tokens = rest.split(/\s+/).filter(Boolean);
     if (tokens.length === 1 && isValidTxId(tokens[0])) {
-      return { type: "verifytx", height: null, txid: tokens[0].toLowerCase() };
+      return { type: "verifytx", height: null, txid: tokens[0].toLowerCase(), blockHash: "" };
     }
     if (tokens.length === 2) {
+      if (isValidTxId(tokens[0]) && isValidTxId(tokens[1])) {
+        return {
+          type: "verifytx",
+          height: null,
+          txid: tokens[0].toLowerCase(),
+          blockHash: tokens[1].toLowerCase(),
+        };
+      }
       const hStr = tokens[0].replace(/^#/, "");
       if (!/^\d+$/.test(hStr)) {
-        return { type: "error", message: "usage: /verifytx [block#] <64-char-txid>" };
+        return {
+          type: "error",
+          message: "usage: /verifytx [block#] <64-char-txid> [64-char-blockHash]",
+        };
       }
       if (!isValidTxId(tokens[1])) {
         return { type: "error", message: "Invalid txid — expected 64-character hex Bitcoin txid" };
       }
-      return { type: "verifytx", height: Number(hStr), txid: tokens[1].toLowerCase() };
+      return {
+        type: "verifytx",
+        height: Number(hStr),
+        txid: tokens[1].toLowerCase(),
+        blockHash: "",
+      };
     }
-    return { type: "error", message: "usage: /verifytx [block#] <64-char-txid>" };
+    if (tokens.length === 3) {
+      const hStr = tokens[0].replace(/^#/, "");
+      if (!/^\d+$/.test(hStr) || !isValidTxId(tokens[1]) || !isValidTxId(tokens[2])) {
+        return {
+          type: "error",
+          message: "usage: /verifytx [block#] <64-char-txid> [64-char-blockHash]",
+        };
+      }
+      return {
+        type: "verifytx",
+        height: Number(hStr),
+        txid: tokens[1].toLowerCase(),
+        blockHash: tokens[2].toLowerCase(),
+      };
+    }
+    return {
+      type: "error",
+      message: "usage: /verifytx [block#] <64-char-txid> [64-char-blockHash]",
+    };
   }
 
   if (head === "/settle") {
@@ -1431,6 +1465,7 @@ export async function verifyTxOnMempool(
     btcRpcUrl = "",
     btcRpcAuth = "",
     blockHash = "",
+    allowRegtestAddress = false,
   },
   fetcher = fetch,
 ) {
@@ -1441,7 +1476,16 @@ export async function verifyTxOnMempool(
       error: "Invalid txid — expected 64-character hex transaction ID",
     };
   }
-  const addrCheck = validateBtcAddress(address);
+  let canRegtest = false;
+  if (allowRegtestAddress && btcRpcUrl) {
+    try {
+      const u = new URL(btcRpcUrl);
+      canRegtest = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname);
+    } catch {
+      canRegtest = false;
+    }
+  }
+  const addrCheck = validateBtcAddress(address, { allowRegtest: canRegtest });
   if (!addrCheck.valid) {
     return {
       ok: false,
@@ -1622,6 +1666,7 @@ export async function verifyTxOnMempool(
         state,
         verificationSource: "bitcoin-core-rpc",
         authoritative: true,
+        claimantUnprovenOnChain: true,
         blockHeight: null,
       };
     } catch {
@@ -1644,11 +1689,11 @@ export async function verifyTxOnMempool(
         ok: false,
         found: false,
         txid: normTxId,
-        state: previouslyConfirmed ? SETTLEMENT_STATES.REORGED : SETTLEMENT_STATES.INVALID,
+        state: previouslyConfirmed ? SETTLEMENT_STATES.UNVERIFIED : SETTLEMENT_STATES.INVALID,
         verificationSource: "mempool.space (provider-reported)",
         authoritative: false,
         error: previouslyConfirmed
-          ? "Previously seen transaction missing (possible reorg/eviction)"
+          ? "Transaction missing on third-party provider (kept UNVERIFIED; configure Bitcoin Core RPC for authoritative reorg check)"
           : "Transaction not found on Bitcoin mempool or chain",
       };
     }
@@ -1734,6 +1779,7 @@ export async function verifyTxOnMempool(
       state,
       verificationSource: "mempool.space (provider-reported)",
       authoritative: false,
+      claimantUnprovenOnChain: true,
       blockHeight,
     };
   } catch {

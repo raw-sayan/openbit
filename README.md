@@ -98,7 +98,7 @@ The relay is a single untrusted append-only store (not a decentralized consensus
 - **Bitcoin-Only Settlement**:
   - Mainnet Bech32/Bech32m (`bc1q` / `bc1p`) and full BOLT-11 (`lnbc...` with signature, expiry, `payment_hash`, and amount checks) — testnet, regtest, legacy `1.../3...`, and non-BTC tickers are blocked.
   - Explicit settlement states (`REQUESTED` → `MEMPOOL_SEEN` → `CONFIRMING` → `CONFIRMED` → `FINAL` / `REORGED` / `INVALID` / `UNVERIFIED`), confirmation policy (`--min-conf`, default 1), immutable split participant snapshots, TxID replay protection, NIP-44 v2 NWC with explicit NIP-04 fallback, and unconditional `SHA-256(preimage) == payment_hash` verification.
-  - When verifying via Bitcoin Core JSON-RPC (`OPENBIT_BTC_RPC_URL`), the node must run with `-txindex=1` (unless a block hash is supplied) to look up confirmed transactions via `getrawtransaction`. Auth errors, timeouts, missing `-txindex`, or transient network/HTTP errors return `UNVERIFIED` and never downgrade a previously confirmed settlement.
+  - When verifying via Bitcoin Core JSON-RPC (`OPENBIT_BTC_RPC_URL`), the node must run with `-txindex=1` (unless a block hash is supplied via `/verifytx [block#] <txid> [blockHash]`) to look up confirmed transactions via `getrawtransaction`. Auth errors, timeouts, missing `-txindex`, or transient network/HTTP errors return `UNVERIFIED` and never downgrade a previously confirmed settlement. Non-authoritative `mempool.space` 404 responses also keep prior confirmations `UNVERIFIED` rather than `REORGED`. On-chain UTXO verification proves receipt at the target address, not who funded the transaction; use per-payer addresses or Lightning/NWC preimage proofs when sender attribution is required.
 
 ---
 

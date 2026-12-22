@@ -822,9 +822,9 @@ private fun BlockCard(
           for (s in settlements) {
             val txt = when {
               s.replayBlocked || s.state == SettlementState.REPLAY_BLOCKED -> "⚠ ${s.alias}: TxID replay blocked"
-              s.verifiedOnChain -> "✓ ${s.alias}: verified (${s.confirmations ?: 0} conf)"
+              s.verifiedOnChain -> "✓ ${s.alias}: addr received (${s.confirmations ?: 0} conf · claimant self-reported)"
               s.state == SettlementState.CLAIMED_UNVERIFIED && s.txid != null ->
-                "⏳ ${s.alias}: claimed txid ${s.txid.take(8)}… (unverified locally)"
+                "⏳ ${s.alias}: claimed txid ${s.txid.take(8)}… (unverified & claimant unproven on-chain)"
               s.settledVia == "nwc" -> "⚡ ${s.alias}: Paid via NWC${if (s.paidSats != null) " (${BtcEngine.formatSats(s.paidSats)})" else ""}"
               else -> "⚡ ${s.alias}: marked paid"
             }

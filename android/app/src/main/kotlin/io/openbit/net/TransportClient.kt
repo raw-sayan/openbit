@@ -672,8 +672,12 @@ class TransportClient(
           ok = false,
           found = false,
           txid = cleanTx,
-          state = if (previouslyConfirmed) SettlementState.REORGED else SettlementState.INVALID,
-          error = if (previouslyConfirmed) "Previously seen tx missing (possible reorg/eviction)" else "Transaction not found on mempool.space yet",
+          state = if (previouslyConfirmed) SettlementState.UNVERIFIED else SettlementState.INVALID,
+          error = if (previouslyConfirmed) {
+            "Transaction missing on third-party provider (kept UNVERIFIED; use Bitcoin Core RPC for authoritative reorg check)"
+          } else {
+            "Transaction not found on mempool.space yet"
+          },
         )
       }
       if (txRes.status !in 200..299) {

@@ -77,7 +77,7 @@ sealed interface ParsedCommand {
 
   data class Local(val command: String, val rest: String) : ParsedCommand
   data class OpenPaySheet(val tab: String) : ParsedCommand
-  data class VerifyTx(val height: Int?, val txid: String) : ParsedCommand
+  data class VerifyTx(val height: Int?, val txid: String, val blockHash: String? = null) : ParsedCommand
   data class Settle(val height: Int?) : ParsedCommand
   data class Error(val message: String) : ParsedCommand
 }
@@ -805,9 +805,13 @@ object BtcEngine {
         when {
           tokens.size == 1 && isValidTxId(tokens[0]) ->
             ParsedCommand.VerifyTx(null, tokens[0].lowercase(Locale.US))
+          tokens.size == 2 && isValidTxId(tokens[0]) && isValidTxId(tokens[1]) ->
+            ParsedCommand.VerifyTx(null, tokens[0].lowercase(Locale.US), tokens[1].lowercase(Locale.US))
           tokens.size == 2 && Regex("^#?\\d+$").matches(tokens[0]) && isValidTxId(tokens[1]) ->
             ParsedCommand.VerifyTx(tokens[0].removePrefix("#").toInt(), tokens[1].lowercase(Locale.US))
-          else -> ParsedCommand.Error("usage: /verifytx [block#] <64-hex txid>")
+          tokens.size == 3 && Regex("^#?\\d+$").matches(tokens[0]) && isValidTxId(tokens[1]) && isValidTxId(tokens[2]) ->
+            ParsedCommand.VerifyTx(tokens[0].removePrefix("#").toInt(), tokens[1].lowercase(Locale.US), tokens[2].lowercase(Locale.US))
+          else -> ParsedCommand.Error("usage: /verifytx [block#] <64-hex txid> [64-hex blockHash]")
         }
       }
 
