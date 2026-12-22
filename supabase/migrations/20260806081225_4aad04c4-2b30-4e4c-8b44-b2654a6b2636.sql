@@ -70,6 +70,8 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.fetch_blocks(text, bigint);
+
 CREATE OR REPLACE FUNCTION public.fetch_blocks(p_code_hash text, p_after bigint DEFAULT 0)
 RETURNS TABLE (
   id uuid, height bigint, alias text, kind text, ciphertext text,

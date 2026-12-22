@@ -70,14 +70,22 @@ psql "${PSQL_ARGS[@]}" <<'SQL'
 DO $$
 DECLARE
   tbl text;
+  col text;
   op text;
 BEGIN
   SET LOCAL ROLE anon;
   FOR tbl IN SELECT unnest(ARRAY['rooms','messages','room_gates','gate_rate_limits','pow_redeemed','commit_replay']) LOOP
+    SELECT a.attname INTO col
+    FROM pg_attribute a
+    WHERE a.attrelid = format('public.%I', tbl)::regclass
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+    ORDER BY a.attnum ASC
+    LIMIT 1;
     FOR op IN SELECT unnest(ARRAY[
       format('SELECT count(*) FROM public.%I', tbl),
       format('INSERT INTO public.%I DEFAULT VALUES', tbl),
-      format('UPDATE public.%I SET ctid = ctid WHERE false', tbl),
+      format('UPDATE public.%I SET %I = %I WHERE false', tbl, col, col),
       format('DELETE FROM public.%I', tbl)
     ]) LOOP
       BEGIN
@@ -122,13 +130,13 @@ SQL
 
 echo "[6/6] Verifying gate-to-room binding and TTL shredding + verify_chain integrity..."
 psql "${PSQL_ARGS[@]}" <<'SQL'
-CREATE OR REPLACE FUNCTION pg_temp.mine_pow(p_op text, p_target text)
+CREATE OR REPLACE FUNCTION pg_temp.mine_pow(p_op text, p_target text, p_start_nonce bigint DEFAULT 0)
 RETURNS TABLE (ts bigint, nonce bigint)
 LANGUAGE plpgsql
 AS $$
 DECLARE
   v_ts bigint := floor(extract(epoch FROM now()))::bigint;
-  v_nonce bigint := 0;
+  v_nonce bigint := p_start_nonce;
   v_digest text;
 BEGIN
   LOOP
@@ -152,6 +160,39 @@ DECLARE
   v_room_b text := repeat('d', 64);
   v_pow record;
   v_res record;
+BEGIN
+  SET LOCAL ROLE anon;
+
+  SELECT * INTO v_pow FROM pg_temp.mine_pow('claim_gate_and_join', v_gate, 0);
+  PERFORM * FROM public.claim_gate_and_join(
+    v_gate, v_ver, v_room_a, 'sealed', NULL, NULL, v_pow.ts, v_pow.nonce, 4, repeat('01', 16)
+  );
+
+  -- Gate A verifier + wrong room B fingerprint MUST be rejected
+  SELECT * INTO v_pow FROM pg_temp.mine_pow('verify_gate_and_join', v_gate, 0);
+  SELECT * INTO v_res FROM public.verify_gate_and_join(v_gate, v_ver, v_room_b, NULL, v_pow.ts, v_pow.nonce);
+  IF v_res.verified IS TRUE OR v_res.id IS NOT NULL THEN
+    RAISE EXCEPTION 'gate-to-room binding bypassed: wrong room unlocked';
+  END IF;
+
+  -- Gate A verifier + bound room A fingerprint MUST succeed
+  SELECT * INTO v_pow FROM pg_temp.mine_pow('verify_gate_and_join', v_gate, v_pow.nonce + 1);
+  SELECT * INTO v_res FROM public.verify_gate_and_join(v_gate, v_ver, v_room_a, NULL, v_pow.ts, v_pow.nonce);
+  IF v_res.verified IS NOT TRUE OR v_res.id IS NULL THEN
+    RAISE EXCEPTION 'valid gate-to-room verification failed: %', v_res.error_msg;
+  END IF;
+
+  -- Commit block with 1s TTL
+  PERFORM * FROM public.commit_block(v_room_a, 'nd_01020304050607', 'c2VjcmV0', 'aXYxMjM0NTY=', 'msg', 1, 0);
+  RESET ROLE;
+END $$;
+
+SELECT pg_sleep(1.2);
+SELECT public.purge_expired_blocks();
+
+DO $$
+DECLARE
+  v_room_a text := repeat('c', 64);
   v_valid boolean;
   v_blocks bigint;
   v_broken bigint;
@@ -159,34 +200,6 @@ DECLARE
   v_iv text;
   v_shredded boolean;
 BEGIN
-  SET LOCAL ROLE anon;
-
-  SELECT * INTO v_pow FROM pg_temp.mine_pow('claim_gate_and_join', v_gate);
-  PERFORM * FROM public.claim_gate_and_join(
-    v_gate, v_ver, v_room_a, 'sealed', NULL, NULL, v_pow.ts, v_pow.nonce, 4, repeat('01', 16)
-  );
-
-  -- Gate A verifier + wrong room B fingerprint MUST be rejected
-  SELECT * INTO v_pow FROM pg_temp.mine_pow('verify_gate_and_join', v_gate);
-  SELECT * INTO v_res FROM public.verify_gate_and_join(v_gate, v_ver, v_room_b, NULL, v_pow.ts, v_pow.nonce);
-  IF v_res.verified IS TRUE OR v_res.id IS NOT NULL THEN
-    RAISE EXCEPTION 'gate-to-room binding bypassed: wrong room unlocked';
-  END IF;
-
-  -- Gate A verifier + bound room A fingerprint MUST succeed
-  SELECT * INTO v_pow FROM pg_temp.mine_pow('verify_gate_and_join', v_gate);
-  SELECT * INTO v_res FROM public.verify_gate_and_join(v_gate, v_ver, v_room_a, NULL, v_pow.ts, v_pow.nonce);
-  IF v_res.verified IS NOT TRUE OR v_res.id IS NULL THEN
-    RAISE EXCEPTION 'valid gate-to-room verification failed: %', v_res.error_msg;
-  END IF;
-
-  -- Commit block with 1s TTL, wait/expire, purge, assert zero ciphertext & valid verify_chain
-  PERFORM * FROM public.commit_block(v_room_a, 'nd_01020304050607', 'c2VjcmV0', 'aXYxMjM0NTY=', 'msg', 1, 0);
-  PERFORM pg_sleep(1.2);
-  RESET ROLE;
-
-  PERFORM public.purge_expired_blocks();
-
   SET LOCAL ROLE anon;
   SELECT f.ciphertext, f.iv, f.shredded INTO v_ct, v_iv, v_shredded
   FROM public.fetch_blocks(v_room_a, 0) f
