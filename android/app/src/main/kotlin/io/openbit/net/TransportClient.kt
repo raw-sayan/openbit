@@ -39,6 +39,17 @@ private const val MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 private val HEADER_NAME_RE = Regex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 private val CTL_CRLF_RE = Regex("[\\r\\n\\u0000]")
 
+enum class TransportBackend(val prefValue: String) {
+  NOSTR_MESH("nostr-mesh"),
+  RELAY("relay"),
+  SUPABASE("supabase");
+
+  companion object {
+    fun fromPref(raw: String?): TransportBackend =
+      entries.firstOrNull { it.prefValue == raw } ?: NOSTR_MESH
+  }
+}
+
 data class ProxyEndpoint(val host: String, val port: Int)
 
 data class HttpResponse(val status: Int, val body: String)
@@ -339,6 +350,9 @@ class TransportClient(
   val proxyUrl: String = "",
   private val supabaseUrl: String = DEFAULT_SUPABASE_URL,
   private val supabaseKey: String = DEFAULT_SUPABASE_KEY,
+  val backend: TransportBackend = TransportBackend.SUPABASE,
+  val nostrRelays: List<String>? = null,
+  val allowDirect: Boolean = false,
 ) {
   companion object {
     const val DEFAULT_SUPABASE_URL = "https://ysibtufnczfizyxwdkzt.supabase.co"
@@ -378,14 +392,34 @@ class TransportClient(
   private val proxyEndpoint: ProxyEndpoint? = Socks5HttpClient.parseProxyUrl(proxyUrl)
   private val cleanRelay = validateRelayUrl(relayUrl, proxyEndpoint != null)
   private val cleanSupabaseUrl = validateRelayUrl(supabaseUrl, proxyEndpoint != null)
+  val effectiveBackend: TransportBackend = when {
+    cleanRelay.isNotEmpty() -> TransportBackend.RELAY
+    backend == TransportBackend.NOSTR_MESH -> TransportBackend.NOSTR_MESH
+    else -> TransportBackend.SUPABASE
+  }
+  val nostrMesh: NostrMeshTransport? = if (effectiveBackend == TransportBackend.NOSTR_MESH) {
+    NostrMeshTransport(
+      rawRelays = nostrRelays,
+      proxyUrl = proxyUrl,
+      allowDirect = allowDirect,
+    )
+  } else {
+    null
+  }
+  val isNostrMesh: Boolean get() = nostrMesh != null
 
   val modeLabel: String
     get() = when {
+      nostrMesh != null -> nostrMesh.modeLabel
       cleanRelay.isNotEmpty() && proxyEndpoint != null -> "relay+tor"
       cleanRelay.isNotEmpty() -> "relay"
       proxyEndpoint != null -> "supabase+tor"
       else -> "supabase"
     }
+
+  fun close() {
+    nostrMesh?.close()
+  }
 
   suspend fun httpRequest(
     url: String,

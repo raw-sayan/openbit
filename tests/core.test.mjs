@@ -92,6 +92,17 @@ import {
   verifyTxOnMempool,
 } from "../bin/terminal-pay.mjs";
 import {
+  DEFAULT_NOSTR_FANOUT,
+  DEFAULT_NOSTR_RELAYS,
+  computeInnerPayloadHash,
+  createEphemeralNostrEvent,
+  createNostrMeshTransport,
+  deriveNostrBlindedTag,
+  getSubscriptionDayTags,
+  loadNostrRelayPool,
+  parseNostrWrappedBlock,
+} from "../bin/nostr-transport.mjs";
+import {
   TOR_EXPERT_BUNDLE_TARGETS,
   createCliTransport,
   createSocksFetch,
@@ -106,6 +117,7 @@ import {
   validateRelayEndpointUrl,
 } from "../bin/transport.mjs";
 import zlib from "node:zlib";
+import { WebSocketServer } from "ws";
 import { createBlindRelay } from "../relay/server.mjs";
 
 const { createHash, randomBytes } = nodeCrypto;
@@ -4424,4 +4436,452 @@ test("Task 3: on-chain split front-running reproduction, non-authoritative 404 m
   assert.deepEqual(seenRpcParams, [txid, true, blockHash]);
   assert.equal(rpcWithBlockHash.state, SETTLEMENT_STATES.CONFIRMED);
   assert.equal(rpcWithBlockHash.claimantUnprovenOnChain, true);
+});
+
+async function startLocalNostrRelayCluster(count = 3) {
+  const relays = [];
+  for (let i = 0; i < count; i++) {
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise((resolve) => wss.once("listening", resolve));
+    const addr = wss.address();
+    const events = new Map();
+    const sockets = new Set();
+    let acceptEvents = true;
+    wss.on("connection", (ws) => {
+      sockets.add(ws);
+      ws.on("close", () => sockets.delete(ws));
+      ws.on("message", (raw) => {
+        let msg;
+        try {
+          msg = JSON.parse(raw.toString("utf8"));
+        } catch {
+          return;
+        }
+        if (!Array.isArray(msg)) return;
+        if (msg[0] === "EVENT" && msg[1]) {
+          const ev = msg[1];
+          if (acceptEvents) {
+            events.set(ev.id, ev);
+            ws.send(JSON.stringify(["OK", ev.id, true, ""]));
+          } else {
+            ws.send(JSON.stringify(["OK", ev.id, false, "blocked"]));
+          }
+        } else if (msg[0] === "REQ" && msg[1] && msg[2]) {
+          const subId = msg[1];
+          const filter = msg[2];
+          const dTags = Array.isArray(filter["#d"]) ? new Set(filter["#d"]) : null;
+          const since = Number.isInteger(filter.since) ? filter.since : 0;
+          for (const ev of events.values()) {
+            if (since > 0 && ev.created_at < since) continue;
+            if (dTags) {
+              const evD = ev.tags?.find((t) => Array.isArray(t) && t[0] === "d")?.[1];
+              if (!dTags.has(evD)) continue;
+            }
+            ws.send(JSON.stringify(["EVENT", subId, ev]));
+          }
+          ws.send(JSON.stringify(["EOSE", subId]));
+        }
+      });
+    });
+    relays.push({
+      url: `ws://127.0.0.1:${addr.port}`,
+      port: addr.port,
+      events,
+      setAcceptEvents(v) {
+        acceptEvents = v;
+      },
+      async close() {
+        for (const ws of sockets) {
+          try {
+            ws.terminate();
+          } catch {
+            /* ignore */
+          }
+        }
+        await new Promise((resolve) => wss.close(() => resolve()));
+      },
+    });
+  }
+  return relays;
+}
+
+test("Phase 1 Nostr Mesh: shared vectors, ephemeral keys, jitter, day-tag rotation, and fail-closed Tor", async () => {
+  const vectors = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "tests/vectors/protocol-v4.json"), "utf8"),
+  );
+  const nv = vectors.nostrMesh;
+  assert.equal(await deriveNostrBlindedTag(nv.tagKeyHex, nv.dayBucket), nv.blindedTag);
+  assert.equal(await deriveNostrBlindedTag(nv.tagKeyHex, nv.dayBucketNext), nv.blindedTagNext);
+  assert.equal(computeInnerPayloadHash(nv.sampleCiphertext, nv.sampleIv), nv.innerPayloadHash);
+
+  const bundle = await deriveRoomBundle("nostr mesh privacy vector room", { version: "v4" });
+  const nowMs = 1_767_225_600_000;
+  const baseSec = Math.floor(nowMs / 1000);
+  const pubkeys = [];
+  for (let i = 0; i < 12; i++) {
+    const sealed = await seal(bundle.aesKey, { v: 3, msg: i }, epochAad(bundle));
+    const ev = await createEphemeralNostrEvent({
+      ciphertext: sealed.ciphertext,
+      iv: sealed.iv,
+      tagKey: bundle.tagKey,
+      nowMs,
+      jitterWindowSec: 300,
+      powBits: 4,
+    });
+    const parsed = parseNostrWrappedBlock(ev);
+    assert.ok(parsed);
+    pubkeys.push(parsed.outerPubkey);
+    assert.ok(parsed.createdAtSec >= baseSec - 300 && parsed.createdAtSec <= baseSec + 300);
+    assert.ok(ev.tags.some((t) => t[0] === "nonce" && t[2] === "4"));
+  }
+  assert.equal(new Set(pubkeys).size, 12);
+
+  // Forged event content rejected
+  const validEv = await createEphemeralNostrEvent({
+    ciphertext: "Y3Q=",
+    iv: "aXY=",
+    tagKey: bundle.tagKey,
+    powBits: 0,
+  });
+  assert.equal(
+    parseNostrWrappedBlock({
+      ...validEv,
+      content: JSON.stringify({ v: 1, ct: "FORGED", iv: "aXY=" }),
+    }),
+    null,
+  );
+
+  // UTC midnight tag subscription includes yesterday, today, and tomorrow within 15 min of midnight
+  const beforeMidnight = 20445 * 86_400_000 + 86_000_000;
+  const subTags = await getSubscriptionDayTags(bundle.tagKey, beforeMidnight);
+  assert.equal(subTags.length, 3);
+  assert.equal(new Set(subTags).size, 3);
+
+  // Fail-closed Tor enforcement for Nostr Mesh
+  assert.throws(
+    () =>
+      createNostrMeshTransport({
+        relays: ["wss://relay.damus.io"],
+        proxyUrl: "",
+        allowDirect: false,
+      }),
+    /Fail-closed/i,
+  );
+  assert.throws(
+    () =>
+      createCliTransport({
+        mode: "nostr-mesh",
+        nostrRelays: ["wss://relay.damus.io"],
+        proxyUrl: "",
+        allowDirect: false,
+      }),
+    /Fail-closed/i,
+  );
+  assert.throws(
+    () =>
+      createNostrMeshTransport({
+        relays: ["ws://gpatxsm6gqqehe4i7ibqihhtannmhzxrj3zcp7vxrresj4hpeypdrdyd.onion"],
+        proxyUrl: "",
+        allowDirect: true,
+      }),
+    /No usable Nostr relays|\.onion/i,
+  );
+});
+
+test("Phase 1 Nostr Mesh: quorum broadcast survives dropping 2 of 3 relays, deduplicates, and routes .onion via SOCKS5h", async () => {
+  const cluster = await startLocalNostrRelayCluster(3);
+  const bundle = await deriveRoomBundle("quorum drop two relays secret", { version: "v4" });
+
+  // Also wrap relay[0] behind a local SOCKS5h proxy pretending to be a .onion Nostr relay
+  const socksTargets = [];
+  const socksSrv = net.createServer((client) => {
+    let stage = 0;
+    let upstream = null;
+    client.on("data", (chunk) => {
+      if (stage === 0) {
+        stage = 1;
+        client.write(Buffer.from([0x05, 0x00]));
+      } else if (stage === 1) {
+        const atyp = chunk[3] ?? 0;
+        let host = "";
+        let port = 0;
+        if (atyp === 0x03) {
+          const len = chunk[4] ?? 0;
+          host = chunk.subarray(5, 5 + len).toString("utf8");
+          port = chunk.readUInt16BE(5 + len);
+        }
+        socksTargets.push({ atyp, host, port });
+        stage = 2;
+        upstream = net.connect(cluster[0].port, "127.0.0.1", () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+        });
+        upstream.on("data", (d) => client.write(d));
+        upstream.on("end", () => client.end());
+        upstream.on("error", () => client.destroy());
+      } else if (upstream) {
+        upstream.write(chunk);
+      }
+    });
+    client.on("close", () => upstream?.destroy());
+  });
+  await new Promise((resolve) => socksSrv.listen(0, "127.0.0.1", resolve));
+
+  let alice = null;
+  let bob = null;
+  let onionClient = null;
+  try {
+    const urls = cluster.map((r) => r.url);
+    alice = createNostrMeshTransport({ relays: urls, minAcks: 2, fanout: 3, powBits: 4 });
+    bob = createNostrMeshTransport({ relays: urls, minAcks: 2, fanout: 3, powBits: 4 });
+
+    const s1 = await seal(bundle.aesKey, { v: 3, t: "hello-quorum-1" }, epochAad(bundle));
+    const p1 = await alice.publishSealedBlock({
+      ciphertext: s1.ciphertext,
+      iv: s1.iv,
+      tagKey: bundle.tagKey,
+    });
+    assert.ok(p1.ackedRelays.length >= 2);
+
+    // Drop 2 of 3 relays mid-chat!
+    await cluster[0].close();
+    await cluster[1].close();
+
+    // Bob still fetches message 1 from the single surviving relay (cluster[2]) with zero message loss
+    const fetched = await bob.fetchSealedBlocks({ tagKey: bundle.tagKey });
+    assert.equal(fetched.blocks.length, 1);
+    assert.equal(fetched.blocks[0].innerHash, p1.innerHash);
+    const opened = await open(
+      bundle.aesKey,
+      fetched.blocks[0].ciphertext,
+      fetched.blocks[0].iv,
+      epochAad(bundle),
+    );
+    assert.equal(opened?.t, "hello-quorum-1");
+
+    // Verify SOCKS5h ATYP=0x03 remote DNS routing for .onion Nostr relay
+    const socksPort = socksSrv.address().port;
+    const cluster2 = await startLocalNostrRelayCluster(1);
+    try {
+      // Rewire proxy target via a fresh cluster relay for .onion test
+      const onionSockSrv = net.createServer((client) => {
+        let stage = 0;
+        let upstream = null;
+        client.on("data", (chunk) => {
+          if (stage === 0) {
+            stage = 1;
+            client.write(Buffer.from([0x05, 0x00]));
+          } else if (stage === 1) {
+            const len = chunk[4] ?? 0;
+            const host = chunk.subarray(5, 5 + len).toString("utf8");
+            const port = chunk.readUInt16BE(5 + len);
+            socksTargets.push({ atyp: chunk[3], host, port });
+            stage = 2;
+            upstream = net.connect(cluster2[0].port, "127.0.0.1", () => {
+              client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+            });
+            upstream.on("data", (d) => client.write(d));
+            upstream.on("end", () => client.end());
+            upstream.on("error", () => client.destroy());
+          } else if (upstream) {
+            upstream.write(chunk);
+          }
+        });
+        client.on("close", () => upstream?.destroy());
+      });
+      await new Promise((resolve) => onionSockSrv.listen(0, "127.0.0.1", resolve));
+      try {
+        onionClient = createCliTransport({
+          mode: "nostr-mesh",
+          nostrRelays: ["ws://openbit77nostr.onion:8080"],
+          proxyUrl: `socks5h://127.0.0.1:${onionSockSrv.address().port}`,
+          minAcks: 1,
+          powBits: 0,
+        });
+        assert.equal(onionClient.mode, "nostr+tor");
+        const sOnion = await seal(bundle.aesKey, { v: 3, t: "via-onion-ws" }, epochAad(bundle));
+        await onionClient.publishSealedBlock({
+          ciphertext: sOnion.ciphertext,
+          iv: sOnion.iv,
+          tagKey: bundle.tagKey,
+        });
+        assert.ok(
+          socksTargets.some(
+            (t) => t.atyp === 0x03 && t.host === "openbit77nostr.onion" && t.port === 8080,
+          ),
+        );
+      } finally {
+        onionClient?.close?.();
+        await new Promise((resolve) => onionSockSrv.close(() => resolve()));
+      }
+    } finally {
+      await Promise.all(cluster2.map((r) => r.close()));
+    }
+    void socksPort;
+  } finally {
+    alice?.close();
+    bob?.close();
+    await new Promise((resolve) => socksSrv.close(() => resolve()));
+    await Promise.all(cluster.map((r) => r.close()));
+  }
+});
+
+test("Phase 1 Nostr Mesh CLI end-to-end: two peers chat with zero Supabase or --relay", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const cluster = await startLocalNostrRelayCluster(3);
+  const relayCsv = cluster.map((r) => r.url).join(",");
+  const roomSecret = generateHighEntropyRoomSecret();
+
+  try {
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const envNostr = {
+        ...cliEnv,
+        OPENBIT_NOSTR_RELAYS: relayCsv,
+        OPENBIT_NOSTR_POW_BITS: "4",
+        OPENBIT_NOSTR_JITTER_SEC: "10",
+        OPENBIT_NOSTR_MIN_ACKS: "2",
+      };
+      const runCli = (args, stdinText) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [cliPath, ...args], {
+            stdio: ["pipe", "pipe", "pipe"],
+            env: envNostr,
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end(stdinText);
+        });
+
+      const aliceRun = await runCli(
+        [roomSecret, "--nick", "alice"],
+        "hello-nostr-mesh\n/drop 30s burn-me-mesh\n/verify\n/quit\n",
+      );
+      assert.equal(aliceRun.status, 0, `Alice stderr: ${aliceRun.stderr}`);
+      assert.match(aliceRun.stdout, /hello-nostr-mesh/);
+      assert.match(aliceRun.stdout, /mesh verified/);
+
+      const bobRun = await runCli([roomSecret, "--nick", "bob"], "/verify\n/quit\n");
+      assert.equal(bobRun.status, 0, `Bob stderr: ${bobRun.stderr}`);
+      assert.match(bobRun.stdout, /hello-nostr-mesh/);
+      assert.match(bobRun.stdout, /burn-me-mesh/);
+      assert.match(bobRun.stdout, /mesh verified/);
+
+      // Relays must store only ciphertext/ephemeral pubkeys, never room secret or plaintext
+      for (const r of cluster) {
+        for (const ev of r.events.values()) {
+          assert.equal(ev.content.includes("hello-nostr-mesh"), false);
+          assert.equal(ev.content.includes(roomSecret), false);
+        }
+      }
+    });
+  } finally {
+    await Promise.all(cluster.map((r) => r.close()));
+  }
+});
+
+test("Phase 1 Nostr Mesh regressions: --direct strips default .onion, explicit .onion stays fail-closed, and CLOSED resolves immediately", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+
+  // 1. Default fanout covers all default relays (including .onion)
+  assert.ok(DEFAULT_NOSTR_FANOUT >= DEFAULT_NOSTR_RELAYS.length);
+  const directDefaultPool = loadNostrRelayPool({ hasProxy: false });
+  assert.equal(
+    directDefaultPool.some((u) => u.endsWith(".onion")),
+    false,
+  );
+  assert.ok(directDefaultPool.length >= 6);
+
+  // 2. CLI `openbit --direct --help` prints help cleanly without failing on Tor
+  const helpDirect = spawnSync(process.execPath, [cliPath, "--direct", "--help"], {
+    encoding: "utf8",
+  });
+  assert.equal(helpDirect.status, 0);
+  assert.match(helpDirect.stdout, /Nostr Mesh/i);
+
+  // 3. CLI `openbit 4829 --direct` with default Nostr relay pool must NOT fail on default .onion
+  await withIsolatedCliEnv(async (cliEnv) => {
+    const cleanEnv = { ...cliEnv };
+    delete cleanEnv.OPENBIT_NOSTR_RELAYS;
+    delete cleanEnv.SUPABASE_URL;
+    delete cleanEnv.VITE_SUPABASE_URL;
+
+    const directRun = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [cliPath, "4829", "--direct", "--pin", "TESTPASS1", "--nick", "directuser"],
+        { stdio: ["pipe", "pipe", "pipe"], env: cleanEnv },
+      );
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("error", reject);
+      const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        resolve({ status: code, stdout, stderr });
+      });
+      child.stdin.end("/quit\n");
+    });
+    assert.equal(directRun.status, 0, `Direct CLI stderr: ${directRun.stderr}`);
+    assert.doesNotMatch(directRun.stderr, /requires Tor/i);
+    assert.match(directRun.stdout, /DIRECT/i);
+
+    // 4. Explicit .onion Nostr relay with --direct MUST still fail closed
+    const explicitOnionFail = spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        "4829",
+        "--direct",
+        "--nostr-relays",
+        "ws://gpatxsm6gqqehe4i7ibqihhtannmhzxrj3zcp7vxrresj4hpeypdrdyd.onion",
+        "--pin",
+        "TESTPASS1",
+      ],
+      { encoding: "utf8", env: cleanEnv },
+    );
+    assert.notEqual(explicitOnionFail.status, 0);
+    assert.match(explicitOnionFail.stderr, /requires Tor/i);
+  });
+
+  // 5. Relay sending NIP-01 CLOSED resolves fetchSealedBlocks immediately instead of waiting for opTimeoutMs
+  const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await new Promise((resolve) => wss.once("listening", resolve));
+  const sockets = new Set();
+  wss.on("connection", (ws) => {
+    sockets.add(ws);
+    ws.on("close", () => sockets.delete(ws));
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8"));
+      if (msg[0] === "REQ") {
+        ws.send(JSON.stringify(["CLOSED", msg[1], "rate-limited"]));
+      }
+    });
+  });
+  let mesh = null;
+  try {
+    const bundle = await deriveRoomBundle("closed sub fast return test", { version: "v4" });
+    mesh = createNostrMeshTransport({
+      relays: [`ws://127.0.0.1:${wss.address().port}`],
+      opTimeoutMs: 6000,
+    });
+    const t0 = Date.now();
+    const res = await mesh.fetchSealedBlocks({ tagKey: bundle.tagKey });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.healthyRelays, 0);
+    assert.equal(res.blocks.length, 0);
+    assert.ok(elapsed < 1500, `Expected CLOSED to resolve promptly, took ${elapsed}ms`);
+  } finally {
+    mesh?.close();
+    for (const s of sockets) s.terminate();
+    await new Promise((resolve) => wss.close(() => resolve()));
+  }
 });

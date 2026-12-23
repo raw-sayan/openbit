@@ -16,11 +16,14 @@ import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.IdentityKeys
 import io.openbit.crypto.RoomBundle
 import io.openbit.net.EmbeddedTorManager
+import io.openbit.net.NostrMeshProtocol
+import io.openbit.net.NostrWrappedBlock
 import io.openbit.net.RawBlock
 import io.openbit.net.RoomInfo
 import io.openbit.net.TorMode
 import io.openbit.net.TorRuntime
 import io.openbit.net.TorState
+import io.openbit.net.TransportBackend
 import io.openbit.net.TransportClient
 import io.openbit.state.ChainEngine
 import io.openbit.state.DecodedBlock
@@ -46,9 +49,20 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.util.Locale
+
+enum class ChatStyle(val prefValue: String) {
+  BUBBLES("bubbles"),
+  TERMINAL("terminal");
+
+  companion object {
+    fun fromPref(raw: String?): ChatStyle =
+      entries.firstOrNull { it.prefValue == raw } ?: BUBBLES
+  }
+}
 
 data class TransportSettings(
   val relayUrl: String = "",
@@ -57,8 +71,13 @@ data class TransportSettings(
   val allowLegacyV2: Boolean = false,
   val showInvalid: Boolean = false,
   val allowUnverifiedPay: Boolean = false,
+  val backend: TransportBackend = TransportBackend.NOSTR_MESH,
+  val nostrRelays: List<String> = NostrMeshProtocol.DEFAULT_NOSTR_RELAYS,
+  val chatStyle: ChatStyle = ChatStyle.BUBBLES,
 ) {
   val torEnabled: Boolean get() = torMode != TorMode.DIRECT
+  val effectiveBackend: TransportBackend
+    get() = if (relayUrl.trim().isNotEmpty()) TransportBackend.RELAY else backend
 }
 
 data class VaultSession(
@@ -98,6 +117,7 @@ data class NwcUiState(
 )
 
 data class MainUiState(
+  val onboardingDone: Boolean = false,
   val unlocked: Boolean = false,
   val dialDigits: String = "",
   val connecting: Boolean = false,
@@ -106,11 +126,14 @@ data class MainUiState(
   val transportSettings: TransportSettings = TransportSettings(),
   val torState: TorState = TorState.Stopped,
   val roomLabel: String = "",
+  val shareRoomSecret: String? = null,
   val fingerprint: String = "",
   val epoch: Int = 0,
   val alias: String = "",
   val pubFp: String = "",
-  val modeLabel: String = "relay",
+  val modeLabel: String = "nostr+tor",
+  val nostrHealthyRelays: Int = 0,
+  val nostrTotalRelays: Int = NostrMeshProtocol.DEFAULT_NOSTR_RELAYS.size,
   val totalHeight: Long = 0,
   val folded: FoldedChainState = ChainEngine.foldBlocks(emptyList()),
   val btcUsd: Double? = null,
@@ -147,6 +170,15 @@ class MainViewModel internal constructor(
         savedProxy != TransportClient.DEFAULT_TOR_PROXY -> TorMode.EXTERNAL_PROXY
       else -> TorMode.BUILTIN
     }
+    val savedRelaysRaw = prefs.getString("nostrRelays", null)
+    val parsedRelays = savedRelaysRaw
+      ?.split("\n")
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() }
+      ?.takeIf { it.isNotEmpty() }
+      ?: NostrMeshProtocol.DEFAULT_NOSTR_RELAYS
+    val savedBackend = TransportBackend.fromPref(prefs.getString("backend", null))
+    val savedChatStyle = ChatStyle.fromPref(prefs.getString("chatStyle", null))
     return TransportSettings(
       relayUrl = savedRelay,
       torMode = resolvedMode,
@@ -154,11 +186,15 @@ class MainViewModel internal constructor(
       allowLegacyV2 = prefs.getBoolean("allowLegacyV2", false),
       showInvalid = prefs.getBoolean("showInvalid", false),
       allowUnverifiedPay = prefs.getBoolean("allowUnverifiedPay", false),
+      backend = savedBackend,
+      nostrRelays = parsedRelays,
+      chatStyle = savedChatStyle,
     )
   }
 
   private val _uiState = MutableStateFlow(
     MainUiState(
+      onboardingDone = prefs.getBoolean("onboardingDone", false),
       transportSettings = loadInitialTransportSettings(),
     ),
   )
@@ -174,6 +210,9 @@ class MainViewModel internal constructor(
   private val seenIds = HashSet<String>()
   private val localVerifications = LinkedHashMap<String, SettlementEntry>()
   private var lastHeight = 0L
+  private var nostrSinceSec = 0L
+  private var nostrHeightCounter = 0L
+  private val nostrAssignedHeights = LinkedHashMap<String, Long>()
   private var expectedPrevHash: String? = null
   private var expectedNextHeight = 1L
   private var localBrokenAt: Long? = null
@@ -292,23 +331,103 @@ class MainViewModel internal constructor(
     _uiState.update { it.copy(dialDigits = "", dialStatus = null) }
   }
 
-  fun saveTransportSettings(relayUrl: String, torMode: TorMode, proxyUrl: String) {
+  fun completeOnboarding() {
+    prefs.edit().putBoolean("onboardingDone", true).apply()
+    _uiState.update { it.copy(onboardingDone = true) }
+  }
+
+  fun setChatStyle(style: ChatStyle) {
+    prefs.edit().putString("chatStyle", style.prefValue).apply()
+    _uiState.update { st ->
+      st.copy(transportSettings = st.transportSettings.copy(chatStyle = style))
+    }
+  }
+
+  fun setDefaultTtlSeconds(ttlSeconds: Int?) {
+    val clean = ttlSeconds?.coerceIn(5, 86400)
+    _uiState.update { it.copy(defaultTtlSeconds = clean) }
+  }
+
+  fun setAutoRekeyEvery(every: Int) {
+    val clean = if (every <= 0) 0 else every.coerceIn(1, 1000)
+    _uiState.update { it.copy(autoRekeyEvery = clean) }
+  }
+
+  fun rotateNick(rawNick: String) {
+    val active = session ?: return
+    val next = rawNick.trim().replace(Regex("[^\\w-]"), "").take(24)
+    if (next.isEmpty()) return
+    session = active.copy(alias = next)
+    val folded = ChainEngine.foldBlocks(
+      decodedHistory,
+      active.identity.pubFp,
+      next,
+      localVerifications = localVerifications,
+      showInvalid = _uiState.value.transportSettings.showInvalid,
+      verifiedPeers = verifiedPeers,
+    )
+    _uiState.update {
+      it.copy(alias = next, folded = folded, notice = NoticeBanner("Alias rotated → @$next"))
+    }
+  }
+
+  fun nukeAll() {
+    try {
+      WalletVault.clear(getApplication())
+    } catch (_: Exception) {
+    }
+    torRuntime.wipeCache()
+    prefs.edit().clear().commit()
+    _uiState.update { it.copy(transportSettings = TransportSettings(), onboardingDone = false) }
+    panicLock()
+  }
+
+  fun saveTransportSettings(
+    relayUrl: String,
+    torMode: TorMode,
+    proxyUrl: String,
+    backend: TransportBackend = _uiState.value.transportSettings.backend,
+    nostrRelays: List<String> = _uiState.value.transportSettings.nostrRelays,
+  ) {
     val cleanRelay = relayUrl.trim()
     val cleanProxy = proxyUrl.trim().ifEmpty { TransportClient.DEFAULT_TOR_PROXY }
+    val cleanRelays = nostrRelays.map { it.trim() }.filter { it.isNotEmpty() }
+      .ifEmpty { NostrMeshProtocol.DEFAULT_NOSTR_RELAYS }
+    val effectiveBackend = if (cleanRelay.isNotEmpty()) TransportBackend.RELAY else backend
+    val hasProxy = torMode != TorMode.DIRECT
+    val validatedRelay = try {
+      if (torMode == TorMode.EXTERNAL_PROXY) {
+        io.openbit.net.Socks5HttpClient.parseProxyUrl(cleanProxy)
+      }
+      if (effectiveBackend == TransportBackend.NOSTR_MESH) {
+        NostrMeshProtocol.normalizeRelayPool(cleanRelays, hasProxy)
+      }
+      TransportClient.validateRelayUrl(cleanRelay, hasProxy)
+    } catch (e: Exception) {
+      val msg = e.message ?: "Invalid network settings"
+      _uiState.update {
+        it.copy(
+          dialStatus = msg,
+          notice = NoticeBanner(msg, true),
+        )
+      }
+      return
+    }
     val cur = _uiState.value.transportSettings
     prefs.edit()
-      .putString("relayUrl", cleanRelay)
+      .putString("relayUrl", validatedRelay)
       .putString("torMode", torMode.prefValue)
       .putBoolean("torEnabled", torMode != TorMode.DIRECT)
       .putString("proxyUrl", cleanProxy)
+      .putString("backend", effectiveBackend.prefValue)
+      .putString("nostrRelays", cleanRelays.joinToString("\n"))
       .apply()
-    val nextSettings = TransportSettings(
-      cleanRelay,
-      torMode,
-      cleanProxy,
-      cur.allowLegacyV2,
-      cur.showInvalid,
-      cur.allowUnverifiedPay,
+    val nextSettings = cur.copy(
+      relayUrl = validatedRelay,
+      torMode = torMode,
+      proxyUrl = cleanProxy,
+      backend = effectiveBackend,
+      nostrRelays = cleanRelays,
     )
     _uiState.update { it.copy(transportSettings = nextSettings) }
     if (torMode == TorMode.BUILTIN) {
@@ -317,7 +436,16 @@ class MainViewModel internal constructor(
       torRuntime.stop()
     }
     if (session != null) {
-      applyTorModeToActiveSession(nextSettings)
+      if (effectiveBackend != cur.effectiveBackend || validatedRelay != cur.relayUrl.trim()) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Network backend saved — switch or rejoin room to apply"))
+        }
+      } else {
+        if (cleanRelays != cur.nostrRelays) {
+          nostrSinceSec = 0L
+        }
+        applyTorModeToActiveSession(nextSettings)
+      }
     }
   }
 
@@ -337,7 +465,7 @@ class MainViewModel internal constructor(
         return
       }
     }
-    saveTransportSettings(cur.relayUrl, torMode, cur.proxyUrl)
+    saveTransportSettings(cur.relayUrl, torMode, cur.proxyUrl, cur.backend, cur.nostrRelays)
   }
 
   private fun applyTorModeToActiveSession(settings: TransportSettings) {
@@ -353,15 +481,23 @@ class MainViewModel internal constructor(
         val newTransport = TransportClient(
           relayUrl = settings.relayUrl,
           proxyUrl = activeProxy,
+          backend = settings.effectiveBackend,
+          nostrRelays = settings.nostrRelays,
+          allowDirect = settings.torMode == TorMode.DIRECT,
         )
-        val cur = session ?: return@launch
+        val cur = session ?: run {
+          newTransport.close()
+          return@launch
+        }
+        cur.transport.close()
         session = cur.copy(transport = newTransport)
         _uiState.update {
           it.copy(
             modeLabel = newTransport.modeLabel,
+            nostrTotalRelays = newTransport.nostrMesh?.relays?.size ?: 0,
             notice = NoticeBanner(
               if (newTransport.proxyUrl.isEmpty() && !isLoopbackRelay(newTransport.relayUrl)) {
-                "Tor OFF (Direct mode — IP visible to relay/Mempool)"
+                "Tor OFF (Direct mode — IP visible to relays/Mempool)"
               } else {
                 "✓ Tor active (${newTransport.modeLabel})"
               },
@@ -437,10 +573,67 @@ class MainViewModel internal constructor(
     }
   }
 
+  fun createNewPrivateRoom(nick: String = "", pin: String = "") {
+    if (_uiState.value.connecting) return
+    val secret = CryptoEngine.generateHighEntropyRoomSecret()
+    val label = "rand-${secret.take(8)}"
+    beginGateEntry(
+      phrase = secret,
+      label = label,
+      prefilledPin = pin,
+      nick = nick,
+      shareableSecret = secret,
+    )
+  }
+
+  fun joinRoomInput(rawInput: String, pin: String = "", nick: String = "") {
+    val trimmed = rawInput.trim()
+      .replace(Regex("^openbit://", RegexOption.IGNORE_CASE), "")
+      .trim()
+    if (trimmed.isEmpty()) {
+      createNewPrivateRoom(nick = nick, pin = pin)
+      return
+    }
+    val digitsOnly = CryptoEngine.normalizeDialDigits(trimmed)
+    if (Regex("^[0-9*#]{4,12}$").matches(trimmed) && digitsOnly.length >= 4) {
+      if (digitsOnly == "*#06#" || digitsOnly == "*#21#") {
+        _uiState.update {
+          it.copy(
+            dialStatus = "Invalid room code.",
+            notice = if (session != null) NoticeBanner("Invalid room code.", true) else it.notice,
+          )
+        }
+        return
+      }
+      val phrase = CryptoEngine.dialCodeToPhrase(digitsOnly)
+      beginGateEntry(phrase = phrase, label = "dial-$digitsOnly", prefilledPin = pin, nick = nick)
+      return
+    }
+    val normalized = CryptoEngine.normalizePhrase(trimmed)
+    if (normalized.length < 4) {
+      val msg = "Enter a room secret, invite, or 4+ char phrase."
+      _uiState.update {
+        it.copy(
+          dialStatus = msg,
+          notice = if (session != null) NoticeBanner(msg, true) else it.notice,
+        )
+      }
+      return
+    }
+    val isHex64 = Regex("^[0-9a-f]{64}$").matches(normalized)
+    val label = if (isHex64) "rand-${normalized.take(8)}" else normalized.split(" ").firstOrNull().orEmpty().ifEmpty { "room" }
+    beginGateEntry(
+      phrase = normalized,
+      label = label,
+      prefilledPin = pin,
+      nick = nick,
+      shareableSecret = if (isHex64) normalized else null,
+    )
+  }
+
   fun unlockWithDial(pin: String = "", nick: String = "") {
     val raw = _uiState.value.dialDigits
     val digits = CryptoEngine.normalizeDialDigits(raw)
-    // Realistic decoy MMI error for short codes or carrier codes like *#06#
     if (digits.length < 4 || digits == "*#06#" || digits == "*#21#") {
       _uiState.update { it.copy(dialStatus = "Connection problem or invalid MMI code.") }
       return
@@ -450,20 +643,20 @@ class MainViewModel internal constructor(
   }
 
   fun unlockWithPhrase(phraseInput: String, pin: String = "", nick: String = "") {
-    val normalized = CryptoEngine.normalizePhrase(phraseInput)
-    if (normalized.length < 4) {
-      _uiState.update { it.copy(dialStatus = "Connection problem or invalid MMI code.") }
-      return
-    }
-    val label = normalized.split(" ").firstOrNull().orEmpty().ifEmpty { "room" }
-    beginGateEntry(phrase = normalized, label = label, prefilledPin = pin, nick = nick)
+    joinRoomInput(phraseInput, pin = pin, nick = nick)
   }
 
   fun dismissGatePrompt() {
     _uiState.update { it.copy(gatePrompt = null, connecting = false, dialStatus = null) }
   }
 
-  private fun beginGateEntry(phrase: String, label: String, prefilledPin: String, nick: String) {
+  private fun beginGateEntry(
+    phrase: String,
+    label: String,
+    prefilledPin: String,
+    nick: String,
+    shareableSecret: String? = null,
+  ) {
     if (_uiState.value.connecting) return
     val cleanPrefill = prefilledPin.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
     if (cleanPrefill.isNotEmpty() && (cleanPrefill.length !in 8..64 || cleanPrefill.toSet().size < 2)) {
@@ -471,11 +664,14 @@ class MainViewModel internal constructor(
       return
     }
     val settings = _uiState.value.transportSettings
+    val isNostrBackend = settings.effectiveBackend == TransportBackend.NOSTR_MESH
     _uiState.update {
       it.copy(
         connecting = true,
         dialStatus = if (settings.torMode == TorMode.BUILTIN && torRuntime.state.value !is TorState.Ready) {
           "Connecting privately via Tor…"
+        } else if (isNostrBackend) {
+          "Connecting to Nostr mesh…"
         } else {
           "Checking channel…"
         },
@@ -483,14 +679,53 @@ class MainViewModel internal constructor(
     }
 
     viewModelScope.launch {
+      var client: TransportClient? = null
       try {
         val activeProxy = resolveActiveProxy(settings) { statusMsg ->
           _uiState.update { it.copy(dialStatus = statusMsg) }
         }
-        val client = TransportClient(
+        client = TransportClient(
           relayUrl = settings.relayUrl,
           proxyUrl = activeProxy,
+          backend = settings.effectiveBackend,
+          nostrRelays = settings.nostrRelays,
+          allowDirect = settings.torMode == TorMode.DIRECT,
         )
+
+        if (client.isNostrMesh) {
+          val isHighEntropy = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE).matches(phrase.trim()) ||
+            phrase.trim().split(Regex("\\s+")).size >= 12
+          if (cleanPrefill.isEmpty() && !isHighEntropy) {
+            client.close()
+            _uiState.update {
+              it.copy(
+                connecting = false,
+                dialStatus = null,
+                gatePrompt = GatePromptState(
+                  phrase = phrase,
+                  label = label,
+                  nick = nick,
+                  isNewChannel = false,
+                  lockedSeconds = 0,
+                  gateSupported = false,
+                  kdfVersion = 4,
+                  kdfSalt = null,
+                ),
+              )
+            }
+            return@launch
+          }
+          enterNostrMeshRoom(
+            client = client,
+            phrase = phrase,
+            label = label,
+            passcode = cleanPrefill,
+            nick = nick,
+            shareableSecret = shareableSecret,
+          )
+          return@launch
+        }
+
         _uiState.update { it.copy(dialStatus = "Checking channel…") }
         val gateId = CryptoEngine.computeGateId(phrase)
         val probe = client.probeGate(gateId)
@@ -514,6 +749,7 @@ class MainViewModel internal constructor(
             fromDialog = false,
           )
         } else {
+          client.close()
           _uiState.update {
             it.copy(
               connecting = false,
@@ -532,13 +768,122 @@ class MainViewModel internal constructor(
           }
         }
       } catch (e: Exception) {
+        client?.close()
+        val msg = "Connection error: ${e.message ?: "unreachable"}"
         _uiState.update {
           it.copy(
             connecting = false,
-            dialStatus = "Connection error: ${e.message ?: "unreachable"}",
+            dialStatus = msg,
+            notice = if (session != null) NoticeBanner(msg, true) else it.notice,
           )
         }
       }
+    }
+  }
+
+  private suspend fun enterNostrMeshRoom(
+    client: TransportClient,
+    phrase: String,
+    label: String,
+    passcode: String,
+    nick: String,
+    shareableSecret: String?,
+  ) {
+    val bundle = withContext(Dispatchers.Default) {
+      CryptoEngine.deriveRoomBundle(phrase, pin = passcode, version = "v4")
+    }
+    val identity = withContext(Dispatchers.Default) {
+      CryptoEngine.createIdentity()
+    }
+    val alias = nick.trim().replace(Regex("[^\\w-]"), "").take(24)
+      .ifEmpty { CryptoEngine.makeAlias() }
+    val room = RoomInfo(
+      id = bundle.fingerprint,
+      label = "nostr-mesh",
+      genesisHash = "",
+      createdAt = java.time.Instant.now().toString(),
+      height = 0L,
+    )
+
+    session?.transport?.close()
+    session?.bundle?.wipe()
+    graceKey?.wipe()
+    priorEpochKeys.values.forEach { it.wipe() }
+    priorEpochKeys.clear()
+    seenSenderSeq.clear()
+    localVerifications.clear()
+    session = VaultSession(room, bundle, identity, alias, client)
+    graceKey = null
+    decodedHistory.clear()
+    seenIds.clear()
+    lastHeight = 0L
+    nostrSinceSec = 0L
+    nostrHeightCounter = 0L
+    nostrAssignedHeights.clear()
+    expectedPrevHash = null
+    expectedNextHeight = 1L
+    localBrokenAt = null
+    forgedSigCount = 0
+    sentSinceRekey = 0
+    rekeyInFlight = false
+
+    val loadedNwc = withContext(Dispatchers.IO) {
+      try {
+        WalletVault.load(getApplication())
+      } catch (_: Exception) {
+        null
+      }
+    }
+    nwcConfig = loadedNwc
+    val relayCount = client.nostrMesh?.relays?.size ?: 0
+
+    _uiState.update {
+      it.copy(
+        unlocked = true,
+        connecting = false,
+        dialDigits = "",
+        dialStatus = null,
+        gatePrompt = null,
+        roomLabel = label,
+        shareRoomSecret = shareableSecret,
+        fingerprint = bundle.fingerprint,
+        epoch = bundle.epoch,
+        alias = alias,
+        pubFp = identity.pubFp,
+        modeLabel = client.modeLabel,
+        nostrTotalRelays = relayCount,
+        nostrHealthyRelays = relayCount,
+        totalHeight = 0L,
+        folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias, verifiedPeers = verifiedPeers),
+        nwc = if (loadedNwc != null) {
+          NwcUiState(
+            connected = true,
+            lud16 = loadedNwc.lud16,
+            walletPubkey = loadedNwc.walletPubkey,
+          )
+        } else {
+          NwcUiState()
+        },
+        notice = NoticeBanner(
+          if (client.proxyUrl.isEmpty()) {
+            "Connected via ${client.modeLabel} ($relayCount relays · DIRECT — IP visible)"
+          } else {
+            "Connected via ${client.modeLabel} ($relayCount relays · AES-256-GCM · P-256)"
+          },
+          isError = client.proxyUrl.isEmpty(),
+        ),
+      )
+    }
+
+    startLoops()
+    viewModelScope.launch {
+      val price = client.fetchBtcPriceUsd()
+      if (price != null) {
+        _uiState.update { it.copy(btcUsd = price) }
+      }
+    }
+    if (loadedNwc != null) {
+      refreshNwcBalance()
     }
   }
 
@@ -588,10 +933,31 @@ class MainViewModel internal constructor(
         TransportClient(
           relayUrl = settings.relayUrl,
           proxyUrl = activeProxy,
+          backend = settings.effectiveBackend,
+          nostrRelays = settings.nostrRelays,
+          allowDirect = settings.torMode == TorMode.DIRECT,
         )
       } catch (e: Exception) {
         _uiState.update {
           it.copy(gatePrompt = prompt.copy(submitting = false, error = e.message ?: "Invalid transport"))
+        }
+        return@launch
+      }
+      if (client.isNostrMesh) {
+        try {
+          enterNostrMeshRoom(
+            client = client,
+            phrase = prompt.phrase,
+            label = prompt.label,
+            passcode = cleanPass,
+            nick = prompt.nick,
+            shareableSecret = null,
+          )
+        } catch (e: Exception) {
+          client.close()
+          _uiState.update {
+            it.copy(gatePrompt = it.gatePrompt?.copy(submitting = false, error = e.message ?: "Connection failed"))
+          }
         }
         return@launch
       }
@@ -670,6 +1036,7 @@ class MainViewModel internal constructor(
         } catch (e: Exception) {
           if (Regex("already exists", RegexOption.IGNORE_CASE).containsMatchIn(e.message.orEmpty())) {
             if (fromDialog) {
+              client.close()
               _uiState.update { st ->
                 st.copy(
                   gatePrompt = st.gatePrompt?.copy(
@@ -693,6 +1060,7 @@ class MainViewModel internal constructor(
       val alias = nick.trim().replace(Regex("[^\\w-]"), "").take(24)
         .ifEmpty { CryptoEngine.makeAlias() }
 
+      session?.transport?.close()
       session?.bundle?.wipe()
       graceKey?.wipe()
       priorEpochKeys.values.forEach { it.wipe() }
@@ -765,6 +1133,7 @@ class MainViewModel internal constructor(
         refreshNwcBalance()
       }
     } catch (e: Exception) {
+      client.close()
       val msg = e.message ?: "unreachable"
       if (fromDialog) {
         _uiState.update { st ->
@@ -780,6 +1149,7 @@ class MainViewModel internal constructor(
           it.copy(
             connecting = false,
             dialStatus = msg,
+            notice = if (session != null) NoticeBanner(msg, true) else it.notice,
           )
         }
       }
@@ -830,6 +1200,122 @@ class MainViewModel internal constructor(
   private suspend fun pullOnce() {
     val active = session ?: return
     try {
+      if (active.transport.isNostrMesh) {
+        val mesh = active.transport.nostrMesh ?: return
+        val fetchRes = mesh.fetchSealedBlocks(active.bundle.tagKeyBytes, nostrSinceSec)
+        if (fetchRes.healthyRelays > 0) {
+          nostrSinceSec = maxOf(0L, (System.currentTimeMillis() / 1000L) - 900L)
+        }
+        _uiState.update {
+          it.copy(
+            nostrHealthyRelays = fetchRes.healthyRelays,
+            nostrTotalRelays = fetchRes.queriedRelays,
+          )
+        }
+        val pending = fetchRes.blocks.filter { !seenIds.contains(it.innerHash) }
+        if (pending.isEmpty()) return
+
+        var remaining = pending
+        for (pass in 0 until 4) {
+          if (remaining.isEmpty()) break
+          val curSession = session ?: return
+          val openedRows = ArrayList<Pair<Long, RawBlock>>()
+          val stillLocked = ArrayList<NostrWrappedBlock>()
+          val currentAad = CryptoEngine.epochAad(curSession.bundle)
+
+          withContext(Dispatchers.Default) {
+            for (b in remaining) {
+              var plain = CryptoEngine.openRaw(curSession.bundle.aesKeyBytes, b.ciphertext, b.iv, currentAad)
+              if (plain == null && priorEpochKeys.isNotEmpty()) {
+                for (entry in priorEpochKeys.values) {
+                  plain = CryptoEngine.openRaw(entry.aesKeyBytes, b.ciphertext, b.iv, entry.aad)
+                  if (plain != null) break
+                }
+              }
+              if (plain != null) {
+                val parsed = try {
+                  json.parseToJsonElement(plain).jsonObject
+                } catch (_: Exception) {
+                  null
+                }
+                val innerTs = parsed?.get("ts")?.jsonPrimitive?.longOrNull ?: (b.createdAtSec * 1000L)
+                val rawRow = RawBlock(
+                  id = b.innerHash,
+                  height = 0L,
+                  alias = parsed?.get("alias")?.jsonPrimitive?.contentOrNull ?: "anon",
+                  kind = parsed?.get("kind")?.jsonPrimitive?.contentOrNull ?: "msg",
+                  ciphertext = b.ciphertext,
+                  iv = b.iv,
+                  prevHash = "",
+                  hash = b.innerHash,
+                  nonce = 0L,
+                  createdAt = java.time.Instant.ofEpochMilli(innerTs).toString(),
+                  hashVersion = 1,
+                  shredded = false,
+                )
+                openedRows.add(innerTs to rawRow)
+              } else {
+                stillLocked.add(b)
+              }
+            }
+          }
+
+          if (openedRows.isEmpty()) break
+          val sortedRows = openedRows
+            .sortedWith(compareBy<Pair<Long, RawBlock>> { it.first }.thenBy { it.second.id })
+            .map { (_, r) ->
+              val assigned = nostrAssignedHeights.getOrPut(r.id) { ++nostrHeightCounter }
+              r.copy(height = assigned)
+            }
+
+          val decoded = withContext(Dispatchers.Default) {
+            ChainEngine.decodeRawBlocksWithRatchet(
+              rows = sortedRows,
+              bundle = curSession.bundle,
+              myPubFp = curSession.identity.pubFp,
+              myAlias = curSession.alias,
+              graceKey = graceKey,
+              priorEpochKeys = priorEpochKeys,
+              seenSenderSeq = seenSenderSeq,
+              allowLegacyV2 = _uiState.value.transportSettings.allowLegacyV2,
+            )
+          }
+          if (session == null) return
+          for (b in decoded.blocks) {
+            if (!b.sigValid) forgedSigCount += 1
+            seenIds.add(b.id)
+            lastHeight = maxOf(lastHeight, b.height)
+            decodedHistory.add(b)
+          }
+          graceKey = decoded.graceKey
+          priorEpochKeys.clear()
+          priorEpochKeys.putAll(decoded.priorEpochKeys)
+          if (decoded.ratcheted) {
+            session = curSession.copy(bundle = decoded.bundle)
+            sentSinceRekey = 0
+          }
+          val s = session ?: return
+          val folded = ChainEngine.foldBlocks(
+            decodedHistory,
+            s.identity.pubFp,
+            s.alias,
+            localVerifications = localVerifications,
+            showInvalid = _uiState.value.transportSettings.showInvalid,
+            verifiedPeers = verifiedPeers,
+          )
+          _uiState.update {
+            it.copy(
+              epoch = s.bundle.epoch,
+              totalHeight = maxOf(it.totalHeight, lastHeight),
+              folded = folded,
+            )
+          }
+          remaining = stillLocked
+          if (!decoded.ratcheted) break
+        }
+        return
+      }
+
       for (batch in 0 until 10) {
         val rows: List<RawBlock> = active.transport.fetchBlocks(active.bundle.fingerprint, lastHeight)
         if (rows.isEmpty()) break
@@ -1000,16 +1486,7 @@ class MainViewModel internal constructor(
   private fun handleLocalCommand(cmd: String, rest: String, active: VaultSession) {
     when (cmd) {
       "/lock" -> panicLock()
-      "/nuke" -> {
-        try {
-          WalletVault.clear(getApplication())
-        } catch (_: Exception) {
-        }
-        torRuntime.wipeCache()
-        prefs.edit().clear().commit()
-        _uiState.update { it.copy(transportSettings = TransportSettings()) }
-        panicLock()
-      }
+      "/nuke" -> nukeAll()
       "/tor" -> {
         val arg = rest.trim().lowercase(Locale.US)
         val settings = _uiState.value.transportSettings
@@ -1207,6 +1684,7 @@ class MainViewModel internal constructor(
             clientPow = pow.hash,
             ttl = effectiveTtl,
             epoch = if (active.bundle.epoch > 0) active.bundle.epoch else null,
+            ts = System.currentTimeMillis(),
             meta = meta,
           )
           val envJson = json.encodeToString(env)
@@ -1217,13 +1695,21 @@ class MainViewModel internal constructor(
           )
         }
 
-        active.transport.commitBlock(
-          codeHash = active.bundle.fingerprint,
-          blindedAlias = CryptoEngine.ephemeralBlockAlias(),
-          ciphertext = sealed.ciphertext,
-          iv = sealed.iv,
-          ttlSeconds = effectiveTtl,
-        )
+        if (active.transport.isNostrMesh) {
+          active.transport.nostrMesh!!.publishSealedBlock(
+            ciphertext = sealed.ciphertext,
+            iv = sealed.iv,
+            tagKeyBytes = active.bundle.tagKeyBytes,
+          )
+        } else {
+          active.transport.commitBlock(
+            codeHash = active.bundle.fingerprint,
+            blindedAlias = CryptoEngine.ephemeralBlockAlias(),
+            ciphertext = sealed.ciphertext,
+            iv = sealed.iv,
+            ttlSeconds = effectiveTtl,
+          )
+        }
         pullOnce()
         _uiState.update { it.copy(sending = false) }
         if (kind == "rekey") {
@@ -1290,6 +1776,16 @@ class MainViewModel internal constructor(
     viewModelScope.launch {
       try {
         pullOnce()
+        if (active.transport.isNostrMesh) {
+          val relayCount = active.transport.nostrMesh?.relays?.size ?: 0
+          val banner = if (forgedSigCount > 0) {
+            NoticeBanner("⚠ $forgedSigCount block(s) failed ECDSA verification", true)
+          } else {
+            NoticeBanner("✓ Mesh intact · ${decodedHistory.size} block(s) AES-GCM + ECDSA verified ($relayCount relays)")
+          }
+          _uiState.update { it.copy(notice = banner) }
+          return@launch
+        }
         val res = active.transport.verifyChain(active.bundle.fingerprint)
         val banner = when {
           localBrokenAt != null -> NoticeBanner("⚠ Local prev_hash mismatch at block #$localBrokenAt", true)
@@ -1586,6 +2082,7 @@ class MainViewModel internal constructor(
   fun panicLock() {
     pollJob?.cancel()
     ttlJob?.cancel()
+    session?.transport?.close()
     session?.bundle?.wipe()
     graceKey?.wipe()
     graceKey = null
@@ -1599,6 +2096,9 @@ class MainViewModel internal constructor(
     decodedHistory.clear()
     seenIds.clear()
     lastHeight = 0L
+    nostrSinceSec = 0L
+    nostrHeightCounter = 0L
+    nostrAssignedHeights.clear()
     expectedPrevHash = null
     expectedNextHeight = 1L
     localBrokenAt = null
@@ -1608,6 +2108,7 @@ class MainViewModel internal constructor(
     backgroundedAtMs = null
     _uiState.update { st ->
       MainUiState(
+        onboardingDone = st.onboardingDone,
         transportSettings = st.transportSettings,
         torState = torRuntime.state.value,
       )

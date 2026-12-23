@@ -88,5 +88,15 @@
       "invoice": "lntb2500u1p45n5sqpp5ngkm9c3lz5zv6ptxqe2n4szfchn3368ee6fr8pmd7xn6rqs6lzzsxqxzjvhqqsjxpv07705zwgk20cn2422efat5uhvg3ucrn4pps8y8xytnyq4ehsff70rfkwfqn5rnf8wtc58putn4czgcc8adjewps7lxn3vhmgmcp8v6tvr",
       "nowSec": 1800000100
     }
+  },
+  "nostrMesh": {
+    "tagKeyHex": "3a67637449b3fcc78e5bc99fa6b6ecc4b0b388bffda41f1f15dda5adb3d1d443",
+    "dayBucket": 20445,
+    "blindedTag": "1bdd65e597d7795d307ac9b4569216c254c9ed6a51c16007e5e679db4ab8312e",
+    "dayBucketNext": 20446,
+    "blindedTagNext": "dd4d1bd59e47b1a0f6fc06459efb724e26377891c16ff434c588c8a6ae4fe74e",
+    "sampleCiphertext": "Y3Q=",
+    "sampleIv": "aXY=",
+    "innerPayloadHash": "53c970a6d57c569af1654b865b635943f0854af25cc6151be3cd357be0394dad"
   }
 }

@@ -3,6 +3,7 @@ package io.openbit
 import io.openbit.btc.BtcEngine
 import io.openbit.btc.LightningResult
 import io.openbit.crypto.CryptoEngine
+import io.openbit.net.NostrMeshProtocol
 import io.openbit.net.RawBlock
 import io.openbit.state.ChainEngine
 import kotlinx.serialization.json.Json
@@ -497,6 +498,25 @@ class CryptoParityTest {
         testnetVec["invoice"]!!.jsonPrimitive.content,
         nowSec = testnetVec["nowSec"]!!.jsonPrimitive.long,
       ) is LightningResult.Invalid,
+    )
+
+    // 5. Phase 1 Nostr Mesh blinded daily tags & inner payload hash
+    val nostrVec = doc["nostrMesh"]!!.jsonObject
+    val tagKeyBytes = CryptoEngine.fromHex(nostrVec["tagKeyHex"]!!.jsonPrimitive.content)
+    assertEquals(
+      nostrVec["blindedTag"]!!.jsonPrimitive.content,
+      NostrMeshProtocol.deriveNostrBlindedTag(tagKeyBytes, nostrVec["dayBucket"]!!.jsonPrimitive.long),
+    )
+    assertEquals(
+      nostrVec["blindedTagNext"]!!.jsonPrimitive.content,
+      NostrMeshProtocol.deriveNostrBlindedTag(tagKeyBytes, nostrVec["dayBucketNext"]!!.jsonPrimitive.long),
+    )
+    assertEquals(
+      nostrVec["innerPayloadHash"]!!.jsonPrimitive.content,
+      NostrMeshProtocol.computeInnerPayloadHash(
+        nostrVec["sampleCiphertext"]!!.jsonPrimitive.content,
+        nostrVec["sampleIv"]!!.jsonPrimitive.content,
+      ),
     )
   }
 

@@ -39,6 +39,7 @@ data class PayloadV2(
   val clientPow: String,
   val ttl: Int? = null,
   val epoch: Int? = null,
+  val ts: Long? = null,
   val meta: JsonObject? = null,
 )
 
@@ -272,6 +273,12 @@ object ChainEngine {
         val clientPow = parsedObj["clientPow"]?.jsonPrimitive?.contentOrNull
         val ttl = parsedObj["ttl"]?.jsonPrimitive?.intOrNull
         val payloadEpoch = parsedObj["epoch"]?.jsonPrimitive?.intOrNull
+        val innerTsMs = parsedObj["ts"]?.jsonPrimitive?.longOrNull
+        val effectiveCreatedAt = if (innerTsMs != null && innerTsMs > 0L) {
+          Instant.ofEpochMilli(innerTsMs).toString()
+        } else {
+          row.createdAt
+        }
         val meta = parsedObj["meta"] as? JsonObject
 
         // Zero default-valid state: strictly verify signature and independently derive 256-bit pubFp
@@ -305,7 +312,7 @@ object ChainEngine {
             hash = row.hash,
             prevHash = row.prevHash,
             nonce = row.nonce,
-            createdAt = row.createdAt,
+            createdAt = effectiveCreatedAt,
             mine = derivedFp != null && myPubFp.isNotEmpty() && (derivedFp == myPubFp || derivedFp.startsWith(myPubFp)),
             pub = pub,
             pubFp = derivedFp,

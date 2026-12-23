@@ -15,6 +15,7 @@ import path from "node:path";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import { createClient } from "@supabase/supabase-js";
+import { createNostrMeshTransport } from "./nostr-transport.mjs";
 
 export function parseProxyUrl(raw) {
   if (!raw) return null;
@@ -303,15 +304,22 @@ export function validateRelayEndpointUrl(rawUrl, { hasProxy = false } = {}) {
 
 /**
  * Create a unified ledger + Mempool transport client supporting:
+ *  - Multi-relay Nostr Mesh (`mode: "nostr-mesh"` — zero-server default)
  *  - Custom blind relay (`--relay`)
- *  - Supabase RPCs (default)
+ *  - Optional legacy Supabase RPCs (`--supabase`)
  *  - Tor SOCKS5h proxy (`--tor` or `proxyUrl`)
  */
 export function createCliTransport({
-  supabaseUrl,
-  supabaseKey,
+  supabaseUrl = "",
+  supabaseKey = "",
   relayUrl = "",
   proxyUrl = "",
+  mode = "",
+  nostrRelays = null,
+  allowDirect = false,
+  powBits,
+  jitterWindowSec,
+  minAcks,
 } = {}) {
   const fetcher = proxyUrl ? createSocksFetch(proxyUrl) : fetch;
   const cleanRelay = validateRelayEndpointUrl(relayUrl, { hasProxy: Boolean(proxyUrl) });
@@ -339,6 +347,38 @@ export function createCliTransport({
             error: { message: err instanceof Error ? err.message : "Relay network error" },
           };
         }
+      },
+    };
+  }
+
+  if (mode === "nostr-mesh" || (!supabaseUrl && !supabaseKey)) {
+    const mesh = createNostrMeshTransport({
+      relays: nostrRelays,
+      proxyUrl,
+      allowDirect,
+      ...(powBits !== undefined ? { powBits } : {}),
+      ...(jitterWindowSec !== undefined ? { jitterWindowSec } : {}),
+      ...(minAcks !== undefined ? { minAcks } : {}),
+    });
+    return {
+      mode: mesh.mode,
+      endpoint: mesh.relays.join(","),
+      fetcher,
+      mesh,
+      publishSealedBlock(opts) {
+        return mesh.publishSealedBlock(opts);
+      },
+      fetchSealedBlocks(opts) {
+        return mesh.fetchSealedBlocks(opts);
+      },
+      close() {
+        mesh.close();
+      },
+      async rpc(fn) {
+        return {
+          data: null,
+          error: { message: `RPC ${fn} is disabled in zero-server nostr-mesh mode` },
+        };
       },
     };
   }
@@ -796,6 +836,7 @@ export async function tryStartLocalTor({
  */
 export async function resolveTorTransport({
   relayUrl = "",
+  nostrRelays = [],
   proxyUrl = "",
   explicitTor = false,
   allowDirect = false,
@@ -814,6 +855,7 @@ export async function resolveTorTransport({
 } = {}) {
   const cleanProxy = String(proxyUrl ?? "").trim();
   const cleanRelay = String(relayUrl ?? "").trim();
+  const cleanNostr = Array.isArray(nostrRelays) ? nostrRelays.filter(Boolean) : [];
 
   if (cleanProxy) {
     const parsed = parseProxyUrl(cleanProxy);
@@ -826,8 +868,11 @@ export async function resolveTorTransport({
     return { proxyUrl: cleanProxy, managedTor: null, directFallback: false };
   }
 
-  const requiresTor = explicitTor || isOnionEndpoint(cleanRelay);
-  if (!requiresTor && isLoopbackEndpoint(cleanRelay)) {
+  const requiresTor =
+    explicitTor || isOnionEndpoint(cleanRelay) || cleanNostr.some((r) => isOnionEndpoint(r));
+  const allLoopbackNostr =
+    !cleanRelay && cleanNostr.length > 0 && cleanNostr.every((r) => isLoopbackEndpoint(r));
+  if (!requiresTor && (isLoopbackEndpoint(cleanRelay) || allLoopbackNostr)) {
     if (cleanRelay) {
       validateRelayEndpointUrl(cleanRelay, { hasProxy: false });
     }

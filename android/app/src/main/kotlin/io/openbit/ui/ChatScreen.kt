@@ -38,9 +38,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CurrencyBitcoin
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -78,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import io.openbit.ChatStyle
 import io.openbit.MainUiState
 import io.openbit.btc.AmountParseResult
 import io.openbit.btc.BtcAddressResult
@@ -87,6 +90,7 @@ import io.openbit.btc.LightningResult
 import io.openbit.btc.SettlementState
 import io.openbit.net.TorMode
 import io.openbit.net.TorState
+import io.openbit.net.TransportBackend
 import io.openbit.state.ChainEngine
 import io.openbit.state.DecodedBlock
 import io.openbit.state.FoldedChainState
@@ -116,14 +120,31 @@ fun ChatScreen(
   onVerifyChain: () -> Unit,
   onVerifyPeer: (String) -> Unit = {},
   onSetTorMode: (TorMode) -> Unit = {},
+  onNewPrivateRoom: () -> Unit = {},
+  onJoinRoom: (roomInput: String, pin: String, nick: String) -> Unit = { _, _, _ -> },
+  onSaveTransport: (
+    relayUrl: String,
+    torMode: TorMode,
+    proxyUrl: String,
+    backend: TransportBackend,
+    nostrRelays: List<String>,
+  ) -> Unit = { _, _, _, _, _ -> },
+  onSetChatStyle: (ChatStyle) -> Unit = {},
+  onSetDefaultTtl: (Int?) -> Unit = {},
+  onSetAutoRekeyEvery: (Int) -> Unit = {},
+  onToggleAllowLegacyV2: (Boolean) -> Unit = {},
+  onToggleShowInvalid: (Boolean) -> Unit = {},
+  onToggleAllowUnverifiedPay: (Boolean) -> Unit = {},
+  onRotateNick: (String) -> Unit = {},
   onRekey: () -> Unit,
   onPanicLock: () -> Unit,
+  onNukeAll: () -> Unit = {},
   onDismissNotice: () -> Unit,
 ) {
   val context = LocalContext.current
   val activity = context as? Activity
 
-  // Enforce FLAG_SECURE on Chat / Wallet UI (never clear on dispose so Dialer stays protected after /lock).
+  // Enforce FLAG_SECURE on Chat / Wallet UI (never clear on dispose so screen stays protected after /lock).
   DisposableEffect(activity) {
     activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
     onDispose {}
@@ -135,6 +156,9 @@ fun ChatScreen(
   var confirmNwcBlock by remember { mutableStateOf<DecodedBlock?>(null) }
   var verifyPeerPrompt by remember { mutableStateOf<Pair<String, String>?>(null) }
   var confirmDisableTor by remember { mutableStateOf(false) }
+  var showRoomsSheet by remember { mutableStateOf(false) }
+  var showAboutSettings by remember { mutableStateOf(false) }
+  var showNickDialog by remember { mutableStateOf(false) }
   val listState = rememberLazyListState()
 
   val visibleBlocks = state.folded.visibleBlocks
@@ -173,11 +197,14 @@ fun ChatScreen(
       ) {
         Column(modifier = Modifier.weight(1f)) {
           Row(verticalAlignment = Alignment.CenterVertically) {
+            OpenBitLogoMark(size = 20.dp, onTripleTap = onPanicLock)
+            Spacer(modifier = Modifier.width(6.dp))
             Text(
               text = state.roomLabel.ifEmpty { "channel" },
               color = OpenBitColors.TextPrimary,
               fontWeight = FontWeight.Bold,
-              fontSize = 16.sp,
+              fontSize = 15.5.sp,
+              modifier = Modifier.clickable { showRoomsSheet = true },
             )
             Spacer(modifier = Modifier.width(6.dp))
             Surface(color = OpenBitColors.Elevated, shape = RoundedCornerShape(6.dp)) {
@@ -190,40 +217,17 @@ fun ChatScreen(
               )
             }
             Spacer(modifier = Modifier.width(6.dp))
-            val torPillText = when (state.transportSettings.torMode) {
-              TorMode.DIRECT -> "DIRECT"
-              TorMode.EXTERNAL_PROXY -> "PROXY"
-              TorMode.BUILTIN -> when (val ts = state.torState) {
-                is TorState.Ready -> "TOR"
-                is TorState.Starting -> if (ts.percent > 0) "TOR ${ts.percent}%" else "TOR…"
-                is TorState.Error -> "TOR !"
-                is TorState.Stopped -> "TOR"
-              }
-            }
-            val torPillColor = when (state.transportSettings.torMode) {
-              TorMode.DIRECT -> OpenBitColors.Amber
-              TorMode.EXTERNAL_PROXY -> OpenBitColors.Green
-              TorMode.BUILTIN -> if (state.torState is TorState.Error) OpenBitColors.Alert else OpenBitColors.Green
-            }
-            Surface(
-              color = OpenBitColors.Elevated,
-              shape = RoundedCornerShape(6.dp),
-              modifier = Modifier.clickable {
+            TorStatusPill(
+              torMode = state.transportSettings.torMode,
+              torState = state.torState,
+              onClick = {
                 if (state.transportSettings.torMode == TorMode.DIRECT) {
                   onSetTorMode(TorMode.BUILTIN)
                 } else {
                   confirmDisableTor = true
                 }
               },
-            ) {
-              Text(
-                text = torPillText,
-                color = torPillColor,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.5.sp,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-              )
-            }
+            )
           }
           Text(
             text = "@${state.alias} #${state.pubFp.take(4)} · ${state.modeLabel} · fp ${state.fingerprint.take(8)}…",
@@ -231,20 +235,24 @@ fun ChatScreen(
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             maxLines = 1,
+            modifier = Modifier.clickable { showNickDialog = true },
           )
         }
 
-        IconButton(onClick = { onOpenPaySheet("send") }) {
-          Icon(Icons.Filled.CurrencyBitcoin, contentDescription = "Bitcoin Pay", tint = OpenBitColors.BtcOrange)
+        IconButton(onClick = { onOpenPaySheet("send") }, modifier = Modifier.size(38.dp)) {
+          Icon(Icons.Filled.CurrencyBitcoin, contentDescription = "Bitcoin Pay", tint = OpenBitColors.BtcOrange, modifier = Modifier.size(20.dp))
         }
-        IconButton(onClick = onVerifyChain) {
-          Icon(Icons.Filled.VerifiedUser, contentDescription = "Verify Chain", tint = OpenBitColors.Cyan)
+        IconButton(onClick = { showRoomsSheet = true }, modifier = Modifier.size(38.dp)) {
+          Icon(Icons.Filled.Hub, contentDescription = "Rooms & Invite", tint = OpenBitColors.Cyan, modifier = Modifier.size(20.dp))
         }
-        IconButton(onClick = onRekey) {
-          Icon(Icons.Filled.Refresh, contentDescription = "Rekey Epoch", tint = OpenBitColors.Green)
+        IconButton(onClick = onVerifyChain, modifier = Modifier.size(38.dp)) {
+          Icon(Icons.Filled.VerifiedUser, contentDescription = "Verify Mesh", tint = OpenBitColors.Green, modifier = Modifier.size(20.dp))
         }
-        IconButton(onClick = onPanicLock) {
-          Icon(Icons.Filled.Lock, contentDescription = "Panic Lock", tint = OpenBitColors.Alert)
+        IconButton(onClick = { showAboutSettings = true }, modifier = Modifier.size(38.dp)) {
+          Icon(Icons.Filled.Settings, contentDescription = "Info & Settings", tint = OpenBitColors.TextMuted, modifier = Modifier.size(20.dp))
+        }
+        IconButton(onClick = onPanicLock, modifier = Modifier.size(38.dp)) {
+          Icon(Icons.Filled.Lock, contentDescription = "Panic Lock", tint = OpenBitColors.Alert, modifier = Modifier.size(20.dp))
         }
       }
     }
@@ -327,6 +335,7 @@ fun ChatScreen(
         BlockCard(
           block = block,
           state = state.folded,
+          chatStyle = state.transportSettings.chatStyle,
           btcUsd = state.btcUsd,
           myPubFp = state.pubFp,
           nwcConnected = state.nwc.connected,
@@ -654,6 +663,67 @@ fun ChatScreen(
       },
     )
   }
+
+  if (showRoomsSheet) {
+    RoomsSheet(
+      state = state,
+      onDismiss = { showRoomsSheet = false },
+      onNewPrivateRoom = onNewPrivateRoom,
+      onJoinRoom = onJoinRoom,
+      onSetTorMode = onSetTorMode,
+    )
+  }
+
+  if (showAboutSettings) {
+    AboutSettingsSheet(
+      state = state,
+      initialTab = 1,
+      onDismiss = { showAboutSettings = false },
+      onSaveTransport = onSaveTransport,
+      onSetChatStyle = onSetChatStyle,
+      onSetDefaultTtl = onSetDefaultTtl,
+      onSetAutoRekeyEvery = onSetAutoRekeyEvery,
+      onToggleAllowLegacyV2 = onToggleAllowLegacyV2,
+      onToggleShowInvalid = onToggleShowInvalid,
+      onToggleAllowUnverifiedPay = onToggleAllowUnverifiedPay,
+      onPanicLock = onPanicLock,
+      onNukeAll = onNukeAll,
+    )
+  }
+
+  if (showNickDialog) {
+    var nickDraft by remember(state.alias) { mutableStateOf(state.alias) }
+    AlertDialog(
+      onDismissRequest = { showNickDialog = false },
+      containerColor = OpenBitColors.Surface,
+      title = { Text("Change Ephemeral Alias", color = OpenBitColors.TextPrimary, fontWeight = FontWeight.Bold) },
+      text = {
+        OutlinedTextField(
+          value = nickDraft,
+          onValueChange = { nickDraft = it },
+          label = { Text("Display name") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      },
+      confirmButton = {
+        Button(
+          colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
+          onClick = {
+            onRotateNick(nickDraft)
+            showNickDialog = false
+          },
+        ) {
+          Text("Save")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showNickDialog = false }) {
+          Text("Cancel", color = OpenBitColors.TextMuted)
+        }
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -661,6 +731,7 @@ fun ChatScreen(
 private fun BlockCard(
   block: DecodedBlock,
   state: FoldedChainState,
+  chatStyle: ChatStyle = ChatStyle.BUBBLES,
   btcUsd: Double?,
   myPubFp: String,
   nwcConnected: Boolean,
@@ -675,8 +746,10 @@ private fun BlockCard(
   onRsvp: (Long, String) -> Unit,
   onAckPanic: (Long) -> Unit,
 ) {
+  val isTerminal = chatStyle == ChatStyle.TERMINAL
   val isAlert = block.kind == "panic" || !block.sigValid || block.aliasConflict
   val cardColor = when {
+    isTerminal -> OpenBitColors.Bg
     block.shredded || block.burnedLocally -> OpenBitColors.Surface.copy(alpha = 0.6f)
     block.kind == "panic" -> OpenBitColors.Alert.copy(alpha = 0.14f)
     block.kind == "pay" || block.kind == "split" -> OpenBitColors.Elevated
@@ -686,17 +759,21 @@ private fun BlockCard(
     isAlert -> OpenBitColors.Alert
     block.kind == "pay" || block.kind == "split" -> OpenBitColors.Amber.copy(alpha = 0.45f)
     block.kind == "wallet" -> OpenBitColors.Green.copy(alpha = 0.45f)
+    isTerminal -> OpenBitColors.Border.copy(alpha = 0.55f)
     else -> OpenBitColors.Border
   }
 
   Surface(
     color = cardColor,
-    shape = RoundedCornerShape(14.dp),
+    shape = RoundedCornerShape(if (isTerminal) 6.dp else 14.dp),
     modifier = Modifier
       .fillMaxWidth()
-      .border(1.dp, borderColor, RoundedCornerShape(14.dp)),
+      .border(1.dp, borderColor, RoundedCornerShape(if (isTerminal) 6.dp else 14.dp)),
   ) {
-    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(
+      modifier = Modifier.padding(if (isTerminal) 8.dp else 12.dp),
+      verticalArrangement = Arrangement.spacedBy(if (isTerminal) 4.dp else 6.dp),
+    ) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
           text = "#${block.height} @${block.alias}",
@@ -975,7 +1052,12 @@ private fun BlockCard(
           }
         }
         else -> {
-          Text(block.text, color = OpenBitColors.TextPrimary, fontSize = 14.5.sp)
+          Text(
+            text = block.text,
+            color = OpenBitColors.TextPrimary,
+            fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+            fontSize = if (isTerminal) 13.sp else 14.5.sp,
+          )
           if (block.ttl != null && block.ttl > 0) {
             Text("🔥 burn TTL ${block.ttl}s", color = OpenBitColors.Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
           }
