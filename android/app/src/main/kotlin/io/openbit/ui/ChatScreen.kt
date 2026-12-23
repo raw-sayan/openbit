@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -27,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -62,19 +64,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -100,6 +107,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import java.util.Locale
@@ -162,9 +170,11 @@ fun ChatScreen(
   val listState = rememberLazyListState()
 
   val visibleBlocks = state.folded.visibleBlocks
-  LaunchedEffect(visibleBlocks.size) {
+  val hasHiddenInvalidBanner = !state.transportSettings.showInvalid && state.folded.hiddenInvalidCount > 0
+  LaunchedEffect(visibleBlocks.size, hasHiddenInvalidBanner) {
     if (visibleBlocks.isNotEmpty()) {
-      listState.animateScrollToItem(visibleBlocks.size - 1)
+      val lastIdx = (visibleBlocks.size - 1) + (if (hasHiddenInvalidBanner) 1 else 0)
+      listState.animateScrollToItem(lastIdx)
     }
   }
 
@@ -204,7 +214,11 @@ fun ChatScreen(
               color = OpenBitColors.TextPrimary,
               fontWeight = FontWeight.Bold,
               fontSize = 15.5.sp,
-              modifier = Modifier.clickable { showRoomsSheet = true },
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier
+                .weight(1f, fill = false)
+                .clickable { showRoomsSheet = true },
             )
             Spacer(modifier = Modifier.width(6.dp))
             Surface(color = OpenBitColors.Elevated, shape = RoundedCornerShape(6.dp)) {
@@ -213,6 +227,8 @@ fun ChatScreen(
                 color = OpenBitColors.Green,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.5.sp,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
               )
             }
@@ -235,6 +251,7 @@ fun ChatScreen(
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.clickable { showNickDialog = true },
           )
         }
@@ -249,7 +266,7 @@ fun ChatScreen(
           Icon(Icons.Filled.VerifiedUser, contentDescription = "Verify Mesh", tint = OpenBitColors.Green, modifier = Modifier.size(20.dp))
         }
         IconButton(onClick = { showAboutSettings = true }, modifier = Modifier.size(38.dp)) {
-          Icon(Icons.Filled.Settings, contentDescription = "Info & Settings", tint = OpenBitColors.TextMuted, modifier = Modifier.size(20.dp))
+          Icon(Icons.Filled.Settings, contentDescription = "Preferences & Info", tint = OpenBitColors.TextMuted, modifier = Modifier.size(20.dp))
         }
         IconButton(onClick = onPanicLock, modifier = Modifier.size(38.dp)) {
           Icon(Icons.Filled.Lock, contentDescription = "Panic Lock", tint = OpenBitColors.Alert, modifier = Modifier.size(20.dp))
@@ -285,47 +302,75 @@ fun ChatScreen(
     }
 
     // Encrypted Block Stream
+    val isTerminalMode = state.transportSettings.chatStyle == ChatStyle.TERMINAL
     LazyColumn(
       state = listState,
       modifier = Modifier
         .weight(1f)
         .fillMaxWidth(),
-      contentPadding = PaddingValues(12.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
+      contentPadding = if (isTerminalMode) {
+        PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+      } else {
+        PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+      },
+      verticalArrangement = Arrangement.spacedBy(if (isTerminalMode) 4.dp else 8.dp),
     ) {
       if (!state.transportSettings.showInvalid && state.folded.hiddenInvalidCount > 0) {
         item(key = "__hidden_invalid__") {
-          Surface(
-            color = OpenBitColors.Surface,
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
+          if (isTerminalMode) {
             Text(
               text = "[${state.folded.hiddenInvalidCount} unauthenticated blocks hidden]",
               color = OpenBitColors.TextMuted,
               fontFamily = FontFamily.Monospace,
               fontSize = 11.5.sp,
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
             )
+          } else {
+            Surface(
+              color = OpenBitColors.Surface,
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(
+                text = "[${state.folded.hiddenInvalidCount} unauthenticated blocks hidden]",
+                color = OpenBitColors.TextMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.5.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              )
+            }
           }
         }
       }
 
       if (visibleBlocks.isEmpty()) {
         item {
-          Surface(
-            color = OpenBitColors.Surface,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-              Text("Encrypted Ledger Ready", color = OpenBitColors.Green, fontWeight = FontWeight.Bold)
-              Spacer(modifier = Modifier.height(4.dp))
-              Text(
-                text = "Type a message, tap ₿ for Bitcoin /pay, or type / for encrypted commands (/drop, /poll, /wallet, /rekey, /lock).",
-                color = OpenBitColors.TextMuted,
-                fontSize = 12.5.sp,
-              )
+          if (isTerminalMode) {
+            Text(
+              text = "> encrypted ledger ready — type a message or / for commands (/drop, /poll, /wallet, /rekey, /lock)",
+              color = OpenBitColors.Green,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 12.sp,
+              lineHeight = 17.sp,
+              modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+            )
+          } else {
+            Surface(
+              color = OpenBitColors.Surface,
+              shape = RoundedCornerShape(16.dp),
+              modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
+            ) {
+              Column(modifier = Modifier.padding(16.dp)) {
+                Text("Encrypted Ledger Ready", color = OpenBitColors.Green, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                  text = "Type a message, tap ₿ for Bitcoin /pay, or type / for encrypted commands (/drop, /poll, /wallet, /rekey, /lock).",
+                  color = OpenBitColors.TextMuted,
+                  fontSize = 12.5.sp,
+                )
+              }
             }
           }
         }
@@ -452,19 +497,39 @@ fun ChatScreen(
           .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        val composerShape = if (isTerminalMode) RoundedCornerShape(8.dp) else RoundedCornerShape(24.dp)
+        val sendShape = if (isTerminalMode) RoundedCornerShape(8.dp) else CircleShape
         OutlinedTextField(
           value = composerText,
           onValueChange = { composerText = it },
-          placeholder = { Text("Message or /command…", fontSize = 13.5.sp) },
+          placeholder = {
+            Text(
+              text = if (isTerminalMode) "> command or message…" else "Message or /command…",
+              fontFamily = if (isTerminalMode) FontFamily.Monospace else FontFamily.Default,
+              fontSize = 13.5.sp,
+            )
+          },
+          textStyle = if (isTerminalMode) {
+            TextStyle(
+              color = OpenBitColors.TextPrimary,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 13.5.sp,
+            )
+          } else {
+            TextStyle(
+              color = OpenBitColors.TextPrimary,
+              fontSize = 14.sp,
+            )
+          },
           singleLine = true,
-          shape = RoundedCornerShape(24.dp),
+          shape = composerShape,
           modifier = Modifier.weight(1f),
         )
         Spacer(modifier = Modifier.width(8.dp))
         Box(
           modifier = Modifier
             .size(46.dp)
-            .clip(CircleShape)
+            .clip(sendShape)
             .background(if (composerText.isNotBlank() && !state.sending) OpenBitColors.Green else OpenBitColors.Elevated)
             .clickable(enabled = composerText.isNotBlank() && !state.sending) {
               val text = composerText
@@ -677,7 +742,7 @@ fun ChatScreen(
   if (showAboutSettings) {
     AboutSettingsSheet(
       state = state,
-      initialTab = 1,
+      initialTab = 0,
       onDismiss = { showAboutSettings = false },
       onSaveTransport = onSaveTransport,
       onSetChatStyle = onSetChatStyle,
@@ -726,7 +791,6 @@ fun ChatScreen(
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BlockCard(
   block: DecodedBlock,
@@ -746,322 +810,706 @@ private fun BlockCard(
   onRsvp: (Long, String) -> Unit,
   onAckPanic: (Long) -> Unit,
 ) {
-  val isTerminal = chatStyle == ChatStyle.TERMINAL
+  if (chatStyle == ChatStyle.TERMINAL) {
+    TerminalBlockRow(
+      block = block,
+      state = state,
+      btcUsd = btcUsd,
+      myPubFp = myPubFp,
+      nwcConnected = nwcConnected,
+      nwcPayingHeight = nwcPayingHeight,
+      onOpenWallet = onOpenWallet,
+      onPayNwc = onPayNwc,
+      onShowQr = onShowQr,
+      onVerifyPeerClick = onVerifyPeerClick,
+      onVerifyTxClick = onVerifyTxClick,
+      onSettleLightning = onSettleLightning,
+      onVote = onVote,
+      onRsvp = onRsvp,
+      onAckPanic = onAckPanic,
+    )
+  } else {
+    BubbleBlockRow(
+      block = block,
+      state = state,
+      btcUsd = btcUsd,
+      myPubFp = myPubFp,
+      nwcConnected = nwcConnected,
+      nwcPayingHeight = nwcPayingHeight,
+      onOpenWallet = onOpenWallet,
+      onPayNwc = onPayNwc,
+      onShowQr = onShowQr,
+      onVerifyPeerClick = onVerifyPeerClick,
+      onVerifyTxClick = onVerifyTxClick,
+      onSettleLightning = onSettleLightning,
+      onVote = onVote,
+      onRsvp = onRsvp,
+      onAckPanic = onAckPanic,
+    )
+  }
+}
+
+@Composable
+private fun TerminalBlockRow(
+  block: DecodedBlock,
+  state: FoldedChainState,
+  btcUsd: Double?,
+  myPubFp: String,
+  nwcConnected: Boolean,
+  nwcPayingHeight: Long?,
+  onOpenWallet: (String) -> Unit,
+  onPayNwc: (DecodedBlock) -> Unit,
+  onShowQr: (String) -> Unit,
+  onVerifyPeerClick: (pubFp: String, alias: String) -> Unit,
+  onVerifyTxClick: (Long) -> Unit,
+  onSettleLightning: (Long) -> Unit,
+  onVote: (Long, Int) -> Unit,
+  onRsvp: (Long, String) -> Unit,
+  onAckPanic: (Long) -> Unit,
+) {
   val isAlert = block.kind == "panic" || !block.sigValid || block.aliasConflict
-  val cardColor = when {
-    isTerminal -> OpenBitColors.Bg
-    block.shredded || block.burnedLocally -> OpenBitColors.Surface.copy(alpha = 0.6f)
-    block.kind == "panic" -> OpenBitColors.Alert.copy(alpha = 0.14f)
-    block.kind == "pay" || block.kind == "split" -> OpenBitColors.Elevated
-    else -> OpenBitColors.Surface
+
+  if (block.shredded || block.burnedLocally || block.sealed) {
+    val statusText = if (block.shredded || block.burnedLocally) {
+      "#${block.height} · 🔥 shredded / burned from memory"
+    } else {
+      "#${block.height} · 🔒 sealed (other epoch or room)"
+    }
+    Text(
+      text = statusText,
+      color = OpenBitColors.TextMuted,
+      fontFamily = FontFamily.Monospace,
+      fontSize = 11.5.sp,
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 4.dp, vertical = 2.dp),
+    )
+    return
+  }
+
+  val isSimpleStreamLine = (block.kind == "msg" || block.kind == "drop" || block.kind == "vibe") && !isAlert
+  if (isSimpleStreamLine) {
+    val authorColor = if (block.mine) OpenBitColors.Green else OpenBitColors.Cyan
+    val line = buildAnnotatedString {
+      if (block.mine) {
+        withStyle(SpanStyle(color = OpenBitColors.Green, fontWeight = FontWeight.Bold)) {
+          append("> ")
+        }
+      }
+      withStyle(SpanStyle(color = OpenBitColors.TextMuted, fontSize = 11.sp)) {
+        append("#${block.height} ")
+      }
+      withStyle(SpanStyle(color = authorColor, fontWeight = FontWeight.Bold)) {
+        append("@${block.alias}")
+      }
+      if (!block.pubFp.isNullOrEmpty()) {
+        withStyle(SpanStyle(color = OpenBitColors.TextMuted, fontSize = 11.sp)) {
+          append("#${block.pubFp.take(4)}")
+        }
+      }
+      if (block.kind != "msg") {
+        withStyle(SpanStyle(color = OpenBitColors.Amber, fontWeight = FontWeight.SemiBold)) {
+          append(" [${block.kind.uppercase(Locale.US)}]")
+        }
+      }
+      withStyle(SpanStyle(color = OpenBitColors.TextMuted)) {
+        append(": ")
+      }
+      withStyle(SpanStyle(color = OpenBitColors.TextPrimary)) {
+        append(block.text)
+      }
+      val effectiveTtl = block.ttl ?: block.meta?.get("ttl")?.jsonPrimitive?.intOrNull
+      if (effectiveTtl != null && effectiveTtl > 0) {
+        withStyle(SpanStyle(color = OpenBitColors.Amber, fontSize = 11.sp)) {
+          append("  [burn ${effectiveTtl}s]")
+        }
+      }
+    }
+    Text(
+      text = line,
+      fontFamily = FontFamily.Monospace,
+      fontSize = 12.5.sp,
+      lineHeight = 18.sp,
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 4.dp, vertical = 2.dp),
+    )
+    return
+  }
+
+  val accentColor = when {
+    isAlert -> OpenBitColors.Alert
+    block.kind == "pay" || block.kind == "split" -> OpenBitColors.Amber
+    block.kind == "wallet" -> OpenBitColors.Green
+    else -> OpenBitColors.Cyan
+  }
+  val bgModifier = if (isAlert) {
+    Modifier.background(OpenBitColors.Alert.copy(alpha = 0.08f))
+  } else {
+    Modifier
+  }
+
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .then(bgModifier)
+      .drawBehind {
+        drawRect(
+          color = accentColor,
+          size = Size(2.dp.toPx(), size.height),
+        )
+      }
+      .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 5.dp),
+    verticalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    val header = buildAnnotatedString {
+      if (block.mine) {
+        withStyle(SpanStyle(color = OpenBitColors.Green, fontWeight = FontWeight.Bold)) {
+          append("> ")
+        }
+      }
+      withStyle(SpanStyle(color = OpenBitColors.TextMuted, fontSize = 11.sp)) {
+        append("#${block.height} ")
+      }
+      withStyle(SpanStyle(color = if (block.mine) OpenBitColors.Green else OpenBitColors.Cyan, fontWeight = FontWeight.Bold)) {
+        append("@${block.alias}")
+      }
+      if (!block.pubFp.isNullOrEmpty()) {
+        withStyle(SpanStyle(color = OpenBitColors.TextMuted, fontSize = 11.sp)) {
+          append("#${block.pubFp.take(4)}")
+        }
+      }
+      if (block.kind != "msg") {
+        withStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.Bold)) {
+          append(" [${block.kind.uppercase(Locale.US)}]")
+        }
+      }
+      if (!block.sigValid) {
+        withStyle(SpanStyle(color = OpenBitColors.Alert, fontWeight = FontWeight.Bold)) {
+          append(" [FORGED SIG]")
+        }
+      } else if (block.aliasConflict) {
+        withStyle(SpanStyle(color = OpenBitColors.Alert, fontWeight = FontWeight.Bold)) {
+          append(" [KEY MISMATCH]")
+        }
+      }
+    }
+    Text(
+      text = header,
+      fontFamily = FontFamily.Monospace,
+      fontSize = 11.5.sp,
+    )
+
+    BlockBodyContent(
+      block = block,
+      state = state,
+      isTerminal = true,
+      btcUsd = btcUsd,
+      myPubFp = myPubFp,
+      nwcConnected = nwcConnected,
+      nwcPayingHeight = nwcPayingHeight,
+      onOpenWallet = onOpenWallet,
+      onPayNwc = onPayNwc,
+      onShowQr = onShowQr,
+      onVerifyPeerClick = onVerifyPeerClick,
+      onVerifyTxClick = onVerifyTxClick,
+      onSettleLightning = onSettleLightning,
+      onVote = onVote,
+      onRsvp = onRsvp,
+      onAckPanic = onAckPanic,
+    )
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BubbleBlockRow(
+  block: DecodedBlock,
+  state: FoldedChainState,
+  btcUsd: Double?,
+  myPubFp: String,
+  nwcConnected: Boolean,
+  nwcPayingHeight: Long?,
+  onOpenWallet: (String) -> Unit,
+  onPayNwc: (DecodedBlock) -> Unit,
+  onShowQr: (String) -> Unit,
+  onVerifyPeerClick: (pubFp: String, alias: String) -> Unit,
+  onVerifyTxClick: (Long) -> Unit,
+  onSettleLightning: (Long) -> Unit,
+  onVote: (Long, Int) -> Unit,
+  onRsvp: (Long, String) -> Unit,
+  onAckPanic: (Long) -> Unit,
+) {
+  if (block.shredded || block.burnedLocally || block.sealed) {
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+      Surface(
+        color = OpenBitColors.Surface.copy(alpha = 0.72f),
+        shape = CircleShape,
+        modifier = Modifier.border(1.dp, OpenBitColors.Border.copy(alpha = 0.6f), CircleShape),
+      ) {
+        Text(
+          text = if (block.shredded || block.burnedLocally) {
+            "#${block.height} · 🔥 burned from memory"
+          } else {
+            "#${block.height} · 🔒 sealed (other epoch or room)"
+          },
+          color = OpenBitColors.TextMuted,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.sp,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+        )
+      }
+    }
+    return
+  }
+
+  val isMine = block.mine
+  val isAlert = block.kind == "panic" || !block.sigValid || block.aliasConflict
+  val isRichBlock = block.kind in setOf("wallet", "pay", "split", "poll", "event", "code", "panic")
+
+  val bubbleShape = if (isMine) {
+    RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 4.dp)
+  } else {
+    RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 4.dp, bottomEnd = 18.dp)
+  }
+
+  val bubbleColor = when {
+    isAlert -> OpenBitColors.Alert.copy(alpha = 0.14f)
+    block.kind == "pay" || block.kind == "split" -> if (isMine) Color(0xFF202518) else OpenBitColors.Elevated
+    isMine -> Color(0xFF163022)
+    else -> OpenBitColors.Elevated
   }
   val borderColor = when {
     isAlert -> OpenBitColors.Alert
     block.kind == "pay" || block.kind == "split" -> OpenBitColors.Amber.copy(alpha = 0.45f)
     block.kind == "wallet" -> OpenBitColors.Green.copy(alpha = 0.45f)
-    isTerminal -> OpenBitColors.Border.copy(alpha = 0.55f)
+    isMine -> OpenBitColors.Green.copy(alpha = 0.28f)
     else -> OpenBitColors.Border
   }
 
-  Surface(
-    color = cardColor,
-    shape = RoundedCornerShape(if (isTerminal) 6.dp else 14.dp),
-    modifier = Modifier
-      .fillMaxWidth()
-      .border(1.dp, borderColor, RoundedCornerShape(if (isTerminal) 6.dp else 14.dp)),
-  ) {
-    Column(
-      modifier = Modifier.padding(if (isTerminal) 8.dp else 12.dp),
-      verticalArrangement = Arrangement.spacedBy(if (isTerminal) 4.dp else 6.dp),
+  BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+    val maxBubbleWidth = (maxWidth * if (isRichBlock) 0.90f else 0.82f)
+      .coerceAtLeast(200.dp.coerceAtMost(maxWidth))
+
+    Surface(
+      color = bubbleColor,
+      shape = bubbleShape,
+      modifier = Modifier
+        .align(if (isMine) Alignment.CenterEnd else Alignment.CenterStart)
+        .widthIn(max = maxBubbleWidth)
+        .border(1.dp, borderColor, bubbleShape),
     ) {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-          text = "#${block.height} @${block.alias}",
-          color = if (block.mine) OpenBitColors.Green else OpenBitColors.TextPrimary,
-          fontWeight = FontWeight.Bold,
-          fontSize = 12.5.sp,
-          fontFamily = FontFamily.Monospace,
-        )
-        if (!block.pubFp.isNullOrEmpty()) {
+      Column(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
           Text(
-            text = " #${block.pubFp.take(4)}",
-            color = OpenBitColors.TextMuted,
+            text = if (isMine) "You" else "@${block.alias}",
+            color = if (isMine) OpenBitColors.Green else OpenBitColors.Cyan,
+            fontWeight = FontWeight.SemiBold,
             fontSize = 11.5.sp,
-            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.CenterVertically),
           )
-        }
-        Spacer(modifier = Modifier.width(6.dp))
-        if (block.kind != "msg") {
-          Surface(color = OpenBitColors.Bg, shape = RoundedCornerShape(6.dp)) {
+          if (!isMine && !block.pubFp.isNullOrEmpty()) {
             Text(
-              text = block.kind.uppercase(Locale.US),
-              color = if (block.kind == "pay" || block.kind == "split") OpenBitColors.Amber else OpenBitColors.Cyan,
-              fontSize = 10.sp,
+              text = "#${block.pubFp.take(4)}",
+              color = OpenBitColors.TextMuted,
+              fontSize = 10.5.sp,
               fontFamily = FontFamily.Monospace,
-              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+              modifier = Modifier.align(Alignment.CenterVertically),
+            )
+          }
+          Text(
+            text = "#${block.height}",
+            color = OpenBitColors.TextMuted,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.align(Alignment.CenterVertically),
+          )
+          if (block.kind != "msg") {
+            Surface(
+              color = OpenBitColors.Bg.copy(alpha = 0.7f),
+              shape = RoundedCornerShape(6.dp),
+              modifier = Modifier.align(Alignment.CenterVertically),
+            ) {
+              Text(
+                text = block.kind.uppercase(Locale.US),
+                color = if (block.kind == "pay" || block.kind == "split") OpenBitColors.Amber else OpenBitColors.Cyan,
+                fontSize = 9.5.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),
+              )
+            }
+          }
+          if (!block.sigValid) {
+            Text(
+              text = "[FORGED SIG]",
+              color = OpenBitColors.Alert,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              modifier = Modifier.align(Alignment.CenterVertically),
+            )
+          } else if (block.aliasConflict) {
+            Text(
+              text = "[KEY MISMATCH]",
+              color = OpenBitColors.Alert,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              modifier = Modifier.align(Alignment.CenterVertically),
             )
           }
         }
-        if (!block.sigValid) {
-          Spacer(modifier = Modifier.width(6.dp))
-          Text("[FORGED SIG]", color = OpenBitColors.Alert, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-        } else if (block.aliasConflict) {
-          Spacer(modifier = Modifier.width(6.dp))
-          Text("[KEY MISMATCH]", color = OpenBitColors.Alert, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+
+        BlockBodyContent(
+          block = block,
+          state = state,
+          isTerminal = false,
+          btcUsd = btcUsd,
+          myPubFp = myPubFp,
+          nwcConnected = nwcConnected,
+          nwcPayingHeight = nwcPayingHeight,
+          onOpenWallet = onOpenWallet,
+          onPayNwc = onPayNwc,
+          onShowQr = onShowQr,
+          onVerifyPeerClick = onVerifyPeerClick,
+          onVerifyTxClick = onVerifyTxClick,
+          onSettleLightning = onSettleLightning,
+          onVote = onVote,
+          onRsvp = onRsvp,
+          onAckPanic = onAckPanic,
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BlockBodyContent(
+  block: DecodedBlock,
+  state: FoldedChainState,
+  isTerminal: Boolean,
+  btcUsd: Double?,
+  myPubFp: String,
+  nwcConnected: Boolean,
+  nwcPayingHeight: Long?,
+  onOpenWallet: (String) -> Unit,
+  onPayNwc: (DecodedBlock) -> Unit,
+  onShowQr: (String) -> Unit,
+  onVerifyPeerClick: (pubFp: String, alias: String) -> Unit,
+  onVerifyTxClick: (Long) -> Unit,
+  onSettleLightning: (Long) -> Unit,
+  onVote: (Long, Int) -> Unit,
+  onRsvp: (Long, String) -> Unit,
+  onAckPanic: (Long) -> Unit,
+) {
+  when {
+    block.shredded || block.burnedLocally -> {
+      Text("🔥 shredded / burned from memory", color = OpenBitColors.TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+    }
+    block.sealed -> {
+      Text("🔒 sealed (other epoch or room)", color = OpenBitColors.TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+    }
+    block.kind == "wallet" -> {
+      val rawAddr = block.meta?.get("address")?.jsonPrimitive?.contentOrNull ?: block.text
+      val check = BtcEngine.validateBtcAddress(rawAddr)
+      if (check is BtcAddressResult.Valid && block.sigValid && !block.aliasConflict) {
+        AddressEdgesText(check.address)
+        val peerFp = block.pubFp.orEmpty()
+        val safety = ChainEngine.computePeerSafetyNumber(peerFp)
+        val keyVerified = block.mine || ChainEngine.isPeerVerified(state, peerFp)
+        if (keyVerified) {
+          Text(
+            "✓ Key verified · mainnet ${check.type}${if (safety.isNotEmpty()) " (safety $safety)" else ""}",
+            color = OpenBitColors.Green,
+            fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+            fontSize = 11.5.sp,
+          )
+        } else {
+          Text(
+            "⚠ UNVERIFIED KEY · safety $safety — compare out-of-band before paying",
+            color = OpenBitColors.Alert,
+            fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Bold,
+          )
+          if (peerFp.length == 64) {
+            OutlinedButton(
+              onClick = { onVerifyPeerClick(peerFp, block.alias) },
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+              Text("Verify Key", fontSize = 11.5.sp)
+            }
+          }
+        }
+      } else {
+        Text("⚠ Invalid or forged /wallet blocked", color = OpenBitColors.Alert, fontSize = 12.sp)
+      }
+    }
+    block.kind == "pay" || block.kind == "split" -> {
+      val sats = ChainEngine.getBlockExpectedSats(state, block)
+      val rail = block.meta?.get("rail")?.jsonPrimitive?.contentOrNull ?: "onchain"
+      val fiat = if (sats != null) BtcEngine.formatFiatEstimate(sats, btcUsd) else null
+      Text(
+        text = block.text,
+        color = OpenBitColors.TextPrimary,
+        fontWeight = FontWeight.SemiBold,
+        fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+        fontSize = if (isTerminal) 13.sp else 14.sp,
+      )
+      if (sats != null) {
+        Text(
+          text = "${BtcEngine.formatSats(sats)} · ${BtcEngine.formatBtc(sats)}${if (fiat != null) " $fiat" else ""}",
+          color = OpenBitColors.Amber,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 12.sp,
+        )
+      }
+      val resolved = ChainEngine.resolveTargetAddressForBlock(state, block)
+      if (resolved is BtcAddressResult.Valid) {
+        AddressEdgesText(resolved.address)
+      } else if (resolved is BtcAddressResult.Invalid) {
+        Text("⚠ Blocked: ${resolved.reason}", color = OpenBitColors.Alert, fontSize = 11.5.sp)
+      }
+
+      val lnBlockCheck = ChainEngine.validateLightningBlockAmount(block)
+      if (rail == "lightning" && !lnBlockCheck.valid) {
+        Text("⚠ Blocked: ${lnBlockCheck.reason ?: "Invalid BOLT-11 invoice"}", color = OpenBitColors.Alert, fontSize = 11.5.sp)
+      }
+      val mySettlement = state.settlements[block.height]?.get(myPubFp)
+      val alreadyPaidViaNwc = mySettlement != null && !mySettlement.replayBlocked && mySettlement.settledVia == "nwc"
+      val keyStatus = ChainEngine.getTargetKeyStatus(state, block, myPubFp)
+      val blockedUnverified = keyStatus.required && !keyStatus.verified
+      val walletUri = ChainEngine.getBlockWalletUri(
+        state,
+        block,
+        requireVerified = true,
+        myPubFp = myPubFp,
+      )
+      if (blockedUnverified) {
+        Text(
+          "⚠ UNVERIFIED KEY${keyStatus.alias?.let { " (@$it)" }.orEmpty()} · safety ${keyStatus.safetyNumber.orEmpty()} — verify out-of-band before paying",
+          color = OpenBitColors.Alert,
+          fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+          fontSize = 11.5.sp,
+          fontWeight = FontWeight.Bold,
+        )
+        if (keyStatus.pubFp != null) {
+          OutlinedButton(
+            onClick = { onVerifyPeerClick(keyStatus.pubFp, keyStatus.alias ?: block.alias) },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+          ) {
+            Text("Verify Key", fontSize = 11.5.sp)
+          }
+        }
+      }
+      if (walletUri != null) {
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (rail == "lightning" && nwcConnected) {
+            val payingThis = nwcPayingHeight == block.height
+            Button(
+              enabled = nwcPayingHeight == null && !alreadyPaidViaNwc,
+              onClick = { onPayNwc(block) },
+              colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+              if (payingThis) {
+                CircularProgressIndicator(
+                  color = OpenBitColors.Bg,
+                  strokeWidth = 2.dp,
+                  modifier = Modifier.size(14.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+              }
+              Text(
+                text = when {
+                  payingThis -> "Paying…"
+                  alreadyPaidViaNwc -> "Paid (NWC) ✓"
+                  else -> "Pay Now (NWC)"
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+              )
+            }
+          }
+          Button(
+            onClick = { onOpenWallet(walletUri) },
+            colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Amber, contentColor = OpenBitColors.Bg),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+          ) {
+            Text("Pay in Wallet", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+          }
+          OutlinedButton(
+            onClick = { onShowQr(walletUri) },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+          ) {
+            Icon(Icons.Filled.QrCode2, contentDescription = "QR", modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text("QR", fontSize = 12.sp)
+          }
+          if (rail == "lightning") {
+            OutlinedButton(
+              onClick = { onSettleLightning(block.height) },
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+              Text("Mark Paid", fontSize = 12.sp)
+            }
+          } else {
+            OutlinedButton(
+              onClick = { onVerifyTxClick(block.height) },
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+              Text("Verify TxID", fontSize = 12.sp)
+            }
+          }
         }
       }
 
-      when {
-        block.shredded || block.burnedLocally -> {
-          Text("🔥 shredded / burned from memory", color = OpenBitColors.TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+      val settlements = state.settlements[block.height]?.values.orEmpty()
+      for (s in settlements) {
+        val txt = when {
+          s.replayBlocked || s.state == SettlementState.REPLAY_BLOCKED -> "⚠ ${s.alias}: TxID replay blocked"
+          s.verifiedOnChain -> "✓ ${s.alias}: addr received (${s.confirmations ?: 0} conf · claimant self-reported)"
+          s.state == SettlementState.CLAIMED_UNVERIFIED && s.txid != null ->
+            "⏳ ${s.alias}: claimed txid ${s.txid.take(8)}… (unverified & claimant unproven on-chain)"
+          s.settledVia == "nwc" -> "⚡ ${s.alias}: Paid via NWC${if (s.paidSats != null) " (${BtcEngine.formatSats(s.paidSats)})" else ""}"
+          else -> "⚡ ${s.alias}: marked paid"
         }
-        block.sealed -> {
-          Text("🔒 sealed (other epoch or room)", color = OpenBitColors.TextMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-        }
-        block.kind == "wallet" -> {
-          val rawAddr = block.meta?.get("address")?.jsonPrimitive?.contentOrNull ?: block.text
-          val check = BtcEngine.validateBtcAddress(rawAddr)
-          if (check is BtcAddressResult.Valid && block.sigValid && !block.aliasConflict) {
-            AddressEdgesText(check.address)
-            val peerFp = block.pubFp.orEmpty()
-            val safety = ChainEngine.computePeerSafetyNumber(peerFp)
-            val keyVerified = block.mine || ChainEngine.isPeerVerified(state, peerFp)
-            if (keyVerified) {
-              Text(
-                "✓ Key verified · mainnet ${check.type}${if (safety.isNotEmpty()) " (safety $safety)" else ""}",
-                color = OpenBitColors.Green,
-                fontSize = 11.5.sp,
-              )
-            } else {
-              Text(
-                "⚠ UNVERIFIED KEY · safety $safety — compare out-of-band before paying",
-                color = OpenBitColors.Alert,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-              )
-              if (peerFp.length == 64) {
-                OutlinedButton(
-                  onClick = { onVerifyPeerClick(peerFp, block.alias) },
-                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                  Text("Verify Key", fontSize = 11.5.sp)
-                }
-              }
-            }
-          } else {
-            Text("⚠ Invalid or forged /wallet blocked", color = OpenBitColors.Alert, fontSize = 12.sp)
-          }
-        }
-        block.kind == "pay" || block.kind == "split" -> {
-          val sats = ChainEngine.getBlockExpectedSats(state, block)
-          val rail = block.meta?.get("rail")?.jsonPrimitive?.contentOrNull ?: "onchain"
-          val fiat = if (sats != null) BtcEngine.formatFiatEstimate(sats, btcUsd) else null
-          Text(block.text, color = OpenBitColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-          if (sats != null) {
+        Text(
+          text = txt,
+          color = if (s.replayBlocked) OpenBitColors.Alert else if (s.verifiedOnChain || s.settledVia == "nwc") OpenBitColors.Green else OpenBitColors.Amber,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.5.sp,
+        )
+      }
+    }
+    block.kind == "poll" -> {
+      Text(
+        text = block.text,
+        color = OpenBitColors.TextPrimary,
+        fontWeight = FontWeight.Bold,
+        fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+        fontSize = if (isTerminal) 13.sp else 14.sp,
+      )
+      val opts = block.meta?.get("options")?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+      val votes = state.pollVotes[block.height].orEmpty()
+      opts.forEachIndexed { idx, opt ->
+        val count = votes.values.count { it == idx }
+        val mineVoted = votes[myPubFp] == idx
+        Surface(
+          color = if (mineVoted) OpenBitColors.Green.copy(alpha = 0.2f) else OpenBitColors.Bg.copy(alpha = 0.7f),
+          shape = RoundedCornerShape(if (isTerminal) 4.dp else 10.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onVote(block.height, idx) },
+        ) {
+          Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
             Text(
-              text = "${BtcEngine.formatSats(sats)} · ${BtcEngine.formatBtc(sats)}${if (fiat != null) " $fiat" else ""}",
-              color = OpenBitColors.Amber,
-              fontFamily = FontFamily.Monospace,
-              fontSize = 12.sp,
+              text = opt,
+              color = OpenBitColors.TextPrimary,
+              fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+              fontSize = 13.sp,
+              modifier = Modifier.weight(1f),
             )
-          }
-          val resolved = ChainEngine.resolveTargetAddressForBlock(state, block)
-          if (resolved is BtcAddressResult.Valid) {
-            AddressEdgesText(resolved.address)
-          } else if (resolved is BtcAddressResult.Invalid) {
-            Text("⚠ Blocked: ${resolved.reason}", color = OpenBitColors.Alert, fontSize = 11.5.sp)
-          }
-
-          val lnBlockCheck = ChainEngine.validateLightningBlockAmount(block)
-          if (rail == "lightning" && !lnBlockCheck.valid) {
-            Text("⚠ Blocked: ${lnBlockCheck.reason ?: "Invalid BOLT-11 invoice"}", color = OpenBitColors.Alert, fontSize = 11.5.sp)
-          }
-          val mySettlement = state.settlements[block.height]?.get(myPubFp)
-          val alreadyPaidViaNwc = mySettlement != null && !mySettlement.replayBlocked && mySettlement.settledVia == "nwc"
-          val keyStatus = ChainEngine.getTargetKeyStatus(state, block, myPubFp)
-          val blockedUnverified = keyStatus.required && !keyStatus.verified
-          val walletUri = ChainEngine.getBlockWalletUri(
-            state,
-            block,
-            requireVerified = true,
-            myPubFp = myPubFp,
-          )
-          if (blockedUnverified) {
-            Text(
-              "⚠ UNVERIFIED KEY${keyStatus.alias?.let { " (@$it)" }.orEmpty()} · safety ${keyStatus.safetyNumber.orEmpty()} — verify out-of-band before paying",
-              color = OpenBitColors.Alert,
-              fontSize = 11.5.sp,
-              fontWeight = FontWeight.Bold,
-            )
-            if (keyStatus.pubFp != null) {
-              OutlinedButton(
-                onClick = { onVerifyPeerClick(keyStatus.pubFp, keyStatus.alias ?: block.alias) },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-              ) {
-                Text("Verify Key", fontSize = 11.5.sp)
-              }
-            }
-          }
-          if (walletUri != null) {
-            FlowRow(
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              if (rail == "lightning" && nwcConnected) {
-                val payingThis = nwcPayingHeight == block.height
-                Button(
-                  enabled = nwcPayingHeight == null && !alreadyPaidViaNwc,
-                  onClick = { onPayNwc(block) },
-                  colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
-                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                  if (payingThis) {
-                    CircularProgressIndicator(
-                      color = OpenBitColors.Bg,
-                      strokeWidth = 2.dp,
-                      modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                  }
-                  Text(
-                    text = when {
-                      payingThis -> "Paying…"
-                      alreadyPaidViaNwc -> "Paid (NWC) ✓"
-                      else -> "Pay Now (NWC)"
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                  )
-                }
-              }
-              Button(
-                onClick = { onOpenWallet(walletUri) },
-                colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Amber, contentColor = OpenBitColors.Bg),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-              ) {
-                Text("Pay in Wallet", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-              }
-              OutlinedButton(
-                onClick = { onShowQr(walletUri) },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-              ) {
-                Icon(Icons.Filled.QrCode2, contentDescription = "QR", modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("QR", fontSize = 12.sp)
-              }
-              if (rail == "lightning") {
-                OutlinedButton(
-                  onClick = { onSettleLightning(block.height) },
-                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                  Text("Mark Paid", fontSize = 12.sp)
-                }
-              } else {
-                OutlinedButton(
-                  onClick = { onVerifyTxClick(block.height) },
-                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                  Text("Verify TxID", fontSize = 12.sp)
-                }
-              }
-            }
-          }
-
-          val settlements = state.settlements[block.height]?.values.orEmpty()
-          for (s in settlements) {
-            val txt = when {
-              s.replayBlocked || s.state == SettlementState.REPLAY_BLOCKED -> "⚠ ${s.alias}: TxID replay blocked"
-              s.verifiedOnChain -> "✓ ${s.alias}: addr received (${s.confirmations ?: 0} conf · claimant self-reported)"
-              s.state == SettlementState.CLAIMED_UNVERIFIED && s.txid != null ->
-                "⏳ ${s.alias}: claimed txid ${s.txid.take(8)}… (unverified & claimant unproven on-chain)"
-              s.settledVia == "nwc" -> "⚡ ${s.alias}: Paid via NWC${if (s.paidSats != null) " (${BtcEngine.formatSats(s.paidSats)})" else ""}"
-              else -> "⚡ ${s.alias}: marked paid"
-            }
-            Text(
-              text = txt,
-              color = if (s.replayBlocked) OpenBitColors.Alert else if (s.verifiedOnChain || s.settledVia == "nwc") OpenBitColors.Green else OpenBitColors.Amber,
-              fontFamily = FontFamily.Monospace,
-              fontSize = 11.5.sp,
-            )
+            Text("$count", color = OpenBitColors.Green, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
           }
         }
-        block.kind == "poll" -> {
-          Text(block.text, color = OpenBitColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-          val opts = block.meta?.get("options")?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
-          val votes = state.pollVotes[block.height].orEmpty()
-          opts.forEachIndexed { idx, opt ->
-            val count = votes.values.count { it == idx }
-            val mineVoted = votes[myPubFp] == idx
-            Surface(
-              color = if (mineVoted) OpenBitColors.Green.copy(alpha = 0.2f) else OpenBitColors.Bg,
-              shape = RoundedCornerShape(8.dp),
-              modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onVote(block.height, idx) },
-            ) {
-              Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
-                Text(opt, color = OpenBitColors.TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                Text("$count", color = OpenBitColors.Green, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-              }
-            }
+      }
+    }
+    block.kind == "event" -> {
+      val whenStr = block.meta?.get("when")?.jsonPrimitive?.contentOrNull.orEmpty()
+      val spot = block.meta?.get("spot")?.jsonPrimitive?.contentOrNull.orEmpty()
+      Text(
+        text = block.text,
+        color = OpenBitColors.TextPrimary,
+        fontWeight = FontWeight.Bold,
+        fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+        fontSize = if (isTerminal) 13.sp else 14.sp,
+      )
+      Text(
+        text = "When: $whenStr${if (spot.isNotEmpty()) " · $spot" else ""}",
+        color = OpenBitColors.TextMuted,
+        fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+        fontSize = 12.sp,
+      )
+      val rsvps = state.rsvps[block.height].orEmpty()
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        listOf("in", "maybe", "out").forEach { choice ->
+          val c = rsvps.values.count { it.second == choice }
+          OutlinedButton(
+            onClick = { onRsvp(block.height, choice) },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+          ) {
+            Text("${choice.uppercase(Locale.US)} ($c)", fontSize = 11.sp)
           }
         }
-        block.kind == "event" -> {
-          val whenStr = block.meta?.get("when")?.jsonPrimitive?.contentOrNull.orEmpty()
-          val spot = block.meta?.get("spot")?.jsonPrimitive?.contentOrNull.orEmpty()
-          Text(block.text, color = OpenBitColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-          Text("When: $whenStr${if (spot.isNotEmpty()) " · $spot" else ""}", color = OpenBitColors.TextMuted, fontSize = 12.sp)
-          val rsvps = state.rsvps[block.height].orEmpty()
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("in", "maybe", "out").forEach { choice ->
-              val c = rsvps.values.count { it.second == choice }
-              OutlinedButton(
-                onClick = { onRsvp(block.height, choice) },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-              ) {
-                Text("${choice.uppercase(Locale.US)} ($c)", fontSize = 11.sp)
-              }
-            }
-          }
+      }
+    }
+    block.kind == "code" -> {
+      Surface(
+        color = OpenBitColors.Bg.copy(alpha = 0.85f),
+        shape = RoundedCornerShape(if (isTerminal) 4.dp else 8.dp),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = block.text,
+          color = OpenBitColors.Green,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 12.sp,
+          modifier = Modifier.padding(10.dp),
+        )
+      }
+    }
+    block.kind == "panic" -> {
+      Text(
+        text = block.text,
+        color = OpenBitColors.Alert,
+        fontWeight = FontWeight.Bold,
+        fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+        fontSize = if (isTerminal) 13.sp else 14.sp,
+      )
+      val acks = state.acks[block.height].orEmpty()
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+          onClick = { onAckPanic(block.height) },
+          colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Alert, contentColor = Color.White),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        ) {
+          Text("Acknowledge", fontSize = 11.5.sp)
         }
-        block.kind == "code" -> {
-          Surface(color = OpenBitColors.Bg, shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Text(
-              text = block.text,
-              color = OpenBitColors.Green,
-              fontFamily = FontFamily.Monospace,
-              fontSize = 12.sp,
-              modifier = Modifier.padding(10.dp),
-            )
-          }
+        if (acks.isNotEmpty()) {
+          Text("Acked by ${acks.size}", color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
         }
-        block.kind == "panic" -> {
-          Text(block.text, color = OpenBitColors.Alert, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-          val acks = state.acks[block.height].orEmpty()
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-              onClick = { onAckPanic(block.height) },
-              colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Alert, contentColor = Color.White),
-              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-            ) {
-              Text("Acknowledge", fontSize = 11.5.sp)
-            }
-            if (acks.isNotEmpty()) {
-              Text("Acked by ${acks.size}", color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
-            }
-          }
-        }
-        else -> {
-          Text(
-            text = block.text,
-            color = OpenBitColors.TextPrimary,
-            fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
-            fontSize = if (isTerminal) 13.sp else 14.5.sp,
-          )
-          if (block.ttl != null && block.ttl > 0) {
-            Text("🔥 burn TTL ${block.ttl}s", color = OpenBitColors.Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-          }
-        }
+      }
+    }
+    else -> {
+      Text(
+        text = block.text,
+        color = OpenBitColors.TextPrimary,
+        fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+        fontSize = if (isTerminal) 13.sp else 14.5.sp,
+        lineHeight = if (isTerminal) 18.sp else 20.sp,
+      )
+      val effectiveTtl = block.ttl ?: block.meta?.get("ttl")?.jsonPrimitive?.intOrNull
+      if (effectiveTtl != null && effectiveTtl > 0) {
+        Text(
+          text = "🔥 burn ${effectiveTtl}s",
+          color = OpenBitColors.Amber,
+          fontSize = 10.5.sp,
+          fontFamily = FontFamily.Monospace,
+        )
       }
     }
   }
@@ -1139,7 +1587,7 @@ private fun PaySheetDialog(
   onDisconnectNwc: () -> Unit,
 ) {
   val tabs = listOf("send", "split", "wallet")
-  var tabIdx by remember { mutableStateOf(tabs.indexOf(initialTab).coerceAtLeast(0)) }
+  var tabIdx by remember { mutableIntStateOf(tabs.indexOf(initialTab).coerceAtLeast(0)) }
   var destInput by remember { mutableStateOf("") }
   var amountInput by remember { mutableStateOf("") }
   var noteInput by remember { mutableStateOf("") }

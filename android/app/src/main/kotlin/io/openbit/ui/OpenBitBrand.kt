@@ -2,12 +2,19 @@ package io.openbit.ui
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -24,12 +31,16 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -43,16 +54,9 @@ import io.openbit.net.TorMode
 import io.openbit.net.TorState
 import io.openbit.ui.theme.OpenBitColors
 
-private val PIXEL_LOGO_ROWS = listOf(
-  "  11111  ",
-  " 1100011 ",
-  "110111011",
-  "110121011",
-  "110111011",
-  " 1100011 ",
-  "  11111  ",
-)
-
+/**
+ * Geometric vault-ring emblem for OpenBit (outer security arc + inner Bitcoin-orange node).
+ */
 @Composable
 fun OpenBitLogoMark(
   modifier: Modifier = Modifier,
@@ -82,27 +86,45 @@ fun OpenBitLogoMark(
     modifier
   }
 
-  Canvas(modifier = clickMod.size(size)) {
-    val rows = PIXEL_LOGO_ROWS.size
-    val cols = PIXEL_LOGO_ROWS[0].length
-    val cellW = this.size.width / cols.toFloat()
-    val cellH = this.size.height / rows.toFloat()
-    for (r in 0 until rows) {
-      val rowStr = PIXEL_LOGO_ROWS[r]
-      for (c in 0 until cols) {
-        when (rowStr[c]) {
-          '1' -> drawRect(
-            color = primaryColor,
-            topLeft = Offset(c * cellW, r * cellH),
-            size = Size(cellW + 0.5f, cellH + 0.5f),
-          )
-          '2' -> drawRect(
-            color = accentColor,
-            topLeft = Offset(c * cellW, r * cellH),
-            size = Size(cellW + 0.5f, cellH + 0.5f),
-          )
-        }
-      }
+  Box(
+    modifier = clickMod
+      .size(size)
+      .clip(RoundedCornerShape(size * 0.28f))
+      .background(OpenBitColors.Elevated)
+      .border(1.dp, OpenBitColors.Border, RoundedCornerShape(size * 0.28f)),
+    contentAlignment = Alignment.Center,
+  ) {
+    Canvas(modifier = Modifier.size(size * 0.68f)) {
+      val stroke = this.size.minDimension * 0.14f
+      val pad = stroke / 2f
+      val arcSize = Size(this.size.width - stroke, this.size.height - stroke)
+
+      // Outer broken cipher ring
+      drawArc(
+        color = primaryColor,
+        startAngle = 35f,
+        sweepAngle = 290f,
+        useCenter = false,
+        topLeft = Offset(pad, pad),
+        size = arcSize,
+        style = Stroke(width = stroke, cap = StrokeCap.Round),
+      )
+
+      // Inner lock notch
+      drawLine(
+        color = primaryColor,
+        start = Offset(center.x + arcSize.width * 0.22f, center.y),
+        end = Offset(center.x + arcSize.width * 0.48f, center.y),
+        strokeWidth = stroke * 0.9f,
+        cap = StrokeCap.Round,
+      )
+
+      // Core node
+      drawCircle(
+        color = accentColor,
+        radius = this.size.minDimension * 0.17f,
+        center = center,
+      )
     }
   }
 }
@@ -129,18 +151,32 @@ fun TorStatusPill(
     TorMode.BUILTIN -> if (torState is TorState.Error) OpenBitColors.Alert else OpenBitColors.Green
   }
   Surface(
-    color = OpenBitColors.Elevated,
-    shape = RoundedCornerShape(8.dp),
-    modifier = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier,
+    color = pillColor.copy(alpha = 0.14f),
+    shape = CircleShape,
+    modifier = (if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+      .border(1.dp, pillColor.copy(alpha = 0.35f), CircleShape),
   ) {
-    Text(
-      text = pillText,
-      color = pillColor,
-      fontFamily = FontFamily.Monospace,
-      fontWeight = FontWeight.Bold,
-      fontSize = 10.5.sp,
-      modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-    )
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+    ) {
+      Box(
+        modifier = Modifier
+          .size(6.dp)
+          .clip(CircleShape)
+          .background(pillColor),
+      )
+      Spacer(modifier = Modifier.width(5.dp))
+      Text(
+        text = pillText,
+        color = pillColor,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        fontSize = 10.sp,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
   }
 }
 
@@ -179,7 +215,7 @@ fun GatePasscodeDialog(
     containerColor = OpenBitColors.Surface,
     title = {
       Text(
-        text = if (gate.isNewChannel) "New Room #${gate.label}" else "Room #${gate.label} Passcode",
+        text = if (gate.isNewChannel) "New Room #${gate.label}" else "Unlock #${gate.label}",
         color = OpenBitColors.TextPrimary,
         fontWeight = FontWeight.Bold,
       )
@@ -193,7 +229,7 @@ fun GatePasscodeDialog(
             "Enter the 8+ character passcode for room #${gate.label}."
           },
           color = OpenBitColors.TextMuted,
-          fontSize = 12.5.sp,
+          fontSize = 13.sp,
         )
         if (!gate.isNewChannel && gate.lockedSeconds > 0 && gate.error == null) {
           Text(

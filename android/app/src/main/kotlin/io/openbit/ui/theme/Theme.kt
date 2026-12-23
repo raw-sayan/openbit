@@ -6,7 +6,6 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
@@ -45,8 +44,8 @@ private val OpenBitTypography = Typography(
   titleMedium = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = OpenBitColors.TextPrimary),
   bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 21.sp, color = OpenBitColors.TextPrimary),
   bodyMedium = TextStyle(fontSize = 13.5.sp, lineHeight = 19.sp, color = OpenBitColors.TextPrimary),
-  bodySmall = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = OpenBitColors.TextMuted),
-  labelSmall = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = OpenBitColors.TextMuted),
+  bodySmall = TextStyle(fontSize = 12.sp, color = OpenBitColors.TextMuted),
+  labelSmall = TextStyle(fontSize = 11.sp, color = OpenBitColors.TextMuted),
 )
 
 @Composable

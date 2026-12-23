@@ -20,11 +20,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,7 +80,7 @@ fun LauncherScreen(
   var showAdvancedFields by remember { mutableStateOf(false) }
   var showRoomsSheet by remember { mutableStateOf(false) }
   var showAboutSettings by remember { mutableStateOf(false) }
-  var aboutInitialTab by remember { mutableStateOf(1) }
+  var aboutInitialTab by remember { mutableIntStateOf(0) }
 
   Column(
     modifier = Modifier
@@ -98,19 +99,25 @@ fun LauncherScreen(
         modifier = Modifier
           .weight(1f)
           .clickable {
-            aboutInitialTab = 0
+            aboutInitialTab = 1
             showAboutSettings = true
           },
       ) {
-        OpenBitLogoMark(size = 30.dp)
+        OpenBitLogoMark(size = 34.dp)
         Spacer(modifier = Modifier.width(10.dp))
-        Text(
-          text = "openbit",
-          color = OpenBitColors.TextPrimary,
-          fontFamily = FontFamily.Monospace,
-          fontWeight = FontWeight.Bold,
-          fontSize = 19.sp,
-        )
+        Column {
+          Text(
+            text = "OpenBit",
+            color = OpenBitColors.TextPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 18.sp,
+          )
+          Text(
+            text = "Encrypted rooms & BTC",
+            color = OpenBitColors.TextMuted,
+            fontSize = 11.sp,
+          )
+        }
       }
 
       TorStatusPill(
@@ -118,17 +125,17 @@ fun LauncherScreen(
         torState = state.torState,
         onClick = { showRoomsSheet = true },
       )
-      Spacer(modifier = Modifier.width(4.dp))
+      Spacer(modifier = Modifier.width(2.dp))
       IconButton(onClick = { showRoomsSheet = true }) {
-        Icon(Icons.Filled.Hub, contentDescription = "Rooms & Mesh", tint = OpenBitColors.Cyan)
+        Icon(Icons.Filled.Hub, contentDescription = "Rooms & Network", tint = OpenBitColors.Cyan)
       }
       IconButton(
         onClick = {
-          aboutInitialTab = 1
+          aboutInitialTab = 0
           showAboutSettings = true
         },
       ) {
-        Icon(Icons.Filled.Settings, contentDescription = "Info & Settings", tint = OpenBitColors.TextMuted)
+        Icon(Icons.Filled.Tune, contentDescription = "Preferences", tint = OpenBitColors.TextMuted)
       }
     }
 
@@ -136,38 +143,32 @@ fun LauncherScreen(
       modifier = Modifier
         .weight(1f)
         .verticalScroll(rememberScrollState()),
-      verticalArrangement = Arrangement.Center,
-      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
     ) {
-      OpenBitLogoMark(size = 56.dp)
-      Spacer(modifier = Modifier.height(10.dp))
-      Text(
-        text = "Private E2EE Sidegroup",
-        color = OpenBitColors.TextPrimary,
-        fontWeight = FontWeight.Bold,
-        fontSize = 20.sp,
-      )
-      Text(
-        text = "Zero-server Nostr mesh · Tor · Native Bitcoin",
-        color = OpenBitColors.TextMuted,
-        fontSize = 12.5.sp,
-        textAlign = TextAlign.Center,
-      )
-
-      Spacer(modifier = Modifier.height(22.dp))
-
-      // Primary 1-tap New Private Room card
+      // Card 1: Instant Private Room
       Surface(
         color = OpenBitColors.Surface,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(18.dp),
         modifier = Modifier
           .fillMaxWidth()
-          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
+          .border(1.dp, OpenBitColors.Green.copy(alpha = 0.28f), RoundedCornerShape(18.dp)),
       ) {
         Column(
-          modifier = Modifier.padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
+          modifier = Modifier.padding(18.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+          Text(
+            text = "Start a Private Room",
+            color = OpenBitColors.TextPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 17.sp,
+          )
+          Text(
+            text = "Creates an unguessable 256-bit room key over Tor and decentralized Nostr relays.",
+            color = OpenBitColors.TextMuted,
+            fontSize = 12.5.sp,
+            lineHeight = 17.5.sp,
+          )
           Button(
             enabled = !state.connecting,
             onClick = { onNewPrivateRoom(nickInput, pinInput) },
@@ -178,7 +179,7 @@ fun LauncherScreen(
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .height(50.dp),
+              .height(48.dp),
           ) {
             if (state.connecting) {
               CircularProgressIndicator(
@@ -194,25 +195,35 @@ fun LauncherScreen(
               Text("New Private Room", fontWeight = FontWeight.Bold, fontSize = 15.sp)
             }
           }
+        }
+      }
 
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            HorizontalDivider(modifier = Modifier.weight(1f), color = OpenBitColors.Border)
+      // Card 2: Join Existing Room
+      Surface(
+        color = OpenBitColors.Surface,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(18.dp)),
+      ) {
+        Column(
+          modifier = Modifier.padding(18.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.Key, contentDescription = null, tint = OpenBitColors.BtcOrange, modifier = Modifier.size(18.dp))
             Text(
-              text = "  OR JOIN ROOM  ",
-              color = OpenBitColors.TextMuted,
-              fontFamily = FontFamily.Monospace,
-              fontSize = 10.5.sp,
+              text = "Join Existing Room",
+              color = OpenBitColors.TextPrimary,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 15.5.sp,
             )
-            HorizontalDivider(modifier = Modifier.weight(1f), color = OpenBitColors.Border)
           }
 
           OutlinedTextField(
             value = roomInput,
             onValueChange = { roomInput = it },
-            label = { Text("Paste room secret, phrase, or code") },
+            label = { Text("Invite secret, room phrase, or code") },
             singleLine = true,
             enabled = !state.connecting,
             modifier = Modifier.fillMaxWidth(),
@@ -223,7 +234,7 @@ fun LauncherScreen(
             modifier = Modifier.align(Alignment.Start),
           ) {
             Text(
-              text = if (showAdvancedFields) "Hide alias & passcode" else "+ Optional display name & passcode",
+              text = if (showAdvancedFields) "Hide display name & passcode" else "+ Set display name or passcode",
               color = OpenBitColors.TextMuted,
               fontSize = 12.sp,
             )
@@ -233,7 +244,7 @@ fun LauncherScreen(
             OutlinedTextField(
               value = nickInput,
               onValueChange = { nickInput = it },
-              label = { Text("Display name (optional, random if blank)") },
+              label = { Text("Display name (optional)") },
               singleLine = true,
               enabled = !state.connecting,
               modifier = Modifier.fillMaxWidth(),
@@ -241,7 +252,7 @@ fun LauncherScreen(
             OutlinedTextField(
               value = pinInput,
               onValueChange = { pinInput = it },
-              label = { Text("Room passcode (optional for 256-bit invites)") },
+              label = { Text("Room passcode (optional)") },
               visualTransformation = PasswordVisualTransformation(),
               singleLine = true,
               enabled = !state.connecting,
@@ -264,7 +275,6 @@ fun LauncherScreen(
 
       val statusText = state.dialStatus
       if (statusText != null) {
-        Spacer(modifier = Modifier.height(12.dp))
         Surface(
           color = OpenBitColors.Elevated,
           shape = RoundedCornerShape(12.dp),
@@ -273,8 +283,7 @@ fun LauncherScreen(
           Text(
             text = statusText,
             color = if (state.connecting) OpenBitColors.Green else OpenBitColors.Alert,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp,
+            fontSize = 12.5.sp,
             textAlign = TextAlign.Center,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
           )
@@ -282,7 +291,7 @@ fun LauncherScreen(
       }
     }
 
-    // Bottom Transport Summary Pill
+    // Bottom Network Summary Pill
     Surface(
       color = OpenBitColors.Surface,
       shape = RoundedCornerShape(12.dp),
@@ -292,16 +301,16 @@ fun LauncherScreen(
         .clickable { showRoomsSheet = true },
     ) {
       val backendTxt = when (state.transportSettings.effectiveBackend) {
-        TransportBackend.RELAY -> "Custom Relay (${state.transportSettings.relayUrl})"
+        TransportBackend.RELAY -> "Relay: ${state.transportSettings.relayUrl}"
         TransportBackend.SUPABASE -> "Legacy Supabase"
-        TransportBackend.NOSTR_MESH -> "Nostr Mesh (${state.transportSettings.nostrRelays.size} relays)"
+        TransportBackend.NOSTR_MESH -> "Nostr Mesh · ${state.transportSettings.nostrRelays.size} relays"
       }
-      val torTxt = if (state.transportSettings.torEnabled) "Tor active" else "Direct (no Tor)"
+      val torTxt = if (state.transportSettings.torEnabled) "Tor active" else "Direct mode"
       Text(
         text = "$backendTxt · $torTxt",
         color = OpenBitColors.TextMuted,
         fontFamily = FontFamily.Monospace,
-        fontSize = 11.5.sp,
+        fontSize = 11.sp,
         textAlign = TextAlign.Center,
         modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
       )

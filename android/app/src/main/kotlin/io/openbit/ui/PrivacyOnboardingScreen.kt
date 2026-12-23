@@ -3,6 +3,7 @@ package io.openbit.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,9 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CurrencyBitcoin
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -30,9 +30,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -51,131 +51,76 @@ fun PrivacyOnboardingScreen(
       .fillMaxSize()
       .background(OpenBitColors.Bg)
       .safeDrawingPadding()
-      .padding(horizontal = 20.dp, vertical = 18.dp),
+      .padding(horizontal = 20.dp, vertical = 20.dp),
   ) {
     Column(
       modifier = Modifier
         .weight(1f)
         .verticalScroll(rememberScrollState()),
-      verticalArrangement = Arrangement.spacedBy(16.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+      Spacer(modifier = Modifier.height(6.dp))
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
       ) {
-        OpenBitLogoMark(size = 42.dp)
-        Column {
+        OpenBitLogoMark(size = 48.dp)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
           Text(
-            text = "openbit",
+            text = "OpenBit",
             color = OpenBitColors.TextPrimary,
-            fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            fontSize = 24.sp,
+            fontSize = 26.sp,
           )
           Text(
-            text = "Zero-server E2EE chat & Bitcoin ledger",
+            text = "Private chat & Bitcoin settlement. Zero central servers.",
             color = OpenBitColors.TextMuted,
-            fontSize = 12.5.sp,
+            fontSize = 13.sp,
           )
         }
       }
 
-      Surface(
-        color = OpenBitColors.Surface,
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier
-          .fillMaxWidth()
-          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
-      ) {
-        Column(
-          modifier = Modifier.padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Filled.Shield,
-              contentDescription = null,
-              tint = OpenBitColors.Green,
-              modifier = Modifier.size(20.dp),
-            )
-            Text(
-              text = "Your Privacy is Protected",
-              color = OpenBitColors.TextPrimary,
-              fontWeight = FontWeight.Bold,
-              fontSize = 15.5.sp,
-            )
+      Spacer(modifier = Modifier.height(4.dp))
+
+      FeatureCard(
+        icon = Icons.Filled.Shield,
+        accent = OpenBitColors.Green,
+        title = "Tor-First Protection",
+        description = when (state.transportSettings.torMode) {
+          TorMode.DIRECT -> "Direct network selected (your IP is visible)."
+          TorMode.EXTERNAL_PROXY -> "Routing via custom proxy (${state.transportSettings.proxyUrl})."
+          TorMode.BUILTIN -> when (val ts = state.torState) {
+            is TorState.Ready -> "Built-in Tor is ready. Non-Tor traffic is blocked automatically."
+            is TorState.Starting -> "Built-in Tor is starting (${ts.percent}%) — connections wait safely until ready."
+            is TorState.Error -> "Tor standby (${ts.message})."
+            is TorState.Stopped -> "Built-in Tor starts automatically every time you open OpenBit."
           }
-          Text(
-            text = "• No accounts, phone numbers, or central database",
-            color = OpenBitColors.TextMuted,
-            fontSize = 12.5.sp,
-          )
-          Text(
-            text = "• End-to-end encrypted with Argon2id, AES-256-GCM & ECDSA P-256",
-            color = OpenBitColors.TextMuted,
-            fontSize = 12.5.sp,
-          )
-          Text(
-            text = "• Multi-relay Nostr mesh with ephemeral keys & ±300s timing jitter",
-            color = OpenBitColors.TextMuted,
-            fontSize = 12.5.sp,
-          )
-          Text(
-            text = "• Built-in Tor kill switch blocks non-Tor traffic by default",
-            color = OpenBitColors.TextMuted,
-            fontSize = 12.5.sp,
-          )
-        }
-      }
-
-      Text(
-        text = "PRIVACY READINESS",
-        color = OpenBitColors.TextMuted,
-        fontFamily = FontFamily.Monospace,
-        fontSize = 11.5.sp,
+        },
       )
 
-      val torSubtitle = when (state.transportSettings.torMode) {
-        TorMode.DIRECT -> "Direct mode selected (Tor off — IP visible)"
-        TorMode.EXTERNAL_PROXY -> "External SOCKS5h proxy configured (${state.transportSettings.proxyUrl})"
-        TorMode.BUILTIN -> when (val ts = state.torState) {
-          is TorState.Ready -> "Built-in Tor ready · traffic isolated over SOCKS5h"
-          is TorState.Starting -> "Bootstrapping built-in Tor (${ts.percent}%)… fail-closed until ready"
-          is TorState.Error -> "Tor standby (${ts.message})"
-          is TorState.Stopped -> "Built-in Tor standby · starts automatically"
-        }
-      }
+      FeatureCard(
+        icon = Icons.Filled.Hub,
+        accent = OpenBitColors.Cyan,
+        title = "Multi-Relay Encrypted Mesh",
+        description = "Messages are sealed with Argon2id, AES-256-GCM & ECDSA P-256 and spread across ${state.transportSettings.nostrRelays.size} independent Nostr relays with ephemeral keys.",
+      )
 
-      ReadinessRow(
-        icon = Icons.Filled.Security,
-        tint = OpenBitColors.Green,
-        title = "Tor Privacy Network",
-        subtitle = torSubtitle,
-      )
-      ReadinessRow(
-        icon = Icons.Filled.Public,
-        tint = OpenBitColors.Cyan,
-        title = "Decentralized Nostr Mesh",
-        subtitle = "${state.transportSettings.nostrRelays.size} clearnet & .onion relays · blinded daily room tags",
-      )
-      ReadinessRow(
+      FeatureCard(
         icon = Icons.Filled.CurrencyBitcoin,
-        tint = OpenBitColors.BtcOrange,
-        title = "Native Bitcoin Payments",
-        subtitle = "Mainnet bc1q/bc1p, BOLT-11 Lightning & local NWC Keystore vault",
+        accent = OpenBitColors.BtcOrange,
+        title = "Non-Custodial Bitcoin & NWC",
+        description = "Verify mainnet bc1 addresses, BOLT-11 invoices, and split bills with your own Lightning NWC wallet stored in Android Keystore.",
       )
-      ReadinessRow(
+
+      FeatureCard(
         icon = Icons.Filled.Lock,
-        tint = OpenBitColors.Amber,
-        title = "Screen & Memory Protection",
-        subtitle = "FLAG_SECURE active · ephemeral keys wiped on lock or background",
+        accent = OpenBitColors.Amber,
+        title = "Screen & Memory Hardening",
+        description = "Screenshots are blocked, keys wipe when locked or backgrounded, and no accounts or phone numbers are ever used.",
       )
     }
 
-    Spacer(modifier = Modifier.height(12.dp))
+    Spacer(modifier = Modifier.height(14.dp))
 
     Button(
       onClick = onContinue,
@@ -183,13 +128,13 @@ fun PrivacyOnboardingScreen(
         containerColor = OpenBitColors.Green,
         contentColor = OpenBitColors.Bg,
       ),
-      shape = RoundedCornerShape(12.dp),
+      shape = RoundedCornerShape(14.dp),
       modifier = Modifier
         .fillMaxWidth()
-        .height(50.dp),
+        .height(52.dp),
     ) {
       Text(
-        text = "Enter OpenBit",
+        text = "Continue to OpenBit",
         fontWeight = FontWeight.Bold,
         fontSize = 15.5.sp,
       )
@@ -198,39 +143,52 @@ fun PrivacyOnboardingScreen(
 }
 
 @Composable
-private fun ReadinessRow(
+private fun FeatureCard(
   icon: ImageVector,
-  tint: Color,
+  accent: Color,
   title: String,
-  subtitle: String,
+  description: String,
 ) {
-  Row(
+  Surface(
+    color = OpenBitColors.Surface,
+    shape = RoundedCornerShape(16.dp),
     modifier = Modifier
       .fillMaxWidth()
-      .padding(vertical = 4.dp),
-    verticalAlignment = Alignment.Top,
+      .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
   ) {
-    Icon(
-      imageVector = icon,
-      contentDescription = null,
-      tint = tint,
-      modifier = Modifier
-        .padding(top = 2.dp)
-        .size(20.dp),
-    )
-    Spacer(modifier = Modifier.width(12.dp))
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-      Text(
-        text = title,
-        color = OpenBitColors.TextPrimary,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-      )
-      Text(
-        text = subtitle,
-        color = OpenBitColors.TextMuted,
-        fontSize = 12.sp,
-      )
+    Row(
+      modifier = Modifier.padding(14.dp),
+      verticalAlignment = Alignment.Top,
+    ) {
+      Box(
+        modifier = Modifier
+          .size(38.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .background(accent.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = icon,
+          contentDescription = null,
+          tint = accent,
+          modifier = Modifier.size(20.dp),
+        )
+      }
+      Spacer(modifier = Modifier.width(12.dp))
+      Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+          text = title,
+          color = OpenBitColors.TextPrimary,
+          fontWeight = FontWeight.SemiBold,
+          fontSize = 14.5.sp,
+        )
+        Text(
+          text = description,
+          color = OpenBitColors.TextMuted,
+          fontSize = 12.5.sp,
+          lineHeight = 17.5.sp,
+        )
+      }
     }
   }
 }

@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -23,11 +22,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Button
@@ -83,25 +80,26 @@ fun RoomsSheet(
         .fillMaxSize()
         .background(OpenBitColors.Bg)
         .safeDrawingPadding()
-        .padding(horizontal = 16.dp, vertical = 12.dp),
+        .padding(horizontal = 18.dp, vertical = 14.dp),
     ) {
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Text(
-          text = "Rooms & Mesh",
+          text = "Rooms & Network",
           color = OpenBitColors.TextPrimary,
-          fontFamily = FontFamily.Monospace,
           fontWeight = FontWeight.Bold,
-          fontSize = 18.sp,
+          fontSize = 20.sp,
           modifier = Modifier.weight(1f),
         )
         IconButton(onClick = onDismiss) {
           Icon(
             imageVector = Icons.Filled.Close,
             contentDescription = "Close",
-            tint = OpenBitColors.Green,
+            tint = OpenBitColors.TextMuted,
           )
         }
       }
@@ -112,26 +110,24 @@ fun RoomsSheet(
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp),
       ) {
-        // Active Room Card (when inside a room)
         if (state.unlocked) {
           Surface(
             color = OpenBitColors.Surface,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .border(1.dp, OpenBitColors.Green.copy(alpha = 0.45f), RoundedCornerShape(14.dp)),
+              .border(1.dp, OpenBitColors.Green.copy(alpha = 0.4f), RoundedCornerShape(16.dp)),
           ) {
             Column(
-              modifier = Modifier.padding(14.dp),
+              modifier = Modifier.padding(16.dp),
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                  text = "ACTIVE ROOM",
+                  text = "Active Room",
                   color = OpenBitColors.Green,
-                  fontFamily = FontFamily.Monospace,
-                  fontWeight = FontWeight.Bold,
-                  fontSize = 11.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 12.sp,
                   modifier = Modifier.weight(1f),
                 )
                 Text(
@@ -144,14 +140,13 @@ fun RoomsSheet(
               Text(
                 text = "#${state.roomLabel}",
                 color = OpenBitColors.TextPrimary,
-                fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
+                fontSize = 17.sp,
               )
               Text(
                 text = "${state.folded.peers.size} peer(s) · ${state.modeLabel} · epoch e${state.epoch}",
                 color = OpenBitColors.TextMuted,
-                fontSize = 12.sp,
+                fontSize = 12.5.sp,
               )
 
               val secret = state.shareRoomSecret
@@ -175,7 +170,7 @@ fun RoomsSheet(
                   ) {
                     Icon(Icons.Filled.QrCode2, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (showInviteQr) "Hide QR" else "Invite QR", fontSize = 12.sp)
+                    Text(if (showInviteQr) "Hide QR" else "Show QR", fontSize = 12.sp)
                   }
                 }
                 if (showInviteQr) {
@@ -202,65 +197,24 @@ fun RoomsSheet(
           }
         }
 
-        // Decentralized Nostr Mesh Section
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          Icon(Icons.Filled.Public, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp))
-          Text(
-            text = "Decentralized Mesh",
-            color = OpenBitColors.Green,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 14.sp,
-          )
-        }
-        Text(
-          text = if (state.transportSettings.effectiveBackend == TransportBackend.RELAY) {
-            "Custom blind relay mode (${state.transportSettings.relayUrl})"
-          } else {
-            "Zero-server Nostr relays · ephemeral outer keys · blinded daily tags"
-          },
-          color = OpenBitColors.TextMuted,
-          fontSize = 12.sp,
-        )
-
+        // Switch or Start Room
         Surface(
           color = OpenBitColors.Surface,
-          shape = RoundedCornerShape(14.dp),
+          shape = RoundedCornerShape(16.dp),
           modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
+            .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
         ) {
           Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              Icon(Icons.Filled.Hub, contentDescription = null, tint = OpenBitColors.Cyan, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(8.dp))
-              Column(modifier = Modifier.weight(1f)) {
-                Text(
-                  text = if (state.transportSettings.effectiveBackend == TransportBackend.RELAY) {
-                    "Custom Blind Relay"
-                  } else {
-                    "Nostr Relay Mesh"
-                  },
-                  color = OpenBitColors.TextPrimary,
-                  fontWeight = FontWeight.SemiBold,
-                  fontSize = 14.sp,
-                )
-                Text(
-                  text = if (state.unlocked && state.nostrTotalRelays > 0) {
-                    "${state.nostrHealthyRelays}/${state.nostrTotalRelays} relays healthy · quorum ≥ 2"
-                  } else {
-                    "${state.transportSettings.nostrRelays.size} configured relays (clearnet + .onion)"
-                  },
-                  color = OpenBitColors.TextMuted,
-                  fontFamily = FontFamily.Monospace,
-                  fontSize = 11.5.sp,
-                )
-              }
-            }
-
+            Text(
+              text = "Switch or Start Room",
+              color = OpenBitColors.TextPrimary,
+              fontWeight = FontWeight.SemiBold,
+              fontSize = 15.sp,
+            )
             Button(
               onClick = {
                 onDismiss()
@@ -275,33 +229,12 @@ fun RoomsSheet(
             ) {
               Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text("New Private Room (256-bit)", fontWeight = FontWeight.Bold)
+              Text("New 256-Bit Room", fontWeight = FontWeight.Bold)
             }
-          }
-        }
-
-        // Join or Switch Room
-        Text(
-          text = "JOIN OR SWITCH ROOM",
-          color = OpenBitColors.TextMuted,
-          fontFamily = FontFamily.Monospace,
-          fontSize = 11.5.sp,
-        )
-        Surface(
-          color = OpenBitColors.Surface,
-          shape = RoundedCornerShape(14.dp),
-          modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
-        ) {
-          Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
             OutlinedTextField(
               value = joinInput,
               onValueChange = { joinInput = it },
-              label = { Text("Room secret, phrase, or 4-digit code") },
+              label = { Text("Paste room secret, phrase, or code") },
               singleLine = true,
               modifier = Modifier.fillMaxWidth(),
             )
@@ -314,114 +247,93 @@ fun RoomsSheet(
               },
               modifier = Modifier.fillMaxWidth(),
             ) {
-              Text("Join / Switch Room", color = OpenBitColors.Green)
+              Text("Join / Switch", color = OpenBitColors.Green, fontWeight = FontWeight.SemiBold)
             }
           }
         }
 
-        // Offline BLE Mesh Preview (Phase 3)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          Icon(Icons.Filled.Bluetooth, contentDescription = null, tint = OpenBitColors.Cyan, modifier = Modifier.size(18.dp))
-          Text(
-            text = "Offline Bluetooth Mesh",
-            color = OpenBitColors.Cyan,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 14.sp,
-          )
-        }
+        // Relay Mesh Health + Tor Kill Switch
         Surface(
           color = OpenBitColors.Surface,
-          shape = RoundedCornerShape(14.dp),
+          shape = RoundedCornerShape(16.dp),
           modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
+            .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
         ) {
-          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-              text = "BLE Multi-Hop Gossip · Phase 3",
-              color = OpenBitColors.TextPrimary,
-              fontWeight = FontWeight.SemiBold,
-              fontSize = 13.5.sp,
-            )
-            Text(
-              text = "Opt-in offline peer relay (~10–50m) arrives in Phase 3 so zero Bluetooth permissions are required today.",
-              color = OpenBitColors.TextMuted,
-              fontSize = 12.sp,
-            )
-          }
-        }
-
-        // Network / Tor Routing Toggle
-        Text(
-          text = "NETWORK",
-          color = OpenBitColors.TextMuted,
-          fontFamily = FontFamily.Monospace,
-          fontSize = 11.5.sp,
-        )
-        Surface(
-          color = OpenBitColors.Surface,
-          shape = RoundedCornerShape(14.dp),
-          modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
-        ) {
-          Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
+          Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
           ) {
-            Icon(
-              imageVector = Icons.Filled.Shield,
-              contentDescription = null,
-              tint = if (state.transportSettings.torEnabled) OpenBitColors.Green else OpenBitColors.Amber,
-              modifier = Modifier.size(20.dp),
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Icon(Icons.Filled.Hub, contentDescription = null, tint = OpenBitColors.Cyan, modifier = Modifier.size(20.dp))
+              Spacer(modifier = Modifier.width(12.dp))
+              Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  text = "Tor Routing",
+                  text = when (state.transportSettings.effectiveBackend) {
+                    TransportBackend.RELAY -> "Custom Blind Relay"
+                    TransportBackend.SUPABASE -> "Legacy Server (Supabase)"
+                    TransportBackend.NOSTR_MESH -> "Multi-Relay Nostr Mesh"
+                  },
                   color = OpenBitColors.TextPrimary,
                   fontWeight = FontWeight.SemiBold,
                   fontSize = 14.sp,
                 )
-                Surface(color = OpenBitColors.Green.copy(alpha = 0.16f), shape = RoundedCornerShape(4.dp)) {
-                  Text(
-                    text = "RECOMMENDED",
-                    color = OpenBitColors.Green,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.5.sp,
-                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                  )
-                }
+                Text(
+                  text = when (state.transportSettings.effectiveBackend) {
+                    TransportBackend.RELAY -> state.transportSettings.relayUrl
+                    TransportBackend.SUPABASE -> "Optional legacy backend"
+                    TransportBackend.NOSTR_MESH -> if (state.unlocked && state.nostrTotalRelays > 0) {
+                      "${state.nostrHealthyRelays}/${state.nostrTotalRelays} relays healthy (quorum ≥ 2)"
+                    } else {
+                      "${state.transportSettings.nostrRelays.size} clearnet & .onion relays ready"
+                    }
+                  },
+                  color = OpenBitColors.TextMuted,
+                  fontSize = 12.sp,
+                )
               }
-              val torDesc = when (state.transportSettings.torMode) {
-                TorMode.DIRECT -> "Off — Direct IP visible to relays & Mempool"
-                TorMode.EXTERNAL_PROXY -> "External SOCKS5h (${state.transportSettings.proxyUrl})"
-                TorMode.BUILTIN -> when (val ts = state.torState) {
-                  is TorState.Ready -> "Built-in Tor active · IP hidden across relays"
-                  is TorState.Starting -> "Bootstrapping Tor (${ts.percent}%)…"
-                  is TorState.Error -> "Tor error: ${ts.message}"
-                  is TorState.Stopped -> "Built-in Tor standby"
-                }
-              }
-              Text(text = torDesc, color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
             }
-            Switch(
-              checked = state.transportSettings.torEnabled,
-              onCheckedChange = { checked ->
-                onSetTorMode(if (checked) TorMode.BUILTIN else TorMode.DIRECT)
-              },
-              colors = SwitchDefaults.colors(
-                checkedThumbColor = OpenBitColors.Bg,
-                checkedTrackColor = OpenBitColors.Green,
-              ),
-            )
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Icon(
+                imageVector = Icons.Filled.Shield,
+                contentDescription = null,
+                tint = if (state.transportSettings.torEnabled) OpenBitColors.Green else OpenBitColors.Amber,
+                modifier = Modifier.size(20.dp),
+              )
+              Spacer(modifier = Modifier.width(12.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Tor Kill Switch",
+                  color = OpenBitColors.TextPrimary,
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 14.sp,
+                )
+                val torDesc = when (state.transportSettings.torMode) {
+                  TorMode.DIRECT -> "Off — Direct connection (IP visible)"
+                  TorMode.EXTERNAL_PROXY -> "External SOCKS5h (${state.transportSettings.proxyUrl})"
+                  TorMode.BUILTIN -> when (val ts = state.torState) {
+                    is TorState.Ready -> "Built-in Tor active · non-Tor traffic blocked"
+                    is TorState.Starting -> "Starting built-in Tor (${ts.percent}%)…"
+                    is TorState.Error -> "Tor error: ${ts.message}"
+                    is TorState.Stopped -> "Built-in Tor standby"
+                  }
+                }
+                Text(text = torDesc, color = OpenBitColors.TextMuted, fontSize = 12.sp)
+              }
+              Switch(
+                checked = state.transportSettings.torEnabled,
+                onCheckedChange = { checked ->
+                  onSetTorMode(if (checked) TorMode.BUILTIN else TorMode.DIRECT)
+                },
+                colors = SwitchDefaults.colors(
+                  checkedThumbColor = OpenBitColors.Bg,
+                  checkedTrackColor = OpenBitColors.Green,
+                ),
+              )
+            }
           }
         }
-
-        Spacer(modifier = Modifier.height(10.dp))
       }
     }
   }

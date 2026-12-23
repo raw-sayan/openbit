@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,12 +23,10 @@ import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CurrencyBitcoin
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,8 +37,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
@@ -72,7 +70,7 @@ import io.openbit.ui.theme.OpenBitColors
 @Composable
 fun AboutSettingsSheet(
   state: MainUiState,
-  initialTab: Int = 1,
+  initialTab: Int = 0,
   onDismiss: () -> Unit,
   onSaveTransport: (
     relayUrl: String,
@@ -94,23 +92,24 @@ fun AboutSettingsSheet(
   var showNukeConfirm by remember { mutableStateOf(false) }
   var networkStatusMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
-  var backendDraft by remember(state.transportSettings) {
-    mutableStateOf(state.transportSettings.effectiveBackend)
+  val ts = state.transportSettings
+  var backendDraft by remember(ts.effectiveBackend) {
+    mutableStateOf(ts.effectiveBackend)
   }
-  var relayDraft by remember(state.transportSettings) {
-    mutableStateOf(state.transportSettings.relayUrl)
+  var relayDraft by remember(ts.relayUrl) {
+    mutableStateOf(ts.relayUrl)
   }
-  var nostrRelaysDraft by remember(state.transportSettings) {
-    mutableStateOf(state.transportSettings.nostrRelays.joinToString("\n"))
+  var nostrRelaysDraft by remember(ts.nostrRelays) {
+    mutableStateOf(ts.nostrRelays.joinToString("\n"))
   }
-  var torEnabledDraft by remember(state.transportSettings) {
-    mutableStateOf(state.transportSettings.torEnabled)
+  var torEnabledDraft by remember(ts.torMode) {
+    mutableStateOf(ts.torEnabled)
   }
-  var externalProxyDraft by remember(state.transportSettings) {
-    mutableStateOf(state.transportSettings.torMode == TorMode.EXTERNAL_PROXY)
+  var externalProxyDraft by remember(ts.torMode) {
+    mutableStateOf(ts.torMode == TorMode.EXTERNAL_PROXY)
   }
-  var proxyDraft by remember(state.transportSettings) {
-    mutableStateOf(state.transportSettings.proxyUrl)
+  var proxyDraft by remember(ts.proxyUrl) {
+    mutableStateOf(ts.proxyUrl)
   }
 
   Dialog(
@@ -122,126 +121,104 @@ fun AboutSettingsSheet(
         .fillMaxSize()
         .background(OpenBitColors.Bg)
         .safeDrawingPadding()
-        .padding(horizontal = 16.dp, vertical = 12.dp),
+        .padding(horizontal = 18.dp, vertical = 14.dp),
     ) {
+      // Compact OpenBit header
       Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
-      ) {
-        IconButton(onClick = onDismiss) {
-          Icon(Icons.Filled.Close, contentDescription = "Close", tint = OpenBitColors.Green)
-        }
-      }
-
-      Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
         OpenBitLogoMark(
-          size = 48.dp,
+          size = 34.dp,
           onTripleTap = {
             onDismiss()
             onPanicLock()
           },
         )
-        Text(
-          text = "openbit",
-          color = OpenBitColors.Green,
-          fontFamily = FontFamily.Monospace,
-          fontWeight = FontWeight.Bold,
-          fontSize = 24.sp,
-        )
-        Text(
-          text = "Zero-server E2EE chat & Bitcoin ledger",
-          color = OpenBitColors.TextMuted,
-          fontSize = 12.5.sp,
-        )
-        Text(
-          text = "v2.0.0 · Triple-tap logo to lock",
-          color = OpenBitColors.TextMuted.copy(alpha = 0.7f),
-          fontFamily = FontFamily.Monospace,
-          fontSize = 11.sp,
-        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "OpenBit",
+            color = OpenBitColors.TextPrimary,
+            fontWeight = FontWeight.Bold,
+            fontSize = 18.sp,
+          )
+          Text(
+            text = "v2.0 · Triple-tap emblem to lock",
+            color = OpenBitColors.TextMuted,
+            fontSize = 11.sp,
+          )
+        }
+        IconButton(onClick = onDismiss) {
+          Icon(Icons.Filled.Close, contentDescription = "Close", tint = OpenBitColors.TextMuted)
+        }
       }
 
       Spacer(modifier = Modifier.height(10.dp))
 
-      TabRow(
-        selectedTabIndex = selectedTab,
-        containerColor = OpenBitColors.Bg,
-        contentColor = OpenBitColors.Green,
+      // Segmented pill switcher (OpenBit style)
+      Surface(
+        color = OpenBitColors.Surface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(12.dp)),
       ) {
-        Tab(
-          selected = selectedTab == 0,
-          onClick = { selectedTab = 0 },
-          text = { Text("INFO", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
-        )
-        Tab(
-          selected = selectedTab == 1,
-          onClick = { selectedTab = 1 },
-          text = { Text("SETTINGS", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold) },
-        )
+        Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          SegmentPill(
+            label = "Preferences",
+            selected = selectedTab == 0,
+            onClick = { selectedTab = 0 },
+            modifier = Modifier.weight(1f),
+          )
+          SegmentPill(
+            label = "Security Guide",
+            selected = selectedTab == 1,
+            onClick = { selectedTab = 1 },
+            modifier = Modifier.weight(1f),
+          )
+        }
       }
 
-      Spacer(modifier = Modifier.height(12.dp))
+      Spacer(modifier = Modifier.height(14.dp))
 
-      if (selectedTab == 0) {
+      if (selectedTab == 1) {
         Column(
           modifier = Modifier
             .weight(1f)
             .verticalScroll(rememberScrollState()),
-          verticalArrangement = Arrangement.spacedBy(14.dp),
+          verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-          InfoFeatureRow(
+          GuideCard(
             icon = Icons.Filled.Lock,
-            tint = OpenBitColors.Green,
-            title = "End-to-End Encryption",
-            body = "Every block is Argon2id v4 key-derived, AES-256-GCM bucket-padded, and ECDSA P-256 signed.",
+            accent = OpenBitColors.Green,
+            title = "Cryptography & Ephemeral Keys",
+            body = "Rooms derive keys locally with Argon2id + HKDF. Messages are encrypted with AES-256-GCM (fixed-bucket padding) and signed by per-session ECDSA P-256 keys.",
           )
-          InfoFeatureRow(
-            icon = Icons.Filled.Public,
-            tint = OpenBitColors.Cyan,
-            title = "Multi-Relay Nostr Mesh + Tor",
-            body = "Zero central server. Uses ephemeral outer secp256k1 keys, ±300s timestamp jitter, and blinded daily tags over Tor.",
+          GuideCard(
+            icon = Icons.Filled.Hub,
+            accent = OpenBitColors.Cyan,
+            title = "Zero-Server Nostr + Tor",
+            body = "Events wrap your ciphertext with a fresh one-time outer key, ±300s timestamp jitter, and daily rotated room tags routed over built-in Tor.",
           )
-          InfoFeatureRow(
+          GuideCard(
             icon = Icons.Filled.CurrencyBitcoin,
-            tint = OpenBitColors.BtcOrange,
-            title = "Bitcoin-Only Native Ledger",
-            body = "Mainnet bc1q/bc1p addresses, BOLT-11 Lightning invoices, local NWC Keystore vault, and Mempool verification.",
-          )
-          InfoFeatureRow(
-            icon = Icons.Filled.VisibilityOff,
-            tint = OpenBitColors.Green,
-            title = "No Tracking",
-            body = "Zero accounts, zero analytics, zero central database.",
+            accent = OpenBitColors.BtcOrange,
+            title = "Bitcoin & Lightning Settlement",
+            body = "Supports mainnet bc1 addresses, BOLT-11 Lightning invoices, split bills, and NWC wallets encrypted in Android Keystore. Verify safety numbers (/verifypeer) before paying peers.",
           )
 
           Text(
-            text = "How To Use",
-            color = OpenBitColors.Green,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 13.5.sp,
-            modifier = Modifier.padding(top = 6.dp),
+            text = "Quick Actions",
+            color = OpenBitColors.TextPrimary,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 14.sp,
+            modifier = Modifier.padding(top = 4.dp),
           )
-          HowToRow(Icons.Filled.QrCode2, "Create a private room in 1 tap and share the QR or 64-hex secret")
-          HowToRow(Icons.Filled.AlternateEmail, "Tap your @alias in chat to rotate your ephemeral handle")
-          HowToRow(Icons.Filled.CurrencyBitcoin, "Tap ₿ to send/split BTC, publish /wallet, or pair NWC")
-          HowToRow(Icons.Filled.Terminal, "Type / for commands (/drop, /poll, /verifytx, /rekey, /lock)")
-          HowToRow(Icons.Filled.Lock, "Tap Lock or triple-tap the OpenBit logo to wipe session memory")
-
-          Text(
-            text = "Open Source · Privacy First · Bitcoin Only",
-            color = OpenBitColors.TextMuted,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            textAlign = TextAlign.Center,
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(vertical = 12.dp),
-          )
+          QuickGuideItem(Icons.Filled.QrCode2, "Share a room using Copy Invite or QR from Rooms & Network.")
+          QuickGuideItem(Icons.Filled.AlternateEmail, "Tap your @alias in the chat bar to switch your session handle.")
+          QuickGuideItem(Icons.Filled.Timer, "Use /drop 30s <msg> for self-destructing burn messages.")
+          QuickGuideItem(Icons.Filled.Lock, "Tap Lock or triple-tap the OpenBit emblem to clear keys from RAM.")
         }
       } else {
         Column(
@@ -250,47 +227,66 @@ fun AboutSettingsSheet(
             .verticalScroll(rememberScrollState()),
           verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-          Text(
-            text = "CHAT APPEARANCE",
-            color = OpenBitColors.TextMuted,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.5.sp,
-          )
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            SelectorChip(
-              label = "Bubbles",
-              selected = state.transportSettings.chatStyle == ChatStyle.BUBBLES,
-              onClick = { onSetChatStyle(ChatStyle.BUBBLES) },
-              modifier = Modifier.weight(1f),
-            )
-            SelectorChip(
-              label = "Terminal",
-              selected = state.transportSettings.chatStyle == ChatStyle.TERMINAL,
-              onClick = { onSetChatStyle(ChatStyle.TERMINAL) },
-              modifier = Modifier.weight(1f),
-            )
-          }
-
-          Text(
-            text = "NETWORK & TRANSPORT",
-            color = OpenBitColors.TextMuted,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.5.sp,
-          )
+          // 1. Chat Layout with visual mini-previews
           Surface(
             color = OpenBitColors.Surface,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
+              .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
+          ) {
+            Column(
+              modifier = Modifier.padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Text(
+                text = "Chat Display",
+                color = OpenBitColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.5.sp,
+              )
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                ChatStylePreviewCard(
+                  title = "Bubbles",
+                  subtitle = "Left/right chat cards",
+                  selected = state.transportSettings.chatStyle == ChatStyle.BUBBLES,
+                  isTerminalPreview = false,
+                  onClick = { onSetChatStyle(ChatStyle.BUBBLES) },
+                  modifier = Modifier.weight(1f),
+                )
+                ChatStylePreviewCard(
+                  title = "Terminal",
+                  subtitle = "Compact CLI stream",
+                  selected = state.transportSettings.chatStyle == ChatStyle.TERMINAL,
+                  isTerminalPreview = true,
+                  onClick = { onSetChatStyle(ChatStyle.TERMINAL) },
+                  modifier = Modifier.weight(1f),
+                )
+              }
+            }
+          }
+
+          // 2. Network & Tor
+          Surface(
+            color = OpenBitColors.Surface,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
           ) {
             Column(
               modifier = Modifier.padding(14.dp),
               verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+              Text(
+                text = "Network & Tor",
+                color = OpenBitColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.5.sp,
+              )
               val torSubtitle = when {
                 !torEnabledDraft -> "Off (Direct mode — IP visible)"
                 externalProxyDraft -> "External SOCKS5h proxy (e.g. Orbot)"
@@ -302,15 +298,15 @@ fun AboutSettingsSheet(
                 }
               }
               SettingSwitchRow(
-                title = "Tor Network",
+                title = "Built-in Tor Privacy",
                 subtitle = torSubtitle,
                 checked = torEnabledDraft,
                 onCheckedChange = { torEnabledDraft = it },
               )
               if (torEnabledDraft) {
                 SettingSwitchRow(
-                  title = "External SOCKS5h Proxy",
-                  subtitle = "Optional override (e.g. Orbot 127.0.0.1:9050)",
+                  title = "Use External Proxy",
+                  subtitle = "Optional override (e.g. 127.0.0.1:9050)",
                   checked = externalProxyDraft,
                   onCheckedChange = { externalProxyDraft = it },
                 )
@@ -318,7 +314,7 @@ fun AboutSettingsSheet(
                   OutlinedTextField(
                     value = proxyDraft,
                     onValueChange = { proxyDraft = it },
-                    label = { Text("Tor proxy address") },
+                    label = { Text("SOCKS5h proxy address") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                   )
@@ -328,14 +324,14 @@ fun AboutSettingsSheet(
               Text(
                 text = "Sync Backend",
                 color = OpenBitColors.TextPrimary,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                fontSize = 13.sp,
               )
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
-                SelectorChip(
+                SegmentPill(
                   label = "Nostr Mesh",
                   selected = backendDraft == TransportBackend.NOSTR_MESH && relayDraft.isBlank(),
                   onClick = {
@@ -344,7 +340,7 @@ fun AboutSettingsSheet(
                   },
                   modifier = Modifier.weight(1f),
                 )
-                SelectorChip(
+                SegmentPill(
                   label = "Custom Relay",
                   selected = backendDraft == TransportBackend.RELAY || relayDraft.isNotBlank(),
                   onClick = { backendDraft = TransportBackend.RELAY },
@@ -356,7 +352,7 @@ fun AboutSettingsSheet(
                 OutlinedTextField(
                   value = relayDraft,
                   onValueChange = { relayDraft = it },
-                  label = { Text("Server / Relay URL (https:// or .onion)") },
+                  label = { Text("Relay URL (https:// or .onion)") },
                   placeholder = { Text("https://relay.example or http://xxxx.onion:8787") },
                   singleLine = true,
                   modifier = Modifier.fillMaxWidth(),
@@ -387,8 +383,7 @@ fun AboutSettingsSheet(
                 Text(
                   text = msg,
                   color = if (isErr) OpenBitColors.Alert else OpenBitColors.Green,
-                  fontFamily = FontFamily.Monospace,
-                  fontSize = 11.5.sp,
+                  fontSize = 12.sp,
                 )
               }
 
@@ -425,7 +420,7 @@ fun AboutSettingsSheet(
                       )
                     }
                     TransportClient.validateRelayUrl(cleanRelay, hasProxy)
-                    networkStatusMsg = "✓ Network settings saved" to false
+                    networkStatusMsg = "Network settings saved." to false
                     onSaveTransport(cleanRelay, nextMode, proxyDraft, nextBackend, parsedRelays)
                   } catch (e: Exception) {
                     networkStatusMsg = (e.message ?: "Invalid network settings") to true
@@ -438,27 +433,28 @@ fun AboutSettingsSheet(
             }
           }
 
-          Text(
-            text = "PRIVACY & SECURITY",
-            color = OpenBitColors.TextMuted,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.5.sp,
-          )
+          // 3. Ledger & Security
           Surface(
             color = OpenBitColors.Surface,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             modifier = Modifier
               .fillMaxWidth()
-              .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
+              .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
           ) {
             Column(
               modifier = Modifier.padding(14.dp),
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              Text("Default Burn Timer (/ttl)", color = OpenBitColors.TextPrimary, fontSize = 13.5.sp)
+              Text(
+                text = "Ledger & Security",
+                color = OpenBitColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.5.sp,
+              )
+              Text("Default Burn Timer (/ttl)", color = OpenBitColors.TextMuted, fontSize = 12.5.sp)
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(null to "Off", 60 to "60s", 300 to "5m", 3600 to "1h").forEach { (sec, lbl) ->
-                  SelectorChip(
+                  SegmentPill(
                     label = lbl,
                     selected = state.defaultTtlSeconds == sec,
                     onClick = { onSetDefaultTtl(sec) },
@@ -467,10 +463,10 @@ fun AboutSettingsSheet(
                 }
               }
 
-              Text("Auto-Rekey Interval", color = OpenBitColors.TextPrimary, fontSize = 13.5.sp)
+              Text("Auto-Rekey Interval", color = OpenBitColors.TextMuted, fontSize = 12.5.sp)
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(20 to "20 msgs", 50 to "50 msgs", 0 to "Off").forEach { (cnt, lbl) ->
-                  SelectorChip(
+                  SegmentPill(
                     label = lbl,
                     selected = state.autoRekeyEvery == cnt,
                     onClick = { onSetAutoRekeyEvery(cnt) },
@@ -508,10 +504,10 @@ fun AboutSettingsSheet(
           ) {
             Icon(Icons.Filled.DeleteForever, contentDescription = null, tint = OpenBitColors.Alert, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Wipe Session & Settings (/nuke)", color = OpenBitColors.Alert)
+            Text("Erase Local Data (/nuke)", color = OpenBitColors.Alert)
           }
 
-          Spacer(modifier = Modifier.height(10.dp))
+          Spacer(modifier = Modifier.height(8.dp))
         }
       }
     }
@@ -521,10 +517,10 @@ fun AboutSettingsSheet(
     AlertDialog(
       onDismissRequest = { showNukeConfirm = false },
       containerColor = OpenBitColors.Surface,
-      title = { Text("Wipe All Local Data?", color = OpenBitColors.Alert, fontWeight = FontWeight.Bold) },
+      title = { Text("Erase All Local Data?", color = OpenBitColors.Alert, fontWeight = FontWeight.Bold) },
       text = {
         Text(
-          "This wipes all in-memory keys, NWC Keystore vault, Tor cache, and saved preferences.",
+          "This wipes all in-memory keys, your NWC Keystore vault, Tor cache, and saved preferences.",
           color = OpenBitColors.TextMuted,
           fontSize = 13.sp,
         )
@@ -538,7 +534,7 @@ fun AboutSettingsSheet(
             onNukeAll()
           },
         ) {
-          Text("Wipe Everything")
+          Text("Erase Everything")
         }
       },
       dismissButton = {
@@ -551,31 +547,137 @@ fun AboutSettingsSheet(
 }
 
 @Composable
-private fun InfoFeatureRow(
-  icon: ImageVector,
-  tint: Color,
+private fun ChatStylePreviewCard(
   title: String,
-  body: String,
+  subtitle: String,
+  selected: Boolean,
+  isTerminalPreview: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
 ) {
-  Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.padding(top = 2.dp).size(20.dp))
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-      Text(title, color = OpenBitColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-      Text(body, color = OpenBitColors.TextMuted, fontSize = 12.sp)
+  val border = if (selected) OpenBitColors.Green else OpenBitColors.Border
+  Surface(
+    color = if (selected) OpenBitColors.Green.copy(alpha = 0.08f) else OpenBitColors.Elevated,
+    shape = RoundedCornerShape(12.dp),
+    modifier = modifier
+      .border(if (selected) 1.5.dp else 1.dp, border, RoundedCornerShape(12.dp))
+      .clickable(onClick = onClick),
+  ) {
+    Column(
+      modifier = Modifier.padding(10.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      // Visual mini preview
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(8.dp))
+          .background(OpenBitColors.Bg)
+          .padding(8.dp),
+      ) {
+        if (isTerminalPreview) {
+          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = "@kazo: hey",
+              color = OpenBitColors.TextMuted,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 9.5.sp,
+              maxLines = 1,
+            )
+            Text(
+              text = "> @you: 25k sats",
+              color = OpenBitColors.Green,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 9.5.sp,
+              maxLines = 1,
+            )
+          }
+        } else {
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Surface(
+              color = OpenBitColors.Elevated,
+              shape = RoundedCornerShape(8.dp, 8.dp, 8.dp, 2.dp),
+            ) {
+              Text(
+                text = "hey",
+                color = OpenBitColors.TextPrimary,
+                fontSize = 9.5.sp,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+              )
+            }
+            Surface(
+              color = Color(0xFF163022),
+              shape = RoundedCornerShape(8.dp, 8.dp, 2.dp, 8.dp),
+              modifier = Modifier.align(Alignment.End),
+            ) {
+              Text(
+                text = "25k sats",
+                color = OpenBitColors.Green,
+                fontSize = 9.5.sp,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+              )
+            }
+          }
+        }
+      }
+      Text(
+        text = title,
+        color = if (selected) OpenBitColors.Green else OpenBitColors.TextPrimary,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp,
+      )
+      Text(
+        text = subtitle,
+        color = OpenBitColors.TextMuted,
+        fontSize = 11.sp,
+      )
     }
   }
 }
 
 @Composable
-private fun HowToRow(icon: ImageVector, text: String) {
+private fun GuideCard(
+  icon: ImageVector,
+  accent: Color,
+  title: String,
+  body: String,
+) {
+  Surface(
+    color = OpenBitColors.Surface,
+    shape = RoundedCornerShape(14.dp),
+    modifier = Modifier
+      .fillMaxWidth()
+      .border(1.dp, OpenBitColors.Border, RoundedCornerShape(14.dp)),
+  ) {
+    Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.Top) {
+      Box(
+        modifier = Modifier
+          .size(34.dp)
+          .clip(RoundedCornerShape(9.dp))
+          .background(accent.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+      }
+      Spacer(modifier = Modifier.width(12.dp))
+      Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(title, color = OpenBitColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text(body, color = OpenBitColors.TextMuted, fontSize = 12.sp, lineHeight = 17.sp)
+      }
+    }
+  }
+}
+
+@Composable
+private fun QuickGuideItem(icon: ImageVector, text: String) {
   Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-    Icon(icon, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp))
+    Icon(icon, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(17.dp))
     Text(text, color = OpenBitColors.TextPrimary, fontSize = 12.5.sp)
   }
 }
 
 @Composable
-private fun SelectorChip(
+private fun SegmentPill(
   label: String,
   selected: Boolean,
   onClick: () -> Unit,
@@ -583,17 +685,16 @@ private fun SelectorChip(
 ) {
   Surface(
     color = if (selected) OpenBitColors.Green else OpenBitColors.Elevated,
-    shape = RoundedCornerShape(10.dp),
+    shape = RoundedCornerShape(9.dp),
     modifier = modifier.clickable(onClick = onClick),
   ) {
     Text(
       text = label,
       color = if (selected) OpenBitColors.Bg else OpenBitColors.TextPrimary,
-      fontFamily = FontFamily.Monospace,
       fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
       fontSize = 12.sp,
       textAlign = TextAlign.Center,
-      modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+      modifier = Modifier.padding(vertical = 9.dp, horizontal = 8.dp),
     )
   }
 }
