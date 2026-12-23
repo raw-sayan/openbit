@@ -92,15 +92,20 @@ import {
   verifyTxOnMempool,
 } from "../bin/terminal-pay.mjs";
 import {
+  TOR_EXPERT_BUNDLE_TARGETS,
   createCliTransport,
   createSocksFetch,
   detectTorProxy,
+  extractTarGzSafely,
+  findLocalTorBinary,
+  installManagedTorBinary,
   isLoopbackEndpoint,
   parseProxyUrl,
   probeSocks5Port,
   resolveTorTransport,
   validateRelayEndpointUrl,
 } from "../bin/transport.mjs";
+import zlib from "node:zlib";
 import { createBlindRelay } from "../relay/server.mjs";
 
 const { createHash, randomBytes } = nodeCrypto;
@@ -1620,7 +1625,21 @@ test("Tor auto-detection, fail-closed --tor/.onion, and direct-fallback prompt",
       /fail-closed/,
     );
 
-    // TTY prompt declining direct fallback aborts safely only when requirePrompt is enabled
+    // Default behavior (Tor on by default): fails closed when Tor is absent and --direct was not passed
+    await assert.rejects(
+      () =>
+        resolveTorTransport({
+          relayUrl: "https://remote.example",
+          isTTY: false,
+          detectProxy: async () => null,
+          hasBinary: () => false,
+          installTor: null,
+          startTor: async () => null,
+        }),
+      /fail-closed/i,
+    );
+
+    // TTY prompt declining direct fallback aborts safely
     await assert.rejects(
       () =>
         resolveTorTransport({
@@ -1628,21 +1647,53 @@ test("Tor auto-detection, fail-closed --tor/.onion, and direct-fallback prompt",
           isTTY: true,
           requirePrompt: true,
           detectProxy: async () => null,
+          hasBinary: () => false,
+          installTor: null,
           startTor: async () => null,
           promptDirect: async () => false,
         }),
-      /direct fallback was declined/,
+      /fail-closed/i,
     );
 
-    // Default UX: smooth non-blocking fallback when Tor isn't installed and --tor wasn't forced
-    const smoothFallback = await resolveTorTransport({
+    // TTY install prompt triggers verified installer and starts Tor automatically
+    let installedCalled = false;
+    const installedRes = await resolveTorTransport({
       relayUrl: "https://remote.example",
       isTTY: true,
       detectProxy: async () => null,
+      hasBinary: () => installedCalled,
+      promptInstall: async () => true,
+      installTor: async () => {
+        installedCalled = true;
+        return "/tmp/mock-tor";
+      },
+      startTor: async () =>
+        installedCalled ? { proxyUrl: detected, pid: 12345, stop() {} } : null,
+    });
+    assert.equal(installedCalled, true);
+    assert.equal(installedRes.proxyUrl, detected);
+    assert.equal(installedRes.directFallback, false);
+
+    // Explicit --direct (Kill Switch off) allows direct HTTPS with warning, but still blocks .onion
+    const directRes = await resolveTorTransport({
+      relayUrl: "https://remote.example",
+      allowDirect: true,
+      detectProxy: async () => null,
       startTor: async () => null,
     });
-    assert.equal(smoothFallback.proxyUrl, "");
-    assert.equal(smoothFallback.directFallback, true);
+    assert.equal(directRes.proxyUrl, "");
+    assert.equal(directRes.directFallback, true);
+
+    await assert.rejects(
+      () =>
+        resolveTorTransport({
+          relayUrl: "http://abc123.onion:8787",
+          allowDirect: true,
+          detectProxy: async () => null,
+          startTor: async () => null,
+        }),
+      /fail-closed/,
+    );
 
     // Auto-detects running SOCKS5 proxy
     const autoRes = await resolveTorTransport({
@@ -1662,8 +1713,96 @@ test("Tor auto-detection, fail-closed --tor/.onion, and direct-fallback prompt",
     );
     assert.notEqual(torFail.status, 0);
     assert.match(torFail.stderr, /fail-closed/i);
+
+    // CLI `tor off` / `tor on` / `tor status` subcommands persist kill switch state
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const offRes = spawnSync(process.execPath, [cliPath, "tor", "off"], {
+        encoding: "utf8",
+        env: cliEnv,
+      });
+      assert.equal(offRes.status, 0);
+      assert.match(offRes.stdout, /Direct mode/i);
+      const statusOff = spawnSync(process.execPath, [cliPath, "tor", "status"], {
+        encoding: "utf8",
+        env: cliEnv,
+      });
+      assert.equal(statusOff.status, 0);
+      assert.match(statusOff.stdout, /direct \(OFF\)/i);
+      const onRes = spawnSync(process.execPath, [cliPath, "tor", "on"], {
+        encoding: "utf8",
+        env: cliEnv,
+      });
+      assert.equal(onRes.status, 0);
+      assert.match(onRes.stdout, /enabled by default/i);
+    });
   } finally {
     await new Promise((resolve) => mockSocks.close(() => resolve()));
+  }
+});
+
+function buildTestTarGz(entries) {
+  const blocks = [];
+  for (const { name, data = Buffer.alloc(0), type = "0", mode = 0o755 } of entries) {
+    const hdr = Buffer.alloc(512, 0);
+    hdr.write(name.slice(0, 99), 0, "utf8");
+    hdr.write(mode.toString(8).padStart(7, "0") + "\0", 100, "ascii");
+    hdr.write("0000000\0", 108, "ascii");
+    hdr.write("0000000\0", 116, "ascii");
+    hdr.write(data.length.toString(8).padStart(11, "0") + "\0", 124, "ascii");
+    hdr.write("00000000000\0", 136, "ascii");
+    hdr.fill(" ", 148, 156);
+    hdr.write(type, 156, "ascii");
+    hdr.write("ustar\0", 257, "ascii");
+    hdr.write("00", 263, "ascii");
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    hdr.write(sum.toString(8).padStart(6, "0") + "\0 ", 148, "ascii");
+    blocks.push(hdr);
+    if (data.length > 0) {
+      const pad = (512 - (data.length % 512)) % 512;
+      blocks.push(data);
+      if (pad > 0) blocks.push(Buffer.alloc(pad, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return zlib.gzipSync(Buffer.concat(blocks));
+}
+
+test("Tor tar.gz extraction rejects path traversal and installer rejects SHA-256 mismatch", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-tar-test-"));
+  try {
+    const traversalTar = buildTestTarGz([
+      { name: "../escaped.txt", data: Buffer.from("pwned", "utf8") },
+    ]);
+    assert.throws(() => extractTarGzSafely(traversalTar, tmpDir), /Unsafe tar entry/i);
+
+    const symlinkTar = buildTestTarGz([{ name: "tor/tor", type: "2" }]);
+    assert.throws(() => extractTarGzSafely(symlinkTar, tmpDir), /Unsupported tar entry/i);
+
+    const targetKey = `${process.platform}:${process.arch}`;
+    if (TOR_EXPERT_BUNDLE_TARGETS[targetKey]) {
+      const badPayload = Buffer.from("corrupted-binary-archive");
+      const srv = http.createServer((_req, res) => {
+        res.writeHead(200);
+        res.end(badPayload);
+      });
+      await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+      try {
+        await assert.rejects(
+          () =>
+            installManagedTorBinary({
+              configDir: tmpDir,
+              baseUrl: `http://127.0.0.1:${srv.address().port}`,
+            }),
+          /SHA-256 mismatch/i,
+        );
+        assert.equal(findLocalTorBinary({ configDir: tmpDir }), null);
+      } finally {
+        await new Promise((resolve) => srv.close(() => resolve()));
+      }
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

@@ -53,6 +53,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.openbit.MainUiState
+import io.openbit.net.TorMode
+import io.openbit.net.TorState
 import io.openbit.ui.theme.OpenBitColors
 
 private data class DialKey(val digit: String, val letters: String)
@@ -91,7 +93,7 @@ fun DialerScreen(
   onUnlockPhrase: (phrase: String, pin: String, nick: String) -> Unit,
   onSubmitGatePasscode: (passcode: String, confirmPasscode: String, decoyPasscode: String) -> Unit,
   onDismissGatePrompt: () -> Unit,
-  onSaveTransport: (relayUrl: String, torEnabled: Boolean, proxyUrl: String) -> Unit,
+  onSaveTransport: (relayUrl: String, torMode: TorMode, proxyUrl: String) -> Unit,
   onToggleAllowLegacyV2: (Boolean) -> Unit = {},
 ) {
   var showOptionsDialog by remember { mutableStateOf(false) }
@@ -135,21 +137,6 @@ fun DialerScreen(
         fontWeight = FontWeight.Medium,
       )
       Spacer(modifier = Modifier.weight(1f))
-      if (state.transportSettings.torEnabled) {
-        Surface(
-          color = OpenBitColors.Elevated,
-          shape = RoundedCornerShape(12.dp),
-          modifier = Modifier.padding(end = 6.dp),
-        ) {
-          Text(
-            text = "TOR",
-            color = OpenBitColors.Green,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-          )
-        }
-      }
       IconButton(onClick = { showOptionsDialog = true }) {
         Icon(
           imageVector = Icons.Filled.MoreVert,
@@ -315,8 +302,20 @@ fun DialerScreen(
 
   if (showOptionsDialog) {
     var relayDraft by remember { mutableStateOf(state.transportSettings.relayUrl) }
-    var torDraft by remember { mutableStateOf(state.transportSettings.torEnabled) }
+    var torEnabledDraft by remember { mutableStateOf(state.transportSettings.torEnabled) }
+    var externalProxyDraft by remember { mutableStateOf(state.transportSettings.torMode == TorMode.EXTERNAL_PROXY) }
     var proxyDraft by remember { mutableStateOf(state.transportSettings.proxyUrl) }
+
+    val torSubtitle = when {
+      !torEnabledDraft -> "Off (Direct mode — IP visible)"
+      externalProxyDraft -> "External SOCKS5h proxy (e.g. Orbot)"
+      else -> when (val ts = state.torState) {
+        is TorState.Ready -> "Built-in Tor active · Kill switch ON"
+        is TorState.Starting -> "Starting built-in Tor (${if (ts.percent > 0) "${ts.percent}%" else "…"}) · Kill switch ON"
+        is TorState.Error -> "Tor error: ${ts.message}"
+        is TorState.Stopped -> "Built-in Tor standby"
+      }
+    }
 
     AlertDialog(
       onDismissRequest = { showOptionsDialog = false },
@@ -360,12 +359,12 @@ fun DialerScreen(
             modifier = Modifier.fillMaxWidth(),
           )
           Text(
-            text = if (torDraft) {
-              "Tor active: IP hidden from relay. Relay still sees room fingerprint, block count, timing & bucket size."
+            text = if (torEnabledDraft) {
+              "Tor active: IP hidden from relay & Mempool. Non-Tor traffic is blocked (kill switch)."
             } else {
               "Direct mode: your IP address and timing metadata are visible to the relay/Mempool servers."
             },
-            color = if (torDraft) OpenBitColors.TextMuted else OpenBitColors.Amber,
+            color = if (torEnabledDraft) OpenBitColors.TextMuted else OpenBitColors.Amber,
             fontSize = 11.sp,
           )
           Row(
@@ -373,23 +372,39 @@ fun DialerScreen(
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Column(modifier = Modifier.weight(1f)) {
-              Text("Use Tor privacy", color = OpenBitColors.TextPrimary, fontSize = 14.sp)
-              Text("Requires Orbot running on device", color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
+              Text("Tor privacy (built-in)", color = OpenBitColors.TextPrimary, fontSize = 14.sp)
+              Text(torSubtitle, color = OpenBitColors.TextMuted, fontSize = 11.5.sp)
             }
             Switch(
-              checked = torDraft,
-              onCheckedChange = { torDraft = it },
+              checked = torEnabledDraft,
+              onCheckedChange = { torEnabledDraft = it },
               colors = SwitchDefaults.colors(checkedThumbColor = OpenBitColors.Bg, checkedTrackColor = OpenBitColors.Green),
             )
           }
-          if (torDraft) {
-            OutlinedTextField(
-              value = proxyDraft,
-              onValueChange = { proxyDraft = it },
-              label = { Text("Tor proxy address") },
-              singleLine = true,
+          if (torEnabledDraft) {
+            Row(
               modifier = Modifier.fillMaxWidth(),
-            )
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text("Use external proxy instead", color = OpenBitColors.TextPrimary, fontSize = 13.sp)
+                Text("Optional override (e.g. Orbot 127.0.0.1:9050)", color = OpenBitColors.TextMuted, fontSize = 11.sp)
+              }
+              Switch(
+                checked = externalProxyDraft,
+                onCheckedChange = { externalProxyDraft = it },
+                colors = SwitchDefaults.colors(checkedThumbColor = OpenBitColors.Bg, checkedTrackColor = OpenBitColors.Green),
+              )
+            }
+            if (externalProxyDraft) {
+              OutlinedTextField(
+                value = proxyDraft,
+                onValueChange = { proxyDraft = it },
+                label = { Text("Tor proxy address") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+              )
+            }
           }
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -411,7 +426,12 @@ fun DialerScreen(
         Button(
           colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Green, contentColor = OpenBitColors.Bg),
           onClick = {
-            onSaveTransport(relayDraft, torDraft, proxyDraft)
+            val nextMode = when {
+              !torEnabledDraft -> TorMode.DIRECT
+              externalProxyDraft -> TorMode.EXTERNAL_PROXY
+              else -> TorMode.BUILTIN
+            }
+            onSaveTransport(relayDraft, nextMode, proxyDraft)
             showOptionsDialog = false
             if (customPhrase.trim().length >= 4) {
               onUnlockPhrase(customPhrase, pin, nick)

@@ -150,10 +150,10 @@ object Socks5HttpClient {
     targetHost: String,
     targetPort: Int,
     useTls: Boolean,
-    soTimeoutMs: Int = 20_000,
+    soTimeoutMs: Int = 30_000,
   ): Socket {
     val rawSocket = Socket()
-    rawSocket.connect(InetSocketAddress(proxy.host, proxy.port), 15_000)
+    rawSocket.connect(InetSocketAddress(proxy.host, proxy.port), 25_000)
     rawSocket.soTimeout = soTimeoutMs
 
     val out = rawSocket.getOutputStream()

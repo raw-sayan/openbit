@@ -24,19 +24,27 @@ npm link
 # Interactive launcher
 openbit
 
-# Join an encrypted channel straight in your terminal (prompts for creator passcode)
+# Join an encrypted channel straight in your terminal (built-in Tor starts automatically)
 openbit 4829
 
-# Route all ledger traffic & Mempool txid checks through Tor (socks5h://127.0.0.1:9050)
+# Connect directly without Tor for this session (exposes IP — explicit kill switch off)
+openbit 4829 --direct
+
+# Require Tor strictly even if config was set to direct
 openbit 4829 --tor
 
 # Use a self-hosted blind relay (including Tor .onion hidden services)
-openbit 4829 --relay http://yourhiddenservice.onion:8787 --tor
+openbit 4829 --relay http://yourhiddenservice.onion:8787
+
+# Toggle default Tor kill switch or check status
+openbit tor status
+openbit tor off
+openbit tor on
 
 # Optional durable identity (default is ephemeral per-session identity)
 openbit 4829 --durable-id
 
-# Configure default Tor proxy / custom relay in ~/.openbit/config.json (mode 0600)
+# Configure custom relay or Tor mode in ~/.openbit/config.json (mode 0600)
 openbit setup
 ```
 
@@ -53,7 +61,7 @@ openbit setup
 ### Stealth & Hardening Features
 - **Disguised Dialer Launcher**: Appears as a clean dark `Dialer` app with a monochrome keypad icon. Dialing a 4–12 digit channel code (e.g., `4829` + Call) derives keys and enters the encrypted ledger; short or carrier test codes (`*#06#`) display `"Connection problem or invalid MMI code."`
 - **Stock Dialer Secret Code**: Registers `android.provider.Telephony.SECRET_CODE` (`*#*#2482#*#*`) on ROMs that permit broadcast activity launches.
-- **Channel & Tor Options**: Long-press `*` (or tap `⋮`) in the Dialer for optional passcode, custom room name, custom HTTPS/`.onion` blind relay URL, and **Tor SOCKS5h (`127.0.0.1:9050` via Orbot)**. Cleartext `http://` is blocked for non-loopback non-onion endpoints, and `.onion` fails closed without Tor.
+- **Built-in Tor by Default + Kill Switch**: Embeds Guardian Project `tor-android` directly inside the APK so Tor starts automatically on launch with **zero external apps (no Orbot required)** and fails closed while Tor is active. Long-press `*` (or tap `⋮`) in the Dialer or tap the `TOR` pill (or `/tor off` / `/tor on`) inside Chat to toggle the Kill Switch / Direct Mode or point to a custom proxy. `.onion` relays always fail closed without Tor.
 - **Screenshot & Background Auto-Lock**: Enforces `WindowManager.LayoutParams.FLAG_SECURE` across the entire app, sets `android:allowBackup="false"`, and auto-locks active sessions after backgrounding.
 - **Instant Panic Lock & `/nuke`**: `/lock` wipes in-memory keys and returns to the disguised Dialer; `/nuke` also deletes the `AndroidKeyStore` NWC alias and local preferences.
 - **Zero Dangerous Permissions**: Requests only `android.permission.INTERNET`.

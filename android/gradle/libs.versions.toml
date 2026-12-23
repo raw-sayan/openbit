@@ -16,6 +16,7 @@ kotlinxSerializationJson = "1.8.0"
 nav3Core = "1.0.1"
 lifecycleViewmodelNav3 = "2.10.0"
 secp256k1Kmp = "0.24.0"
+torAndroid = "0.4.8.22"
 zxing = "3.5.3"
 
 [libraries]
@@ -43,6 +44,7 @@ bouncycastle-prov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = 
 secp256k1-kmp = { module = "fr.acinq.secp256k1:secp256k1-kmp", version.ref = "secp256k1Kmp" }
 secp256k1-kmp-jni-android = { module = "fr.acinq.secp256k1:secp256k1-kmp-jni-android", version.ref = "secp256k1Kmp" }
 secp256k1-kmp-jni-jvm = { module = "fr.acinq.secp256k1:secp256k1-kmp-jni-jvm", version.ref = "secp256k1Kmp" }
+tor-android = { module = "info.guardianproject:tor-android", version.ref = "torAndroid" }
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }
 androidx-navigation3-runtime = { module = "androidx.navigation3:navigation3-runtime", version.ref = "nav3Core" }
 androidx-navigation3-ui = { module = "androidx.navigation3:navigation3-ui", version.ref = "nav3Core" }

@@ -13,6 +13,9 @@ android {
     targetSdk = 35
     versionCode = 1
     versionName = "2.0.0"
+    ndk {
+      abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    }
   }
 
   buildTypes {
@@ -63,6 +66,7 @@ dependencies {
   implementation(libs.bouncycastle.prov)
   implementation(libs.secp256k1.kmp)
   implementation(libs.secp256k1.kmp.jni.android)
+  implementation(libs.tor.android)
   implementation(libs.zxing.core)
 
   debugImplementation(libs.androidx.compose.ui.tooling)

@@ -15,8 +15,12 @@ import io.openbit.btc.WalletVault
 import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.IdentityKeys
 import io.openbit.crypto.RoomBundle
+import io.openbit.net.EmbeddedTorManager
 import io.openbit.net.RawBlock
 import io.openbit.net.RoomInfo
+import io.openbit.net.TorMode
+import io.openbit.net.TorRuntime
+import io.openbit.net.TorState
 import io.openbit.net.TransportClient
 import io.openbit.state.ChainEngine
 import io.openbit.state.DecodedBlock
@@ -48,12 +52,14 @@ import java.util.Locale
 
 data class TransportSettings(
   val relayUrl: String = "",
-  val torEnabled: Boolean = false,
+  val torMode: TorMode = TorMode.BUILTIN,
   val proxyUrl: String = TransportClient.DEFAULT_TOR_PROXY,
   val allowLegacyV2: Boolean = false,
   val showInvalid: Boolean = false,
   val allowUnverifiedPay: Boolean = false,
-)
+) {
+  val torEnabled: Boolean get() = torMode != TorMode.DIRECT
+}
 
 data class VaultSession(
   val room: RoomInfo,
@@ -98,6 +104,7 @@ data class MainUiState(
   val dialStatus: String? = null,
   val gatePrompt: GatePromptState? = null,
   val transportSettings: TransportSettings = TransportSettings(),
+  val torState: TorState = TorState.Stopped,
   val roomLabel: String = "",
   val fingerprint: String = "",
   val epoch: Int = 0,
@@ -115,7 +122,12 @@ data class MainUiState(
   val autoRekeyEvery: Int = 20,
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+class MainViewModel internal constructor(
+  application: Application,
+  private val torRuntime: TorRuntime,
+) : AndroidViewModel(application) {
+  constructor(application: Application) : this(application, EmbeddedTorManager(application))
+
   private val prefs = application.getSharedPreferences("openbit_transport", Context.MODE_PRIVATE)
   private val json = Json {
     encodeDefaults = true
@@ -123,17 +135,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ignoreUnknownKeys = true
   }
 
+  private fun loadInitialTransportSettings(): TransportSettings {
+    val savedRelay = prefs.getString("relayUrl", "").orEmpty()
+    val savedProxy = prefs.getString("proxyUrl", TransportClient.DEFAULT_TOR_PROXY)
+      .orEmpty().ifBlank { TransportClient.DEFAULT_TOR_PROXY }
+    val savedModeRaw = prefs.getString("torMode", null)
+    val resolvedMode = when {
+      savedModeRaw != null -> TorMode.fromPref(savedModeRaw)
+      prefs.contains("torEnabled") &&
+        prefs.getBoolean("torEnabled", false) &&
+        savedProxy != TransportClient.DEFAULT_TOR_PROXY -> TorMode.EXTERNAL_PROXY
+      else -> TorMode.BUILTIN
+    }
+    return TransportSettings(
+      relayUrl = savedRelay,
+      torMode = resolvedMode,
+      proxyUrl = savedProxy,
+      allowLegacyV2 = prefs.getBoolean("allowLegacyV2", false),
+      showInvalid = prefs.getBoolean("showInvalid", false),
+      allowUnverifiedPay = prefs.getBoolean("allowUnverifiedPay", false),
+    )
+  }
+
   private val _uiState = MutableStateFlow(
     MainUiState(
-      transportSettings = TransportSettings(
-        relayUrl = prefs.getString("relayUrl", "").orEmpty(),
-        torEnabled = prefs.getBoolean("torEnabled", false),
-        proxyUrl = prefs.getString("proxyUrl", TransportClient.DEFAULT_TOR_PROXY)
-          .orEmpty().ifBlank { TransportClient.DEFAULT_TOR_PROXY },
-        allowLegacyV2 = prefs.getBoolean("allowLegacyV2", false),
-        showInvalid = prefs.getBoolean("showInvalid", false),
-        allowUnverifiedPay = prefs.getBoolean("allowUnverifiedPay", false),
-      ),
+      transportSettings = loadInitialTransportSettings(),
     ),
   )
   val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -161,6 +187,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   companion object {
     private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack")
     private const val BACKGROUND_AUTO_LOCK_MS = 30_000L
+    private const val TOR_BOOTSTRAP_TIMEOUT_MS = 45_000L
+  }
+
+  init {
+    viewModelScope.launch {
+      torRuntime.state.collect { st ->
+        _uiState.update { it.copy(torState = st) }
+      }
+    }
+    if (_uiState.value.transportSettings.torMode == TorMode.BUILTIN) {
+      torRuntime.start()
+    }
+  }
+
+  private fun isLoopbackRelay(relayUrl: String): Boolean {
+    val clean = relayUrl.trim()
+    if (clean.isEmpty()) return false
+    return try {
+      TransportClient.isLoopbackHost(java.net.URI(clean).host.orEmpty())
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private suspend fun resolveActiveProxy(
+    settings: TransportSettings = _uiState.value.transportSettings,
+    onWaiting: ((String) -> Unit)? = null,
+  ): String {
+    if (isLoopbackRelay(settings.relayUrl) && settings.torMode != TorMode.EXTERNAL_PROXY) {
+      return ""
+    }
+    return when (settings.torMode) {
+      TorMode.DIRECT -> ""
+      TorMode.EXTERNAL_PROXY -> settings.proxyUrl
+      TorMode.BUILTIN -> {
+        val current = torRuntime.state.value
+        if (current is TorState.Ready) return current.proxyUrl
+        val statusWatcher = viewModelScope.launch {
+          torRuntime.state.collect { st ->
+            when (st) {
+              is TorState.Starting -> {
+                val pct = if (st.percent > 0) " (${st.percent}%)" else ""
+                onWaiting?.invoke("Connecting privately via Tor$pct…")
+              }
+              else -> Unit
+            }
+          }
+        }
+        try {
+          when (val ready = torRuntime.awaitReady(TOR_BOOTSTRAP_TIMEOUT_MS)) {
+            is TorState.Ready -> ready.proxyUrl
+            is TorState.Error -> throw IllegalStateException(
+              "Built-in Tor failed (${ready.message}). Retry or turn off Tor in Options.",
+            )
+            else -> throw IllegalStateException(
+              "Built-in Tor is not ready. Retry or turn off Tor in Options.",
+            )
+          }
+        } finally {
+          statusWatcher.cancel()
+        }
+      }
+    }
   }
 
   fun onAppBackgrounded() {
@@ -168,6 +257,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   }
 
   fun onAppForegrounded() {
+    if (_uiState.value.transportSettings.torMode == TorMode.BUILTIN &&
+      torRuntime.state.value is TorState.Stopped
+    ) {
+      torRuntime.start()
+    }
     val bgAt = backgroundedAtMs ?: return
     backgroundedAtMs = null
     if (session != null && System.currentTimeMillis() - bgAt >= BACKGROUND_AUTO_LOCK_MS) {
@@ -198,26 +292,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     _uiState.update { it.copy(dialDigits = "", dialStatus = null) }
   }
 
-  fun saveTransportSettings(relayUrl: String, torEnabled: Boolean, proxyUrl: String) {
+  fun saveTransportSettings(relayUrl: String, torMode: TorMode, proxyUrl: String) {
     val cleanRelay = relayUrl.trim()
     val cleanProxy = proxyUrl.trim().ifEmpty { TransportClient.DEFAULT_TOR_PROXY }
     val cur = _uiState.value.transportSettings
     prefs.edit()
       .putString("relayUrl", cleanRelay)
-      .putBoolean("torEnabled", torEnabled)
+      .putString("torMode", torMode.prefValue)
+      .putBoolean("torEnabled", torMode != TorMode.DIRECT)
       .putString("proxyUrl", cleanProxy)
       .apply()
-    _uiState.update {
-      it.copy(
-        transportSettings = TransportSettings(
-          cleanRelay,
-          torEnabled,
-          cleanProxy,
-          cur.allowLegacyV2,
-          cur.showInvalid,
-          cur.allowUnverifiedPay,
-        ),
-      )
+    val nextSettings = TransportSettings(
+      cleanRelay,
+      torMode,
+      cleanProxy,
+      cur.allowLegacyV2,
+      cur.showInvalid,
+      cur.allowUnverifiedPay,
+    )
+    _uiState.update { it.copy(transportSettings = nextSettings) }
+    if (torMode == TorMode.BUILTIN) {
+      torRuntime.start()
+    } else {
+      torRuntime.stop()
+    }
+    if (session != null) {
+      applyTorModeToActiveSession(nextSettings)
+    }
+  }
+
+  fun setTorMode(torMode: TorMode) {
+    val cur = _uiState.value.transportSettings
+    val cleanRelay = cur.relayUrl.trim()
+    if (torMode == TorMode.DIRECT && cleanRelay.isNotEmpty()) {
+      val host = try {
+        java.net.URI(cleanRelay).host.orEmpty().lowercase(Locale.US)
+      } catch (_: Exception) {
+        ""
+      }
+      if (host.endsWith(".onion")) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Cannot disable Tor while connected to a .onion relay (fail-closed)", true))
+        }
+        return
+      }
+    }
+    saveTransportSettings(cur.relayUrl, torMode, cur.proxyUrl)
+  }
+
+  private fun applyTorModeToActiveSession(settings: TransportSettings) {
+    val active = session ?: return
+    viewModelScope.launch {
+      try {
+        if (settings.torMode == TorMode.BUILTIN) {
+          _uiState.update { it.copy(notice = NoticeBanner("Starting built-in Tor…")) }
+        }
+        val activeProxy = resolveActiveProxy(settings) { msg ->
+          _uiState.update { it.copy(notice = NoticeBanner(msg)) }
+        }
+        val newTransport = TransportClient(
+          relayUrl = settings.relayUrl,
+          proxyUrl = activeProxy,
+        )
+        val cur = session ?: return@launch
+        session = cur.copy(transport = newTransport)
+        _uiState.update {
+          it.copy(
+            modeLabel = newTransport.modeLabel,
+            notice = NoticeBanner(
+              if (newTransport.proxyUrl.isEmpty() && !isLoopbackRelay(newTransport.relayUrl)) {
+                "Tor OFF (Direct mode — IP visible to relay/Mempool)"
+              } else {
+                "✓ Tor active (${newTransport.modeLabel})"
+              },
+              isError = newTransport.proxyUrl.isEmpty() && !isLoopbackRelay(newTransport.relayUrl),
+            ),
+          )
+        }
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner(e.message ?: "Tor switch failed", true))
+        }
+      }
     }
   }
 
@@ -315,14 +471,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       return
     }
     val settings = _uiState.value.transportSettings
-    _uiState.update { it.copy(connecting = true, dialStatus = "Checking channel…") }
+    _uiState.update {
+      it.copy(
+        connecting = true,
+        dialStatus = if (settings.torMode == TorMode.BUILTIN && torRuntime.state.value !is TorState.Ready) {
+          "Connecting privately via Tor…"
+        } else {
+          "Checking channel…"
+        },
+      )
+    }
 
     viewModelScope.launch {
       try {
+        val activeProxy = resolveActiveProxy(settings) { statusMsg ->
+          _uiState.update { it.copy(dialStatus = statusMsg) }
+        }
         val client = TransportClient(
           relayUrl = settings.relayUrl,
-          proxyUrl = if (settings.torEnabled) settings.proxyUrl else "",
+          proxyUrl = activeProxy,
         )
+        _uiState.update { it.copy(dialStatus = "Checking channel…") }
         val gateId = CryptoEngine.computeGateId(phrase)
         val probe = client.probeGate(gateId)
         val gateSupported = probe != null
@@ -411,18 +580,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val settings = _uiState.value.transportSettings
-    val client = try {
-      TransportClient(
-        relayUrl = settings.relayUrl,
-        proxyUrl = if (settings.torEnabled) settings.proxyUrl else "",
-      )
-    } catch (e: Exception) {
-      _uiState.update { it.copy(gatePrompt = prompt.copy(submitting = false, error = e.message ?: "Invalid transport")) }
-      return
-    }
     _uiState.update { it.copy(gatePrompt = prompt.copy(submitting = true, error = null)) }
 
     viewModelScope.launch {
+      val client = try {
+        val activeProxy = resolveActiveProxy(settings)
+        TransportClient(
+          relayUrl = settings.relayUrl,
+          proxyUrl = activeProxy,
+        )
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(gatePrompt = prompt.copy(submitting = false, error = e.message ?: "Invalid transport"))
+        }
+        return@launch
+      }
       performGateJoin(
         client = client,
         phrase = prompt.phrase,
@@ -833,9 +1005,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           WalletVault.clear(getApplication())
         } catch (_: Exception) {
         }
+        torRuntime.wipeCache()
         prefs.edit().clear().commit()
         _uiState.update { it.copy(transportSettings = TransportSettings()) }
         panicLock()
+      }
+      "/tor" -> {
+        val arg = rest.trim().lowercase(Locale.US)
+        val settings = _uiState.value.transportSettings
+        when (arg) {
+          "", "status" -> {
+            val stText = when (settings.torMode) {
+              TorMode.DIRECT -> "Tor OFF (Direct mode — IP visible). Use /tor on to enable."
+              TorMode.EXTERNAL_PROXY -> "Tor active (external proxy ${settings.proxyUrl})"
+              TorMode.BUILTIN -> when (val ts = torRuntime.state.value) {
+                is TorState.Ready -> "Built-in Tor active (${ts.proxyUrl}) · Kill switch ON"
+                is TorState.Starting -> "Built-in Tor starting (${ts.percent}%)… · Kill switch ON"
+                is TorState.Error -> "Built-in Tor error: ${ts.message} · Kill switch blocking traffic"
+                is TorState.Stopped -> "Built-in Tor stopped"
+              }
+            }
+            _uiState.update { it.copy(notice = NoticeBanner(stText, settings.torMode == TorMode.DIRECT)) }
+          }
+          "off", "direct" -> setTorMode(TorMode.DIRECT)
+          "on", "builtin" -> setTorMode(TorMode.BUILTIN)
+          else -> _uiState.update { it.copy(notice = NoticeBanner("usage: /tor [on|off|status]", true)) }
+        }
       }
       "/clear" -> {
         decodedHistory.clear()
@@ -967,7 +1162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
       }
       "/help" -> {
         _uiState.update {
-          it.copy(notice = NoticeBanner("Commands: /pay /split /wallet /verifytx /ttl /drop /rekey /verify /lock /nuke"))
+          it.copy(notice = NoticeBanner("Commands: /pay /split /wallet /verifytx /ttl /drop /rekey /tor /verify /lock /nuke"))
         }
       }
     }
@@ -1240,11 +1435,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun connectNwc(rawUri: String) {
     val active = session
     val settings = _uiState.value.transportSettings
-    val proxy = if (settings.torEnabled) settings.proxyUrl else ""
     _uiState.update { it.copy(nwc = it.nwc.copy(loading = true, error = null)) }
 
     viewModelScope.launch {
       try {
+        val proxy = resolveActiveProxy(settings)
         val parsed = withContext(Dispatchers.Default) {
           NwcClient.parseNwcUri(rawUri)
         }
@@ -1286,11 +1481,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
   fun refreshNwcBalance() {
     val cfg = nwcConfig ?: return
     val settings = _uiState.value.transportSettings
-    val proxy = if (settings.torEnabled) settings.proxyUrl else ""
     _uiState.update { it.copy(nwc = it.nwc.copy(loading = true, error = null)) }
 
     viewModelScope.launch {
       try {
+        val proxy = resolveActiveProxy(settings)
         val balance = NwcClient.getBalance(cfg, proxy)
         _uiState.update {
           it.copy(nwc = it.nwc.copy(loading = false, balanceSats = balance, error = null))
@@ -1348,7 +1543,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val expectedSats = ChainEngine.getBlockExpectedSats(_uiState.value.folded, block)
     val amountMsats = if (lnCheck.invoiceSats == null && expectedSats != null) expectedSats * 1000L else null
     val settings = _uiState.value.transportSettings
-    val proxy = if (settings.torEnabled) settings.proxyUrl else ""
 
     _uiState.update {
       it.copy(
@@ -1359,6 +1553,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     viewModelScope.launch {
       try {
+        val proxy = resolveActiveProxy(settings)
         val paid = NwcClient.payInvoice(cfg, lnCheck.invoice, amountMsats, proxy)
         _uiState.update {
           it.copy(
@@ -1412,12 +1607,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     rekeyInFlight = false
     backgroundedAtMs = null
     _uiState.update { st ->
-      MainUiState(transportSettings = st.transportSettings)
+      MainUiState(
+        transportSettings = st.transportSettings,
+        torState = torRuntime.state.value,
+      )
     }
   }
 
   override fun onCleared() {
     panicLock()
+    torRuntime.stop()
     super.onCleared()
   }
 }

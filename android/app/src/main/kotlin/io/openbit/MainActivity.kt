@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
             onPayWithNwc = vm::payBlockWithNwc,
             onVerifyChain = vm::verifyChainIntegrity,
             onVerifyPeer = vm::verifyPeer,
+            onSetTorMode = vm::setTorMode,
             onRekey = { vm.triggerRekey() },
             onPanicLock = vm::panicLock,
             onDismissNotice = vm::dismissNotice,

@@ -58,8 +58,12 @@ import {
 } from "./nwc.mjs";
 import {
   createCliTransport,
+  detectTorProxy,
+  findLocalTorBinary,
   isLoopbackEndpoint,
+  isOnionEndpoint,
   parseProxyUrl,
+  resetTorData,
   resolveTorTransport,
   validateRelayEndpointUrl,
 } from "./transport.mjs";
@@ -518,6 +522,7 @@ async function startTerminalChat(
     process.env.BITCHAIN_PROXY ||
     (allowDirect ? "" : cfg.proxyUrl || "");
   const effectiveExplicitTor = explicitTor || Boolean(cfg.preferTor && !allowDirect);
+  const effectiveAllowDirect = allowDirect || (cfg.torMode === "direct" && !explicitTor);
 
   let embeddedRelay = null;
   if (!resolvedRelay && (!url || !key)) {
@@ -532,14 +537,45 @@ async function startTerminalChat(
     }
   }
 
+  let torSpin = null;
+  const promptPreRoomYesNo = async (question, defaultYes) => {
+    if (!process.stdin.isTTY) return false;
+    torSpin?.stop();
+    torSpin = null;
+    const rlPrompt = readline.createInterface({ input: process.stdin, output: process.stdout });
+    const ans = (await ask(rlPrompt, question)).trim().toLowerCase();
+    rlPrompt.close();
+    if (!ans) return defaultYes;
+    return ans === "y" || ans === "yes";
+  };
+
   let torResolution;
   try {
     torResolution = await resolveTorTransport({
       relayUrl: resolvedRelay,
       proxyUrl: configuredProxy,
       explicitTor: effectiveExplicitTor,
-      allowDirect,
+      allowDirect: effectiveAllowDirect,
+      promptInstall: () =>
+        promptPreRoomYesNo(
+          `${C.bold}Tor is not installed on this PC.${C.reset} Download & verify official Tor runtime (~15 MB) from torproject.org? ${C.dim}[Y/n]${C.reset}: `,
+          true,
+        ),
+      promptDirect: () =>
+        promptPreRoomYesNo(
+          `${C.amber}Tor is unavailable.${C.reset} Connect DIRECTLY without Tor (your IP will be visible)? ${C.dim}[y/N]${C.reset}: `,
+          false,
+        ),
+      onProgress: (pct) => {
+        if (!torSpin) {
+          torSpin = startSpinner(`Starting Tor (${pct}%)…`);
+        } else {
+          torSpin.update(`Starting Tor (${pct}%)…`);
+        }
+      },
       onStatus: (msg) => {
+        torSpin?.stop();
+        torSpin = null;
         if (msg.startsWith("WARNING:")) {
           console.log(`${C.amber}⚠ ${msg.slice("WARNING:".length).trim()}${C.reset}`);
         } else {
@@ -548,17 +584,22 @@ async function startTerminalChat(
       },
     });
   } catch (err) {
+    torSpin?.stop();
     embeddedRelay?.close?.();
     console.error(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
     process.exit(1);
   }
-  const resolvedProxy = torResolution.proxyUrl;
+  torSpin?.stop();
+
+  let managedTorProcess = torResolution.managedTor;
+  let resolvedProxy = torResolution.proxyUrl;
   const stopManagedTor = () => {
     try {
-      torResolution.managedTor?.stop();
+      managedTorProcess?.stop();
     } catch {
       /* ignore */
     }
+    managedTorProcess = null;
     try {
       embeddedRelay?.close?.();
     } catch {
@@ -2336,6 +2377,13 @@ async function startTerminalChat(
       } catch {
         /* ignore */
       }
+      try {
+        managedTorProcess?.stop();
+        managedTorProcess = null;
+      } catch {
+        /* ignore */
+      }
+      resetTorData();
     }
     stopManagedTor();
     wipeTerminalScreenAndScrollback();
@@ -2443,7 +2491,108 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
   ${C.bold}/who${C.reset}                         List active peers & signed wallets
   ${C.bold}/verifypeer${C.reset} [#N|@alias]      Verify peer key safety number out-of-band
   ${C.bold}/verify${C.reset}                      Check message chain integrity
+  ${C.bold}/tor${C.reset} [on|off|status|reset] Check Tor status or toggle the Tor kill switch
   ${C.bold}/clear${C.reset}  ${C.bold}/lock${C.reset}  ${C.bold}/nuke${C.reset}  ${C.bold}/quit${C.reset}  Wipe scrollback / lock / nuke vault / exit`);
+      return;
+    }
+    if (text === "/tor" || text.startsWith("/tor ")) {
+      const sub = text.slice(4).trim().toLowerCase();
+      if (!sub || sub === "status") {
+        logLine(
+          resolvedProxy
+            ? `${C.green}✓ Tor active:${C.reset} ${transport.mode} (${resolvedProxy})${managedTorProcess?.pid ? ` · pid ${managedTorProcess.pid}` : ""}`
+            : `${C.amber}⚠ Tor OFF (Direct mode):${C.reset} ${transport.mode} — your IP is visible to the relay/Mempool. Run ${C.bold}/tor on${C.reset} to enable Tor.`,
+        );
+        return;
+      }
+      if (sub === "off" || sub.startsWith("off ")) {
+        if (isOnionEndpoint(resolvedRelay)) {
+          logLine(
+            `${C.alert}✗ Cannot disable Tor for a .onion relay (fail-closed). Use /quit to disconnect.${C.reset}`,
+          );
+          return;
+        }
+        const confirmed =
+          sub.includes("--confirm") ||
+          !process.stdin.isTTY ||
+          (await (async () => {
+            inModal = true;
+            try {
+              const ans = await askModal(
+                `${C.amber}Kill Switch:${C.reset} Disabling Tor exposes your real IP to the relay/Mempool. Switch to DIRECT mode? ${C.dim}[y/N]${C.reset}: `,
+              );
+              const clean = (ans ?? "").trim().toLowerCase();
+              return clean === "y" || clean === "yes";
+            } finally {
+              flushModalLogs();
+            }
+          })());
+        if (!confirmed) {
+          logLine(`${C.green}✓ Kept Tor active (Kill Switch unchanged).${C.reset}`);
+          return;
+        }
+        try {
+          managedTorProcess?.stop();
+        } catch {
+          /* ignore */
+        }
+        managedTorProcess = null;
+        resolvedProxy = "";
+        transport = createCliTransport({
+          supabaseUrl: url,
+          supabaseKey: key,
+          relayUrl: resolvedRelay,
+          proxyUrl: "",
+        });
+        logLine(`${C.amber}⚠ Tor stopped — switched to DIRECT mode (${transport.mode}).${C.reset}`);
+        return;
+      }
+      if (sub === "on") {
+        if (resolvedProxy) {
+          logLine(`${C.green}✓ Tor is already active (${resolvedProxy}).${C.reset}`);
+          return;
+        }
+        const spin = startSpinner("Starting Tor…");
+        try {
+          const nextTor = await resolveTorTransport({
+            relayUrl: resolvedRelay,
+            proxyUrl: configuredProxy,
+            explicitTor: true,
+            allowDirect: false,
+            isTTY: Boolean(process.stdin.isTTY),
+            onProgress: (pct) => spin.update(`Starting Tor (${pct}%)…`),
+            onStatus: () => {},
+          });
+          spin.stop();
+          managedTorProcess = nextTor.managedTor;
+          resolvedProxy = nextTor.proxyUrl;
+          transport = createCliTransport({
+            supabaseUrl: url,
+            supabaseKey: key,
+            relayUrl: resolvedRelay,
+            proxyUrl: resolvedProxy,
+          });
+          logLine(`${C.green}✓ Tor active (${resolvedProxy}) · mode ${transport.mode}${C.reset}`);
+        } catch (err) {
+          spin.stop();
+          logLine(`${C.alert}✗ ${err instanceof Error ? err.message : String(err)}${C.reset}`);
+        }
+        return;
+      }
+      if (sub === "reset") {
+        try {
+          managedTorProcess?.stop();
+        } catch {
+          /* ignore */
+        }
+        managedTorProcess = null;
+        resetTorData();
+        logLine(
+          `${C.amber}✓ Cleared local Tor consensus cache (${CLI_CONFIG_DIR}/tor-data).${C.reset}`,
+        );
+        return;
+      }
+      logLine(`${C.dim}usage: /tor [status|on|off|reset]${C.reset}`);
       return;
     }
     if (text === "/whoami") {
@@ -3331,27 +3480,37 @@ async function runSetupWizard() {
   }
 
   let proxyUrl = "";
+  let torMode = "auto";
   let preferTor = false;
   while (true) {
     const torInput = await ask(
       rl,
-      `${C.bold}Always require Tor privacy?${C.reset} ${C.dim}[y/N, or custom host:port — by default Tor is used automatically whenever running]${C.reset}: `,
+      `${C.bold}Use Tor privacy by default?${C.reset} ${C.dim}[Y/n, "always" = fail-closed, or custom host:port]${C.reset}: `,
     );
     const torClean = torInput.trim();
-    if (/^n(o)?$/i.test(torClean) || !torClean) {
+    if (!torClean || /^y(es)?$/i.test(torClean)) {
       proxyUrl = "";
+      torMode = "auto";
       preferTor = false;
       break;
     }
-    if (/^y(es)?$/i.test(torClean)) {
+    if (/^always$/i.test(torClean)) {
       proxyUrl = "";
+      torMode = "auto";
       preferTor = true;
+      break;
+    }
+    if (/^n(o)?$/i.test(torClean) || /^direct$/i.test(torClean)) {
+      proxyUrl = "";
+      torMode = "direct";
+      preferTor = false;
       break;
     }
     try {
       const candidate = torClean.includes("://") ? torClean : `socks5h://${torClean}`;
       parseProxyUrl(candidate);
       proxyUrl = candidate;
+      torMode = "auto";
       break;
     } catch (err) {
       console.log(
@@ -3361,7 +3520,7 @@ async function runSetupWizard() {
   }
   rl.close();
 
-  saveCliConfig({ relayUrl, proxyUrl, preferTor });
+  saveCliConfig({ relayUrl, proxyUrl, preferTor, torMode });
   console.log(`\n${C.green}✓ Saved settings to ${CLI_CONFIG_FILE}.${C.reset}\n`);
 }
 
@@ -3419,17 +3578,48 @@ async function main() {
     await runSetupWizard();
     return;
   }
+  if (first === "tor") {
+    const sub = (rawArgs[1] ?? "status").toLowerCase();
+    const cfg = loadCliConfig();
+    if (sub === "off" || sub === "direct") {
+      saveCliConfig({ ...cfg, torMode: "direct", preferTor: false });
+      console.log(`${C.amber}⚠ Tor Kill Switch set to OFF (Direct mode by default).${C.reset}`);
+      return;
+    }
+    if (sub === "on" || sub === "auto") {
+      saveCliConfig({ ...cfg, torMode: "auto", preferTor: true });
+      console.log(`${C.green}✓ Tor privacy enabled by default.${C.reset}`);
+      return;
+    }
+    if (sub === "reset") {
+      resetTorData();
+      console.log(
+        `${C.amber}✓ Cleared cached Tor consensus (${CLI_CONFIG_DIR}/tor-data).${C.reset}`,
+      );
+      return;
+    }
+    const detected = await detectTorProxy();
+    const localBin = findLocalTorBinary();
+    const mode = cfg.torMode === "direct" ? "direct (OFF)" : "tor-by-default (ON)";
+    console.log(`${C.green}Tor mode:${C.reset} ${mode}`);
+    console.log(
+      `${C.dim}Running proxy:${C.reset} ${detected ?? "none"}  ·  ${C.dim}Local Tor binary:${C.reset} ${localBin ?? "not installed (prompts on first run)"}`,
+    );
+    return;
+  }
   if (first === "help" || first === "--help" || first === "-h") {
     console.log(`
 ${C.green}${C.bold}openbit${C.reset} — private encrypted terminal chat
 
 ${C.bold}Quick start:${C.reset}
-  openbit                         Start a random room (or enter a room number)
-  openbit 4829                    Create or join encrypted room #4829
-  openbit 4829 --tor              Require Tor privacy (blocks if Tor is off)
+  openbit                         Start a random room (Tor active by default)
+  openbit 4829                    Create or join encrypted room #4829 via Tor
+  openbit 4829 --direct           Disable Tor for this session (direct connection)
+  openbit 4829 --tor              Require Tor strictly (fail-closed even if config=direct)
   openbit 4829 --relay <url>      Connect through your own server or .onion URL
   openbit 4829 --duress           Set an optional decoy passcode (fake room)
   openbit 4829 --ttl <5s..off>    Set auto-delete timer (default 300s)
+  openbit tor [on|off|status]     Toggle default Tor kill switch or check status
   openbit setup                   Save default server or Tor preference
 `);
     return;

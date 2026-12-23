@@ -85,6 +85,8 @@ import io.openbit.btc.BtcEngine
 import io.openbit.btc.HIGH_VALUE_THRESHOLD_SATS
 import io.openbit.btc.LightningResult
 import io.openbit.btc.SettlementState
+import io.openbit.net.TorMode
+import io.openbit.net.TorState
 import io.openbit.state.ChainEngine
 import io.openbit.state.DecodedBlock
 import io.openbit.state.FoldedChainState
@@ -113,6 +115,7 @@ fun ChatScreen(
   onPayWithNwc: (DecodedBlock) -> Unit,
   onVerifyChain: () -> Unit,
   onVerifyPeer: (String) -> Unit = {},
+  onSetTorMode: (TorMode) -> Unit = {},
   onRekey: () -> Unit,
   onPanicLock: () -> Unit,
   onDismissNotice: () -> Unit,
@@ -131,6 +134,7 @@ fun ChatScreen(
   var verifyTxBlockHeight by remember { mutableStateOf<Long?>(null) }
   var confirmNwcBlock by remember { mutableStateOf<DecodedBlock?>(null) }
   var verifyPeerPrompt by remember { mutableStateOf<Pair<String, String>?>(null) }
+  var confirmDisableTor by remember { mutableStateOf(false) }
   val listState = rememberLazyListState()
 
   val visibleBlocks = state.folded.visibleBlocks
@@ -180,6 +184,41 @@ fun ChatScreen(
               Text(
                 text = "e${state.epoch}",
                 color = OpenBitColors.Green,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+              )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            val torPillText = when (state.transportSettings.torMode) {
+              TorMode.DIRECT -> "DIRECT"
+              TorMode.EXTERNAL_PROXY -> "PROXY"
+              TorMode.BUILTIN -> when (val ts = state.torState) {
+                is TorState.Ready -> "TOR"
+                is TorState.Starting -> if (ts.percent > 0) "TOR ${ts.percent}%" else "TOR…"
+                is TorState.Error -> "TOR !"
+                is TorState.Stopped -> "TOR"
+              }
+            }
+            val torPillColor = when (state.transportSettings.torMode) {
+              TorMode.DIRECT -> OpenBitColors.Amber
+              TorMode.EXTERNAL_PROXY -> OpenBitColors.Green
+              TorMode.BUILTIN -> if (state.torState is TorState.Error) OpenBitColors.Alert else OpenBitColors.Green
+            }
+            Surface(
+              color = OpenBitColors.Elevated,
+              shape = RoundedCornerShape(6.dp),
+              modifier = Modifier.clickable {
+                if (state.transportSettings.torMode == TorMode.DIRECT) {
+                  onSetTorMode(TorMode.BUILTIN)
+                } else {
+                  confirmDisableTor = true
+                }
+              },
+            ) {
+              Text(
+                text = torPillText,
+                color = torPillColor,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.5.sp,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -578,6 +617,39 @@ fun ChatScreen(
       dismissButton = {
         TextButton(onClick = { verifyPeerPrompt = null }) {
           Text("Cancel", color = OpenBitColors.TextMuted)
+        }
+      },
+    )
+  }
+
+  if (confirmDisableTor) {
+    AlertDialog(
+      onDismissRequest = { confirmDisableTor = false },
+      containerColor = OpenBitColors.Surface,
+      title = {
+        Text("Turn Off Tor Kill Switch?", color = OpenBitColors.Amber, fontWeight = FontWeight.Bold)
+      },
+      text = {
+        Text(
+          "Switching to Direct mode disables built-in Tor and exposes your IP address to the relay and Mempool servers. Continue?",
+          color = OpenBitColors.TextPrimary,
+          fontSize = 13.sp,
+        )
+      },
+      confirmButton = {
+        Button(
+          colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Amber, contentColor = OpenBitColors.Bg),
+          onClick = {
+            confirmDisableTor = false
+            onSetTorMode(TorMode.DIRECT)
+          },
+        ) {
+          Text("Use Direct Mode", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { confirmDisableTor = false }) {
+          Text("Keep Tor On", color = OpenBitColors.Green)
         }
       },
     )

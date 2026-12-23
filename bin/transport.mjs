@@ -7,11 +7,13 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
+import zlib from "node:zlib";
 import { createClient } from "@supabase/supabase-js";
 
 export function parseProxyUrl(raw) {
@@ -417,9 +419,239 @@ export async function detectTorProxy({
   return null;
 }
 
-export function findLocalTorBinary() {
+export const TOR_EXPERT_BUNDLE_VERSION = "16.0.4";
+export const TOR_EXPERT_BUNDLE_BASE_URL = `https://archive.torproject.org/tor-package-archive/torbrowser/${TOR_EXPERT_BUNDLE_VERSION}`;
+
+export const TOR_EXPERT_BUNDLE_TARGETS = {
+  "win32:x64": {
+    filename: `tor-expert-bundle-windows-x86_64-${TOR_EXPERT_BUNDLE_VERSION}.tar.gz`,
+    sha256: "a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9",
+    binRel: path.join("tor", "tor.exe"),
+  },
+  "win32:ia32": {
+    filename: `tor-expert-bundle-windows-i686-${TOR_EXPERT_BUNDLE_VERSION}.tar.gz`,
+    sha256: "321a3a27026edbf40d0576515ea0c133b9848e36dd0e4c0e3c318d1704ce9db9",
+    binRel: path.join("tor", "tor.exe"),
+  },
+  "linux:x64": {
+    filename: `tor-expert-bundle-linux-x86_64-${TOR_EXPERT_BUNDLE_VERSION}.tar.gz`,
+    sha256: "a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7",
+    binRel: path.join("tor", "tor"),
+  },
+  "linux:arm64": {
+    filename: `tor-expert-bundle-linux-aarch64-${TOR_EXPERT_BUNDLE_VERSION}.tar.gz`,
+    sha256: "e0d3c391e5e94a9052e2a88c3d37548923b6f4a1b6011645d399a0ee7932ce98",
+    binRel: path.join("tor", "tor"),
+  },
+  "darwin:arm64": {
+    filename: `tor-expert-bundle-macos-aarch64-${TOR_EXPERT_BUNDLE_VERSION}.tar.gz`,
+    sha256: "cad68d130daeaa24a10a6dd3c42174f5c20cbc0a91e84a9e0a88422fafebf0c8",
+    binRel: path.join("tor", "tor"),
+  },
+  "darwin:x64": {
+    filename: `tor-expert-bundle-macos-x86_64-${TOR_EXPERT_BUNDLE_VERSION}.tar.gz`,
+    sha256: "ef8d2b4e251b4649816caccac4b1006c0b44aa1d61ee7f08f3e10bb7724a6fd0",
+    binRel: path.join("tor", "tor"),
+  },
+};
+
+export function getOpenBitConfigDir() {
+  return process.env.OPENBIT_CONFIG_DIR?.trim() || path.join(os.homedir(), ".openbit");
+}
+
+export function getManagedTorRuntimeDir(configDir = getOpenBitConfigDir()) {
+  return path.join(configDir, "tor-runtime");
+}
+
+export function getManagedTorDataDir(configDir = getOpenBitConfigDir()) {
+  return path.join(configDir, "tor-data");
+}
+
+export function resetTorData(configDir = getOpenBitConfigDir()) {
+  const dataDir = getManagedTorDataDir(configDir);
+  try {
+    if (fs.existsSync(dataDir)) {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function readTarString(buf, start, len) {
+  let end = start;
+  const max = start + len;
+  while (end < max && buf[end] !== 0) end++;
+  return buf.subarray(start, end).toString("utf8");
+}
+
+function isSafeRelativeTarPath(entryName) {
+  if (!entryName || entryName.includes("\0")) return false;
+  if (entryName.startsWith("/") || entryName.startsWith("\\")) return false;
+  if (/^[A-Za-z]:/.test(entryName)) return false;
+  const parts = entryName.replace(/\\/g, "/").split("/");
+  return !parts.some((p) => p === "..");
+}
+
+/**
+ * Safely extract a gzipped tar archive into destDir, rejecting path traversal,
+ * symlinks, hardlinks, and device nodes.
+ */
+export function extractTarGzSafely(tarGzBuffer, destDir) {
+  const tarBuf = zlib.gunzipSync(tarGzBuffer);
+  const resolvedDest = path.resolve(destDir);
+  fs.mkdirSync(resolvedDest, { recursive: true, mode: 0o700 });
+
+  let offset = 0;
+  let gnuLongName = null;
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    offset += 512;
+
+    if (header.every((b) => b === 0)) {
+      break;
+    }
+
+    const nameRaw = readTarString(header, 0, 100);
+    const modeOctal = readTarString(header, 100, 8).trim();
+    const sizeOctal = readTarString(header, 124, 12).trim().replace(/\0/g, "");
+    const typeFlag = String.fromCharCode(header[156] || 48);
+    const prefix = readTarString(header, 345, 155);
+
+    const size = sizeOctal ? parseInt(sizeOctal, 8) : 0;
+    if (!Number.isFinite(size) || size < 0) {
+      throw new Error("Invalid tar entry size");
+    }
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (offset + paddedSize > tarBuf.length) {
+      throw new Error("Truncated tar archive entry");
+    }
+    const data = tarBuf.subarray(offset, offset + size);
+    offset += paddedSize;
+
+    if (typeFlag === "L") {
+      gnuLongName = data.toString("utf8").replace(/\0+$/, "");
+      continue;
+    }
+    if (typeFlag === "x" || typeFlag === "g" || typeFlag === "K") {
+      continue;
+    }
+
+    const relRaw = gnuLongName ?? (prefix ? `${prefix}/${nameRaw}` : nameRaw);
+    gnuLongName = null;
+    const relClean = relRaw.replace(/^\.\/+/, "");
+    if (!relClean || relClean === ".") continue;
+
+    if (!isSafeRelativeTarPath(relClean)) {
+      throw new Error(`Unsafe tar entry path rejected: ${relRaw}`);
+    }
+    // Block symlinks ('2'), hardlinks ('1'), char/block/fifo nodes ('3','4','6')
+    if (typeFlag !== "0" && typeFlag !== "\0" && typeFlag !== "5") {
+      throw new Error(`Unsupported tar entry type "${typeFlag}" for ${relClean}`);
+    }
+
+    const outPath = path.resolve(resolvedDest, relClean);
+    if (outPath !== resolvedDest && !outPath.startsWith(resolvedDest + path.sep)) {
+      throw new Error(`Path traversal rejected: ${relRaw}`);
+    }
+
+    if (typeFlag === "5") {
+      fs.mkdirSync(outPath, { recursive: true, mode: 0o700 });
+      continue;
+    }
+
+    fs.mkdirSync(path.dirname(outPath), { recursive: true, mode: 0o700 });
+    const parsedMode = modeOctal ? parseInt(modeOctal, 8) & 0o777 : 0o644;
+    const fileMode = parsedMode & 0o111 ? 0o755 : 0o644;
+    fs.writeFileSync(outPath, data, { mode: fileMode });
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(outPath, fileMode);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+export async function installManagedTorBinary({
+  configDir = getOpenBitConfigDir(),
+  platform = process.platform,
+  arch = process.arch,
+  baseUrl = TOR_EXPERT_BUNDLE_BASE_URL,
+  fetchImpl = fetch,
+  onStatus = () => {},
+} = {}) {
+  const key = `${platform}:${arch}`;
+  const target = TOR_EXPERT_BUNDLE_TARGETS[key];
+  if (!target) {
+    throw new Error(
+      `No built-in Tor Expert Bundle target for ${key}. Install Tor manually or set OPENBIT_TOR_BIN.`,
+    );
+  }
+  const url = `${baseUrl.replace(/\/+$/, "")}/${target.filename}`;
+  onStatus(`Downloading Tor ${TOR_EXPERT_BUNDLE_VERSION} (${key})…`);
+
+  const res = await fetchImpl(url);
+  if (!res.ok) {
+    throw new Error(`Tor download failed (HTTP ${res.status})`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  const actualSha = crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
+  if (actualSha !== target.sha256.toLowerCase()) {
+    throw new Error(
+      `Tor archive SHA-256 mismatch (expected ${target.sha256}, got ${actualSha}) — aborted for safety`,
+    );
+  }
+
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  const runtimeDir = getManagedTorRuntimeDir(configDir);
+  const stagingDir = path.join(configDir, `tor-runtime.tmp-${process.pid}`);
+  try {
+    if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+    extractTarGzSafely(buf, stagingDir);
+    const binPath = path.join(stagingDir, target.binRel);
+    if (!fs.existsSync(binPath)) {
+      throw new Error(`Extracted Tor bundle is missing expected binary (${target.binRel})`);
+    }
+    if (platform !== "win32") {
+      fs.chmodSync(binPath, 0o755);
+    }
+    fs.writeFileSync(
+      path.join(stagingDir, ".version.json"),
+      JSON.stringify(
+        { version: TOR_EXPERT_BUNDLE_VERSION, sha256: actualSha, target: key },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+    if (fs.existsSync(runtimeDir)) {
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
+    }
+    fs.renameSync(stagingDir, runtimeDir);
+    return path.join(runtimeDir, target.binRel);
+  } catch (err) {
+    try {
+      if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+export function findLocalTorBinary({ configDir = getOpenBitConfigDir() } = {}) {
   const override = process.env.OPENBIT_TOR_BIN?.trim();
   if (override && fs.existsSync(override)) return override;
+
+  const managedKey = `${process.platform}:${process.arch}`;
+  const managedRel =
+    TOR_EXPERT_BUNDLE_TARGETS[managedKey]?.binRel ??
+    path.join("tor", process.platform === "win32" ? "tor.exe" : "tor");
+  const managedBin = path.join(getManagedTorRuntimeDir(configDir), managedRel);
+  if (fs.existsSync(managedBin)) return managedBin;
 
   const cmd = process.platform === "win32" ? "where.exe" : "which";
   const binName = process.platform === "win32" ? "tor.exe" : "tor";
@@ -448,6 +680,15 @@ export function findLocalTorBinary() {
     for (const c of candidates) {
       if (c && fs.existsSync(c)) return c;
     }
+  } else if (process.platform === "darwin") {
+    const macCandidates = [
+      "/Applications/Tor Browser.app/Contents/MacOS/Tor/tor",
+      "/opt/homebrew/bin/tor",
+      "/usr/local/bin/tor",
+    ];
+    for (const c of macCandidates) {
+      if (fs.existsSync(c)) return c;
+    }
   }
   return null;
 }
@@ -464,17 +705,44 @@ async function allocateLoopbackPort() {
   });
 }
 
-export async function tryStartLocalTor({ timeoutMs = 12_000 } = {}) {
-  const torBin = findLocalTorBinary();
+export async function tryStartLocalTor({
+  configDir = getOpenBitConfigDir(),
+  timeoutMs = 45_000,
+  onProgress = null,
+} = {}) {
+  const torBin = findLocalTorBinary({ configDir });
   if (!torBin) return null;
 
   const port = await allocateLoopbackPort();
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-tor-"));
-  const child = spawn(
-    torBin,
-    ["--SocksPort", `127.0.0.1:${port}`, "--DataDirectory", dataDir, "--Log", "notice stdout"],
-    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-  );
+  const dataDir = getManagedTorDataDir(configDir);
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(dataDir, 0o700);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const args = [
+    "--SocksPort",
+    `127.0.0.1:${port}`,
+    "--DataDirectory",
+    dataDir,
+    "--Log",
+    "notice stdout",
+  ];
+  const runtimeDir = getManagedTorRuntimeDir(configDir);
+  const geoip = path.join(runtimeDir, "data", "geoip");
+  const geoip6 = path.join(runtimeDir, "data", "geoip6");
+  if (fs.existsSync(geoip)) args.push("--GeoIPFile", geoip);
+  if (fs.existsSync(geoip6)) args.push("--GeoIPv6File", geoip6);
+
+  const child = spawn(torBin, args, {
+    cwd: path.dirname(torBin),
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
 
   const stop = () => {
     try {
@@ -482,13 +750,9 @@ export async function tryStartLocalTor({ timeoutMs = 12_000 } = {}) {
     } catch {
       /* ignore */
     }
-    try {
-      fs.rmSync(dataDir, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
   };
 
+  let lastPct = -1;
   const ready = await new Promise((resolve) => {
     let settled = false;
     let out = "";
@@ -503,6 +767,14 @@ export async function tryStartLocalTor({ timeoutMs = 12_000 } = {}) {
     child.once("exit", () => finish(false));
     child.stdout?.on("data", (d) => {
       out += d.toString("utf8");
+      const matches = out.matchAll(/Bootstrapped (\d+)%/g);
+      for (const m of matches) {
+        const pct = Number(m[1]);
+        if (Number.isFinite(pct) && pct > lastPct) {
+          lastPct = pct;
+          onProgress?.(pct);
+        }
+      }
       if (out.includes("Bootstrapped 100%")) {
         void probeSocks5Port("127.0.0.1", port, 600).then((ok) => finish(ok));
       }
@@ -518,8 +790,9 @@ export async function tryStartLocalTor({ timeoutMs = 12_000 } = {}) {
 }
 
 /**
- * Resolve Tor SOCKS5h proxy configuration with fail-closed semantics for `--tor`,
- * `--proxy`, or `.onion` endpoints, and smooth auto-detect + direct fallback otherwise.
+ * Resolve Tor SOCKS5h proxy configuration.
+ * Tor is ON by default (fail-closed) unless `allowDirect` (`--direct` / Kill Switch off)
+ * or a loopback relay is used.
  */
 export async function resolveTorTransport({
   relayUrl = "",
@@ -527,12 +800,16 @@ export async function resolveTorTransport({
   explicitTor = false,
   allowDirect = false,
   autoStartTor = true,
-  requirePrompt = false,
+  requirePrompt = true,
   isTTY = Boolean(process.stdin.isTTY),
+  promptInstall = null,
   promptDirect = null,
   onStatus = () => {},
+  onProgress = null,
   detectProxy = detectTorProxy,
   probePort = probeSocks5Port,
+  hasBinary = () => Boolean(findLocalTorBinary()),
+  installTor = installManagedTorBinary,
   startTor = tryStartLocalTor,
 } = {}) {
   const cleanProxy = String(proxyUrl ?? "").trim();
@@ -550,11 +827,19 @@ export async function resolveTorTransport({
   }
 
   const requiresTor = explicitTor || isOnionEndpoint(cleanRelay);
-  if (!requiresTor && (allowDirect || isLoopbackEndpoint(cleanRelay))) {
+  if (!requiresTor && isLoopbackEndpoint(cleanRelay)) {
     if (cleanRelay) {
       validateRelayEndpointUrl(cleanRelay, { hasProxy: false });
     }
-    return { proxyUrl: "", managedTor: null, directFallback: !isLoopbackEndpoint(cleanRelay) };
+    return { proxyUrl: "", managedTor: null, directFallback: false };
+  }
+
+  if (!requiresTor && allowDirect) {
+    onStatus("WARNING: Tor is OFF (Direct mode — your IP is visible to the relay/Mempool).");
+    if (cleanRelay) {
+      validateRelayEndpointUrl(cleanRelay, { hasProxy: false });
+    }
+    return { proxyUrl: "", managedTor: null, directFallback: true };
   }
 
   const detected = await detectProxy();
@@ -564,30 +849,52 @@ export async function resolveTorTransport({
   }
 
   if (autoStartTor) {
-    const started = await startTor();
-    if (started) {
-      onStatus(`Tor privacy started (${started.proxyUrl})`);
-      return { proxyUrl: started.proxyUrl, managedTor: started, directFallback: false };
+    if (hasBinary()) {
+      const started = await startTor({ onProgress });
+      if (started) {
+        onStatus(`Tor privacy started (${started.proxyUrl})`);
+        return { proxyUrl: started.proxyUrl, managedTor: started, directFallback: false };
+      }
+    } else if (typeof installTor === "function") {
+      const canInstall =
+        isTTY && typeof promptInstall === "function" ? await promptInstall() : false;
+      if (canInstall) {
+        try {
+          await installTor({ onStatus });
+          const started = await startTor({ onProgress });
+          if (started) {
+            onStatus(`Tor privacy started (${started.proxyUrl})`);
+            return { proxyUrl: started.proxyUrl, managedTor: started, directFallback: false };
+          }
+        } catch (err) {
+          onStatus(
+            `WARNING: Tor setup failed (${err instanceof Error ? err.message : String(err)})`,
+          );
+        }
+      }
     }
   }
 
   if (requiresTor) {
     throw new Error(
       explicitTor
-        ? "Tor (--tor) requested, but Tor is not running on 127.0.0.1:9050 or 9150. Aborting fail-closed."
-        : "This .onion address requires Tor running on 127.0.0.1:9050 or 9150. Aborting fail-closed.",
+        ? "Tor (--tor) requested, but Tor is not running or could not start. Aborting fail-closed."
+        : "This .onion address requires Tor, which is not running or could not start. Aborting fail-closed.",
     );
   }
 
-  onStatus("WARNING: Tor not detected — using direct connection (start Tor to hide your IP).");
   if (requirePrompt && isTTY && typeof promptDirect === "function") {
     const ok = await promptDirect();
-    if (!ok) {
-      throw new Error("Aborted: Tor is not running and direct fallback was declined.");
+    if (ok) {
+      onStatus("WARNING: Tor is OFF — using direct connection (your IP is visible).");
+      if (cleanRelay) {
+        validateRelayEndpointUrl(cleanRelay, { hasProxy: false });
+      }
+      return { proxyUrl: "", managedTor: null, directFallback: true };
     }
   }
-  if (cleanRelay) {
-    validateRelayEndpointUrl(cleanRelay, { hasProxy: false });
-  }
-  return { proxyUrl: "", managedTor: null, directFallback: true };
+
+  throw new Error(
+    "Tor privacy is enabled by default, but Tor is not installed or could not start. Aborting fail-closed (pass --direct to connect without Tor).",
+  );
 }
