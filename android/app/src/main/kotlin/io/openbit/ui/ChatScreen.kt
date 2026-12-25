@@ -95,6 +95,7 @@ import io.openbit.btc.BtcEngine
 import io.openbit.btc.HIGH_VALUE_THRESHOLD_SATS
 import io.openbit.btc.LightningResult
 import io.openbit.btc.SettlementState
+import io.openbit.net.TorBridgeMode
 import io.openbit.net.TorMode
 import io.openbit.net.TorState
 import io.openbit.net.TransportBackend
@@ -128,6 +129,16 @@ fun ChatScreen(
   onVerifyChain: () -> Unit,
   onVerifyPeer: (String) -> Unit = {},
   onSetTorMode: (TorMode) -> Unit = {},
+  onToggleBleMesh: (Boolean) -> Unit = {},
+  onSaveBridgeAndBitcoin: (
+    torBridgeMode: TorBridgeMode,
+    torBridgeLines: List<String>,
+    torPtPath: String,
+    esploraMirrors: List<String>,
+    electrumUrl: String,
+    btcRpcUrl: String,
+  ) -> Unit = { _, _, _, _, _, _ -> },
+  onToggleOnionRendezvous: (Boolean) -> Unit = {},
   onNewPrivateRoom: () -> Unit = {},
   onJoinRoom: (roomInput: String, pin: String, nick: String) -> Unit = { _, _, _ -> },
   onSaveTransport: (
@@ -614,7 +625,7 @@ fun ChatScreen(
       title = { Text("Verify TxID · Block #$targetHeight", color = OpenBitColors.Amber, fontWeight = FontWeight.Bold) },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text("Checks mempool.space for exact bc1 output & confirmations.", color = OpenBitColors.TextMuted, fontSize = 12.sp)
+          Text("Checks multi-source Esplora mirrors / Electrum / Core RPC for exact bc1 output & confirmations.", color = OpenBitColors.TextMuted, fontSize = 12.sp)
           OutlinedTextField(
             value = txInput,
             onValueChange = { txInput = it },
@@ -736,6 +747,8 @@ fun ChatScreen(
       onNewPrivateRoom = onNewPrivateRoom,
       onJoinRoom = onJoinRoom,
       onSetTorMode = onSetTorMode,
+      onToggleBleMesh = onToggleBleMesh,
+      onToggleOnionRendezvous = onToggleOnionRendezvous,
     )
   }
 
@@ -745,6 +758,8 @@ fun ChatScreen(
       initialTab = 0,
       onDismiss = { showAboutSettings = false },
       onSaveTransport = onSaveTransport,
+      onToggleBleMesh = onToggleBleMesh,
+      onSaveBridgeAndBitcoin = onSaveBridgeAndBitcoin,
       onSetChatStyle = onSetChatStyle,
       onSetDefaultTtl = onSetDefaultTtl,
       onSetAutoRekeyEvery = onSetAutoRekeyEvery,

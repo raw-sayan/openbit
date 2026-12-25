@@ -15,11 +15,18 @@ import io.openbit.btc.WalletVault
 import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.IdentityKeys
 import io.openbit.crypto.RoomBundle
+import io.openbit.net.BleAssembledBlock
+import io.openbit.net.BleMeshStatus
+import io.openbit.net.BleMeshTransport
 import io.openbit.net.EmbeddedTorManager
 import io.openbit.net.NostrMeshProtocol
 import io.openbit.net.NostrWrappedBlock
+import io.openbit.net.OnionRendezvousServer
+import io.openbit.net.OnionRendezvousState
 import io.openbit.net.RawBlock
 import io.openbit.net.RoomInfo
+import io.openbit.net.TorBridgeConfig
+import io.openbit.net.TorBridgeMode
 import io.openbit.net.TorMode
 import io.openbit.net.TorRuntime
 import io.openbit.net.TorState
@@ -43,6 +50,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -78,10 +87,19 @@ data class TransportSettings(
   val backend: TransportBackend = TransportBackend.NOSTR_MESH,
   val nostrRelays: List<String> = NostrMeshProtocol.DEFAULT_NOSTR_RELAYS,
   val chatStyle: ChatStyle = ChatStyle.BUBBLES,
+  val bleMeshEnabled: Boolean = false,
+  val torBridgeMode: TorBridgeMode = TorBridgeMode.OFF,
+  val torBridgeLines: List<String> = emptyList(),
+  val torPtPath: String = "",
+  val esploraMirrors: List<String> = TransportClient.DEFAULT_ESPLORA_MIRRORS,
+  val electrumUrl: String = "",
+  val btcRpcUrl: String = "",
 ) {
   val torEnabled: Boolean get() = torMode != TorMode.DIRECT
   val effectiveBackend: TransportBackend
     get() = if (relayUrl.trim().isNotEmpty()) TransportBackend.RELAY else backend
+  val torBridgeConfig: TorBridgeConfig
+    get() = TorBridgeConfig(torBridgeMode, torBridgeLines, torPtPath)
 }
 
 data class VaultSession(
@@ -148,6 +166,9 @@ data class MainUiState(
   val paySheetInitialTab: String? = null,
   val defaultTtlSeconds: Int? = 300,
   val autoRekeyEvery: Int = 20,
+  val bleStatus: BleMeshStatus = BleMeshStatus.Disabled,
+  val blePermissionPromptNonce: Int = 0,
+  val onionRendezvousState: OnionRendezvousState = OnionRendezvousState.Idle,
 )
 
 class MainViewModel internal constructor(
@@ -184,6 +205,18 @@ class MainViewModel internal constructor(
       ?: NostrMeshProtocol.DEFAULT_NOSTR_RELAYS
     val savedBackend = TransportBackend.fromPref(prefs.getString("backend", null))
     val savedChatStyle = ChatStyle.fromPref(prefs.getString("chatStyle", null))
+    val savedBridgeMode = TorBridgeMode.fromPref(prefs.getString("torBridgeMode", null))
+    val savedBridgeLines = prefs.getString("torBridgeLines", "")
+      .orEmpty()
+      .split("\n")
+      .map { it.trim() }
+      .filter { it.isNotEmpty() }
+    val savedEsplora = prefs.getString("esploraMirrors", null)
+      ?.split("\n")
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() }
+      ?.takeIf { it.isNotEmpty() }
+      ?: TransportClient.DEFAULT_ESPLORA_MIRRORS
     return TransportSettings(
       relayUrl = savedRelay,
       torMode = resolvedMode,
@@ -194,6 +227,13 @@ class MainViewModel internal constructor(
       backend = savedBackend,
       nostrRelays = parsedRelays,
       chatStyle = savedChatStyle,
+      bleMeshEnabled = prefs.getBoolean("bleMeshEnabled", false),
+      torBridgeMode = savedBridgeMode,
+      torBridgeLines = savedBridgeLines,
+      torPtPath = prefs.getString("torPtPath", "").orEmpty(),
+      esploraMirrors = savedEsplora,
+      electrumUrl = prefs.getString("electrumUrl", "").orEmpty(),
+      btcRpcUrl = prefs.getString("btcRpcUrl", "").orEmpty(),
     )
   }
 
@@ -231,6 +271,11 @@ class MainViewModel internal constructor(
   private var backgroundedAtMs: Long? = null
   private var pollJob: Job? = null
   private var ttlJob: Job? = null
+  private val syncMutex = Mutex()
+  private var onionRendezvousServer: OnionRendezvousServer? = null
+  private val bleMeshTransport = BleMeshTransport(application) { assembled ->
+    handleBleAssembledBlock(assembled)
+  }
 
   companion object {
     private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack", "dag_sync")
@@ -244,7 +289,21 @@ class MainViewModel internal constructor(
         _uiState.update { it.copy(torState = st) }
       }
     }
-    if (_uiState.value.transportSettings.torMode == TorMode.BUILTIN) {
+    viewModelScope.launch {
+      torRuntime.onionState.collect { st ->
+        _uiState.update { it.copy(onionRendezvousState = st) }
+      }
+    }
+    viewModelScope.launch {
+      bleMeshTransport.status.collect { st ->
+        _uiState.update { it.copy(bleStatus = st) }
+      }
+    }
+    val initialSettings = _uiState.value.transportSettings
+    if (initialSettings.torMode == TorMode.BUILTIN) {
+      if (initialSettings.torBridgeMode != TorBridgeMode.OFF) {
+        torRuntime.configureBridges(initialSettings.torBridgeConfig)
+      }
       torRuntime.start()
     }
   }
@@ -380,7 +439,198 @@ class MainViewModel internal constructor(
     }
   }
 
+  private fun buildTransportClient(settings: TransportSettings, activeProxy: String): TransportClient =
+    TransportClient(
+      relayUrl = settings.relayUrl,
+      proxyUrl = activeProxy,
+      backend = settings.effectiveBackend,
+      nostrRelays = settings.nostrRelays,
+      allowDirect = settings.torMode == TorMode.DIRECT,
+      esploraMirrors = settings.esploraMirrors,
+      electrumUrl = settings.electrumUrl,
+      btcRpcUrl = settings.btcRpcUrl,
+    )
+
+  private fun maybeStartBleMeshForActiveSession() {
+    val active = session ?: return
+    if (!_uiState.value.transportSettings.bleMeshEnabled) {
+      bleMeshTransport.stop()
+      return
+    }
+    if (!BleMeshTransport.hasPermissions(getApplication())) {
+      _uiState.update { it.copy(bleStatus = BleMeshStatus.PermissionRequired) }
+      return
+    }
+    bleMeshTransport.start(active.bundle.tagKeyBytes)
+  }
+
+  fun setBleMeshEnabled(enabled: Boolean) {
+    prefs.edit().putBoolean("bleMeshEnabled", enabled).apply()
+    _uiState.update { st ->
+      st.copy(transportSettings = st.transportSettings.copy(bleMeshEnabled = enabled))
+    }
+    if (!enabled) {
+      bleMeshTransport.stop()
+      return
+    }
+    if (!BleMeshTransport.hasPermissions(getApplication())) {
+      _uiState.update { st ->
+        st.copy(
+          bleStatus = BleMeshStatus.PermissionRequired,
+          blePermissionPromptNonce = st.blePermissionPromptNonce + 1,
+        )
+      }
+      return
+    }
+    maybeStartBleMeshForActiveSession()
+    _uiState.update {
+      it.copy(notice = NoticeBanner("✓ Offline Bluetooth Mesh enabled"))
+    }
+  }
+
+  fun onBlePermissionsResult(granted: Boolean) {
+    if (!granted) {
+      prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+      bleMeshTransport.stop()
+      _uiState.update { st ->
+        st.copy(
+          transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+          bleStatus = BleMeshStatus.Disabled,
+          notice = NoticeBanner("Bluetooth permission denied — Offline BLE Mesh kept off", true),
+        )
+      }
+      return
+    }
+    if (_uiState.value.transportSettings.bleMeshEnabled) {
+      maybeStartBleMeshForActiveSession()
+      _uiState.update {
+        it.copy(notice = NoticeBanner("✓ Offline Bluetooth Mesh active (max 5 hops)"))
+      }
+    }
+  }
+
+  fun saveBridgeAndBitcoinSettings(
+    torBridgeMode: TorBridgeMode,
+    torBridgeLines: List<String>,
+    torPtPath: String,
+    esploraMirrors: List<String>,
+    electrumUrl: String,
+    btcRpcUrl: String,
+  ) {
+    val cur = _uiState.value.transportSettings
+    val hasProxy = cur.torMode != TorMode.DIRECT
+    val cleanLines = try {
+      torBridgeLines.map { io.openbit.net.TorBridgeProtocol.validateBridgeLine(it) }.filter { it.isNotEmpty() }
+    } catch (e: Exception) {
+      _uiState.update { it.copy(notice = NoticeBanner(e.message ?: "Invalid Tor bridge line", true)) }
+      return
+    }
+    val cleanPtPath = try {
+      io.openbit.net.TorBridgeProtocol.validatePtPath(torPtPath)
+    } catch (e: Exception) {
+      _uiState.update { it.copy(notice = NoticeBanner(e.message ?: "Invalid PT binary path", true)) }
+      return
+    }
+    val bridgeConfig = TorBridgeConfig(torBridgeMode, cleanLines, cleanPtPath)
+    try {
+      io.openbit.net.TorBridgeProtocol.buildTorrcContent(
+        bridgeConfig,
+        requirePtBinary = cur.torMode == TorMode.BUILTIN,
+      )
+    } catch (e: Exception) {
+      _uiState.update { it.copy(notice = NoticeBanner(e.message ?: "Invalid Tor bridge setup", true)) }
+      return
+    }
+    val cleanEsplora = try {
+      val list = esploraMirrors.map { it.trim() }.filter { it.isNotEmpty() }
+        .ifEmpty { TransportClient.DEFAULT_ESPLORA_MIRRORS }
+      list.forEach {
+        if (!it.lowercase(Locale.US).contains(".onion") || hasProxy) {
+          TransportClient.validateEsploraUrl(it, hasProxy)
+        }
+      }
+      list
+    } catch (e: Exception) {
+      _uiState.update { it.copy(notice = NoticeBanner(e.message ?: "Invalid Esplora mirror URL", true)) }
+      return
+    }
+    val cleanElectrum = try {
+      electrumUrl.trim().also { if (it.isNotEmpty()) TransportClient.parseElectrumUrl(it) }
+    } catch (e: Exception) {
+      _uiState.update { it.copy(notice = NoticeBanner(e.message ?: "Invalid Electrum URL", true)) }
+      return
+    }
+    val cleanRpc = try {
+      btcRpcUrl.trim().also {
+        if (it.isNotEmpty()) TransportClient.validateRelayUrl(it, hasProxy)
+      }
+    } catch (e: Exception) {
+      _uiState.update { it.copy(notice = NoticeBanner(e.message ?: "Invalid Bitcoin Core RPC URL", true)) }
+      return
+    }
+
+    prefs.edit()
+      .putString("torBridgeMode", torBridgeMode.prefValue)
+      .putString("torBridgeLines", cleanLines.joinToString("\n"))
+      .putString("torPtPath", cleanPtPath)
+      .putString("esploraMirrors", cleanEsplora.joinToString("\n"))
+      .putString("electrumUrl", cleanElectrum)
+      .putString("btcRpcUrl", cleanRpc)
+      .apply()
+
+    val nextSettings = cur.copy(
+      torBridgeMode = torBridgeMode,
+      torBridgeLines = cleanLines,
+      torPtPath = cleanPtPath,
+      esploraMirrors = cleanEsplora,
+      electrumUrl = cleanElectrum,
+      btcRpcUrl = cleanRpc,
+    )
+    _uiState.update { it.copy(transportSettings = nextSettings) }
+    if (nextSettings.torMode == TorMode.BUILTIN) {
+      torRuntime.configureBridges(bridgeConfig)
+    }
+    if (session != null) {
+      applyTorModeToActiveSession(nextSettings)
+    } else {
+      _uiState.update { it.copy(notice = NoticeBanner("Tor bridge & Bitcoin verification settings saved")) }
+    }
+  }
+
+  fun toggleOnionRendezvous(enable: Boolean) {
+    viewModelScope.launch {
+      if (!enable) {
+        torRuntime.stopOnionRendezvous()
+        onionRendezvousServer?.stop()
+        onionRendezvousServer = null
+        _uiState.update { it.copy(notice = NoticeBanner("Tor v3 .onion rendezvous stopped")) }
+        return@launch
+      }
+      if (_uiState.value.transportSettings.torMode != TorMode.BUILTIN) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Switch Tor mode to Built-in Tor to host a v3 .onion rendezvous", true))
+        }
+        return@launch
+      }
+      val srv = onionRendezvousServer ?: OnionRendezvousServer().also { onionRendezvousServer = it }
+      val localPort = withContext(Dispatchers.IO) { srv.start() }
+      val state = torRuntime.startOnionRendezvous(localPort, 8787)
+      when (state) {
+        is OnionRendezvousState.Active -> _uiState.update {
+          it.copy(notice = NoticeBanner("✓ Tor v3 .onion rendezvous active: ${state.onionUrl}"))
+        }
+        is OnionRendezvousState.Error -> _uiState.update {
+          it.copy(notice = NoticeBanner("Onion rendezvous failed: ${state.message}", true))
+        }
+        else -> Unit
+      }
+    }
+  }
+
   fun nukeAll() {
+    bleMeshTransport.stop()
+    onionRendezvousServer?.stop()
+    onionRendezvousServer = null
     try {
       WalletVault.clear(getApplication())
     } catch (_: Exception) {
@@ -440,6 +690,9 @@ class MainViewModel internal constructor(
     )
     _uiState.update { it.copy(transportSettings = nextSettings) }
     if (torMode == TorMode.BUILTIN) {
+      if (nextSettings.torBridgeMode != TorBridgeMode.OFF) {
+        torRuntime.configureBridges(nextSettings.torBridgeConfig)
+      }
       torRuntime.start()
     } else {
       torRuntime.stop()
@@ -487,13 +740,7 @@ class MainViewModel internal constructor(
         val activeProxy = resolveActiveProxy(settings) { msg ->
           _uiState.update { it.copy(notice = NoticeBanner(msg)) }
         }
-        val newTransport = TransportClient(
-          relayUrl = settings.relayUrl,
-          proxyUrl = activeProxy,
-          backend = settings.effectiveBackend,
-          nostrRelays = settings.nostrRelays,
-          allowDirect = settings.torMode == TorMode.DIRECT,
-        )
+        val newTransport = buildTransportClient(settings, activeProxy)
         val cur = session ?: run {
           newTransport.close()
           return@launch
@@ -716,13 +963,7 @@ class MainViewModel internal constructor(
         val activeProxy = resolveActiveProxy(settings) { statusMsg ->
           _uiState.update { it.copy(dialStatus = statusMsg) }
         }
-        client = TransportClient(
-          relayUrl = settings.relayUrl,
-          proxyUrl = activeProxy,
-          backend = settings.effectiveBackend,
-          nostrRelays = settings.nostrRelays,
-          allowDirect = settings.torMode == TorMode.DIRECT,
-        )
+        client = buildTransportClient(settings, activeProxy)
 
         if (client.isNostrMesh) {
           val isHighEntropy = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE).matches(phrase.trim()) ||
@@ -923,6 +1164,7 @@ class MainViewModel internal constructor(
     }
 
     startLoops()
+    maybeStartBleMeshForActiveSession()
     viewModelScope.launch {
       val price = client.fetchBtcPriceUsd()
       if (price != null) {
@@ -977,13 +1219,7 @@ class MainViewModel internal constructor(
     viewModelScope.launch {
       val client = try {
         val activeProxy = resolveActiveProxy(settings)
-        TransportClient(
-          relayUrl = settings.relayUrl,
-          proxyUrl = activeProxy,
-          backend = settings.effectiveBackend,
-          nostrRelays = settings.nostrRelays,
-          allowDirect = settings.torMode == TorMode.DIRECT,
-        )
+        buildTransportClient(settings, activeProxy)
       } catch (e: Exception) {
         _uiState.update {
           it.copy(gatePrompt = prompt.copy(submitting = false, error = e.message ?: "Invalid transport"))
@@ -1180,6 +1416,7 @@ class MainViewModel internal constructor(
       }
 
       startLoops()
+      maybeStartBleMeshForActiveSession()
       viewModelScope.launch {
         val price = client.fetchBtcPriceUsd()
         if (price != null) {
@@ -1227,41 +1464,317 @@ class MainViewModel internal constructor(
     ttlJob = viewModelScope.launch {
       while (isActive && session != null) {
         delay(1000L)
-        val s = session ?: break
-        val now = System.currentTimeMillis()
-        val hasActiveDrop = decodedHistory.any { b ->
-          val ttl = b.ttl ?: 0
-          ttl > 0 && !b.burnedLocally
-        }
-        if (hasActiveDrop) {
-          dagLedger.purgeExpired(now)
-          val folded = ChainEngine.foldBlocks(
-            decodedHistory,
-            s.identity.pubFp,
-            s.alias,
-            now,
-            localVerifications,
-            showInvalid = _uiState.value.transportSettings.showInvalid,
-            verifiedPeers = verifiedPeers,
-          )
-          for (i in decodedHistory.indices) {
-            if (decodedHistory[i].height in folded.burnedHeights && !decodedHistory[i].burnedLocally) {
-              decodedHistory[i] = decodedHistory[i].copy(text = "", meta = null, burnedLocally = true)
-            }
+        syncMutex.withLock {
+          val s = session ?: return@withLock
+          val now = System.currentTimeMillis()
+          val hasActiveDrop = decodedHistory.any { b ->
+            val ttl = b.ttl ?: 0
+            ttl > 0 && !b.burnedLocally
           }
-          _uiState.update { it.copy(folded = folded) }
+          if (hasActiveDrop) {
+            dagLedger.purgeExpired(now)
+            val folded = ChainEngine.foldBlocks(
+              decodedHistory,
+              s.identity.pubFp,
+              s.alias,
+              now,
+              localVerifications,
+              showInvalid = _uiState.value.transportSettings.showInvalid,
+              verifiedPeers = verifiedPeers,
+            )
+            for (i in decodedHistory.indices) {
+              if (decodedHistory[i].height in folded.burnedHeights && !decodedHistory[i].burnedLocally) {
+                decodedHistory[i] = decodedHistory[i].copy(text = "", meta = null, burnedLocally = true)
+              }
+            }
+            _uiState.update { it.copy(folded = folded) }
+          }
         }
       }
     }
   }
 
+  private fun handleBleAssembledBlock(assembled: BleAssembledBlock) {
+    viewModelScope.launch {
+      val openedItem = syncMutex.withLock {
+        val active = session ?: return@launch
+        val nowMs = System.currentTimeMillis()
+        if (assembled.expiresAtMs != null && nowMs >= assembled.expiresAtMs) return@launch
+        if (seenIds.contains(assembled.innerHash)) return@launch
+
+        val wrapped = NostrWrappedBlock(
+          innerHash = assembled.innerHash,
+          ciphertext = assembled.ciphertext,
+          iv = assembled.iv,
+          createdAtSec = nowMs / 1000L,
+          eventId = assembled.innerHash,
+          outerPubkey = "",
+        )
+        processNostrWrappedBlocks(listOf(wrapped), fromBle = true).firstOrNull()?.let { active to it }
+      } ?: return@launch
+
+      val (active, item) = openedItem
+      if (active.transport.isNostrMesh) {
+        val mesh = active.transport.nostrMesh
+        var bridged = false
+        if (mesh != null) {
+          try {
+            mesh.publishSealedBlock(item.ciphertext, item.iv, active.bundle.tagKeyBytes)
+            bridged = true
+          } catch (_: Exception) {
+          }
+        }
+        if (!bridged) {
+          bleMeshTransport.queuePendingBridge(item.ciphertext, item.iv, assembled.expiresAtMs)
+        }
+      }
+    }
+  }
+
+  private suspend fun processNostrWrappedBlocks(
+    blocks: List<NostrWrappedBlock>,
+    fromBle: Boolean = false,
+  ): List<NostrWrappedBlock> {
+    val active = session ?: return emptyList()
+    val nowMs = System.currentTimeMillis()
+    val curEpoch = active.bundle.epoch
+    val pending = blocks.filter {
+      !seenIds.contains(it.innerHash) && failedDecryptEpoch[it.innerHash] != curEpoch
+    }
+    if (pending.isEmpty()) return emptyList()
+
+    val validOpenedForBridge = ArrayList<NostrWrappedBlock>()
+    var remaining = pending
+    for (pass in 0 until 4) {
+      if (remaining.isEmpty()) break
+      val curSession = session ?: return validOpenedForBridge
+      val openedEntries = ArrayList<Pair<DagNode, RawBlock>>()
+      val stillLocked = ArrayList<NostrWrappedBlock>()
+      val currentAad = CryptoEngine.epochAad(curSession.bundle)
+
+      withContext(Dispatchers.Default) {
+        for (b in remaining) {
+          var plain = CryptoEngine.openRaw(curSession.bundle.aesKeyBytes, b.ciphertext, b.iv, currentAad)
+          if (plain == null && priorEpochKeys.isNotEmpty()) {
+            for (entry in priorEpochKeys.values) {
+              plain = CryptoEngine.openRaw(entry.aesKeyBytes, b.ciphertext, b.iv, entry.aad)
+              if (plain != null) break
+            }
+          }
+          if (plain != null) {
+            val parsed = try {
+              json.parseToJsonElement(plain) as? JsonObject
+            } catch (_: Exception) {
+              null
+            }
+            val tsPrim = parsed?.get("ts") as? JsonPrimitive
+            val innerTs = tsPrim?.takeIf { !it.isString }?.longOrNull ?: (b.createdAtSec * 1000L)
+            val vPrim = parsed?.get("v") as? JsonPrimitive
+            val vNum = vPrim?.takeIf { !it.isString }?.intOrNull ?: 3
+            val computedId = if (vNum == 4 && parsed != null) {
+              try {
+                CryptoEngine.computeBlockIdV4(parsed)
+              } catch (_: Exception) {
+                b.innerHash
+              }
+            } else {
+              b.innerHash
+            }
+            val parents = (parsed?.get("parentHashes") as? JsonArray)
+              ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+              .orEmpty()
+            val powStr = (parsed?.get("clientPow") as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val rawRow = RawBlock(
+              id = b.innerHash,
+              height = 0L,
+              alias = (parsed?.get("alias") as? JsonPrimitive)?.contentOrNull ?: "anon",
+              kind = (parsed?.get("kind") as? JsonPrimitive)?.contentOrNull ?: "msg",
+              ciphertext = b.ciphertext,
+              iv = b.iv,
+              prevHash = "",
+              hash = b.innerHash,
+              nonce = 0L,
+              createdAt = java.time.Instant.ofEpochMilli(innerTs).toString(),
+              hashVersion = 1,
+              shredded = false,
+            )
+            val dagNode = DagNode(
+              blockId = computedId,
+              parentHashes = parents,
+              ts = innerTs,
+              clientPow = powStr,
+            )
+            openedEntries.add(dagNode to rawRow)
+          } else {
+            stillLocked.add(b)
+          }
+        }
+      }
+
+      if (openedEntries.isEmpty()) break
+      openedEntries.forEach { failedDecryptEpoch.remove(it.second.id) }
+      val byId = openedEntries.associate { it.first.blockId.lowercase(Locale.US) to it.second }
+      val sortedNodes = DagLedger.sortDagNodes(
+        openedEntries.map { it.first },
+        dagLedger.burnedHashes.keys,
+      )
+      val sortedRows = sortedNodes.ordered.mapNotNull { node ->
+        val r = byId[node.blockId] ?: return@mapNotNull null
+        val assigned = nostrAssignedHeights.getOrPut(r.id) { ++nostrHeightCounter }
+        r.copy(height = assigned)
+      }
+
+      val decoded = withContext(Dispatchers.Default) {
+        ChainEngine.decodeRawBlocksWithRatchet(
+          rows = sortedRows,
+          bundle = curSession.bundle,
+          myPubFp = curSession.identity.pubFp,
+          myAlias = curSession.alias,
+          graceKey = graceKey,
+          nowMs = System.currentTimeMillis(),
+          priorEpochKeys = priorEpochKeys,
+          seenSenderSeq = seenSenderSeq,
+          allowLegacyV2 = _uiState.value.transportSettings.allowLegacyV2,
+          myIdentity = curSession.identity,
+          burnedHashes = dagLedger.burnedHashes,
+        )
+      }
+      if (session == null) return validOpenedForBridge
+      val rawMap = sortedRows.associateBy { it.id }
+      val decodedIds = decoded.blocks.mapTo(HashSet()) { it.id }
+      for (r in sortedRows) {
+        if (r.id !in decodedIds) {
+          seenIds.add(r.id)
+        }
+      }
+      val selfFpLower = curSession.identity.pubFp.lowercase(Locale.US)
+      val mesh = curSession.transport.nostrMesh
+      for (b in decoded.blocks) {
+        if (!b.sigValid) forgedSigCount += 1
+        seenIds.add(b.id)
+        lastHeight = maxOf(lastHeight, b.height)
+        decodedHistory.add(b)
+        val rawRow = rawMap[b.id]
+        val dagId = b.blockId
+        if (b.sigValid && !b.replayAttack && dagId != null) {
+          dagLedger.addBlock(
+            DagNode(
+              blockId = dagId,
+              parentHashes = b.parentHashes,
+              ts = ChainEngine.parseIsoMillis(b.createdAt) ?: nowMs,
+              clientPow = b.clientPow.orEmpty(),
+              expiresAtMs = b.expiresAtMs,
+              sigValid = true,
+              replayAttack = false,
+            ),
+            nowMs = nowMs,
+            ciphertext = rawRow?.ciphertext,
+            iv = rawRow?.iv,
+          )
+          if (rawRow != null) {
+            val isNotExpired = b.expiresAtMs == null || nowMs < b.expiresAtMs
+            if (isNotExpired) {
+              if (!fromBle) {
+                bleMeshTransport.markKnownFromInternet(rawRow.ciphertext, rawRow.iv)
+                if (_uiState.value.transportSettings.bleMeshEnabled) {
+                  bleMeshTransport.broadcastSealedBlock(rawRow.ciphertext, rawRow.iv, b.expiresAtMs)
+                }
+              } else {
+                validOpenedForBridge.add(
+                  NostrWrappedBlock(
+                    innerHash = b.id,
+                    ciphertext = rawRow.ciphertext,
+                    iv = rawRow.iv,
+                    createdAtSec = nowMs / 1000L,
+                    eventId = b.id,
+                    outerPubkey = "",
+                  ),
+                )
+              }
+            }
+          }
+          if (
+            mesh != null &&
+            b.kind == "dag_sync" &&
+            b.pubFp?.lowercase(Locale.US) != selfFpLower &&
+            respondedDagRequests.add(dagId)
+          ) {
+            val wants = (b.meta?.get("want") as? JsonArray)
+              ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+              ?.take(4)
+              .orEmpty()
+            for (wHash in wants) {
+              val gossipPair = dagLedger.getSealedForGossip(wHash, nowMs)
+              if (gossipPair != null) {
+                viewModelScope.launch {
+                  try {
+                    mesh.publishSealedBlock(
+                      gossipPair.first,
+                      gossipPair.second,
+                      curSession.bundle.tagKeyBytes,
+                    )
+                  } catch (_: Exception) {
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      reorderHistoryByDag()
+      graceKey = decoded.graceKey
+      priorEpochKeys.clear()
+      priorEpochKeys.putAll(decoded.priorEpochKeys)
+      if (decoded.ratcheted) {
+        session = curSession.copy(bundle = decoded.bundle)
+        curSession.bundle.wipe()
+        sentSinceRekey = 0
+        maybeStartBleMeshForActiveSession()
+      }
+      val s = session ?: return validOpenedForBridge
+      val folded = ChainEngine.foldBlocks(
+        decodedHistory,
+        s.identity.pubFp,
+        s.alias,
+        localVerifications = localVerifications,
+        showInvalid = _uiState.value.transportSettings.showInvalid,
+        verifiedPeers = verifiedPeers,
+      )
+      _uiState.update {
+        it.copy(
+          epoch = s.bundle.epoch,
+          totalHeight = maxOf(it.totalHeight, lastHeight),
+          folded = folded,
+        )
+      }
+      remaining = stillLocked
+      if (!decoded.ratcheted) break
+    }
+    val activeEpochAfter = session?.bundle?.epoch ?: curEpoch
+    for (b in remaining) {
+      failedDecryptEpoch[b.innerHash] = activeEpochAfter
+    }
+    return validOpenedForBridge
+  }
+
   private suspend fun pullOnce() {
-    val active = session ?: return
+    syncMutex.withLock {
+      val active = session ?: return@withLock
     val nowMs = System.currentTimeMillis()
     dagLedger.purgeExpired(nowMs)
     try {
       if (active.transport.isNostrMesh) {
-        val mesh = active.transport.nostrMesh ?: return
+        val mesh = active.transport.nostrMesh ?: return@withLock
+        // Drain any offline BLE blocks queued for Tor/Nostr relay bridge
+        val pendingBridge = bleMeshTransport.getPendingBridgeItems()
+        for (item in pendingBridge) {
+          try {
+            mesh.publishSealedBlock(item.ciphertext, item.iv, active.bundle.tagKeyBytes)
+            bleMeshTransport.markBridged(item.innerHash)
+          } catch (_: Exception) {
+            break
+          }
+        }
         val fetchRes = mesh.fetchSealedBlocks(active.bundle.tagKeyBytes, nostrSinceSec)
         if (fetchRes.healthyRelays > 0) {
           nostrSinceSec = maxOf(0L, (System.currentTimeMillis() / 1000L) - 900L)
@@ -1272,198 +1785,7 @@ class MainViewModel internal constructor(
             nostrTotalRelays = fetchRes.queriedRelays,
           )
         }
-        val curEpoch = active.bundle.epoch
-        val pending = fetchRes.blocks.filter {
-          !seenIds.contains(it.innerHash) && failedDecryptEpoch[it.innerHash] != curEpoch
-        }
-        if (pending.isEmpty()) return
-
-        var remaining = pending
-        for (pass in 0 until 4) {
-          if (remaining.isEmpty()) break
-          val curSession = session ?: return
-          val openedEntries = ArrayList<Pair<DagNode, RawBlock>>()
-          val stillLocked = ArrayList<NostrWrappedBlock>()
-          val currentAad = CryptoEngine.epochAad(curSession.bundle)
-
-          withContext(Dispatchers.Default) {
-            for (b in remaining) {
-              var plain = CryptoEngine.openRaw(curSession.bundle.aesKeyBytes, b.ciphertext, b.iv, currentAad)
-              if (plain == null && priorEpochKeys.isNotEmpty()) {
-                for (entry in priorEpochKeys.values) {
-                  plain = CryptoEngine.openRaw(entry.aesKeyBytes, b.ciphertext, b.iv, entry.aad)
-                  if (plain != null) break
-                }
-              }
-              if (plain != null) {
-                val parsed = try {
-                  json.parseToJsonElement(plain) as? JsonObject
-                } catch (_: Exception) {
-                  null
-                }
-                val tsPrim = parsed?.get("ts") as? JsonPrimitive
-                val innerTs = tsPrim?.takeIf { !it.isString }?.longOrNull ?: (b.createdAtSec * 1000L)
-                val vPrim = parsed?.get("v") as? JsonPrimitive
-                val vNum = vPrim?.takeIf { !it.isString }?.intOrNull ?: 3
-                val computedId = if (vNum == 4 && parsed != null) {
-                  try {
-                    CryptoEngine.computeBlockIdV4(parsed)
-                  } catch (_: Exception) {
-                    b.innerHash
-                  }
-                } else {
-                  b.innerHash
-                }
-                val parents = (parsed?.get("parentHashes") as? JsonArray)
-                  ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                  .orEmpty()
-                val powStr = (parsed?.get("clientPow") as? JsonPrimitive)?.contentOrNull.orEmpty()
-                val rawRow = RawBlock(
-                  id = b.innerHash,
-                  height = 0L,
-                  alias = (parsed?.get("alias") as? JsonPrimitive)?.contentOrNull ?: "anon",
-                  kind = (parsed?.get("kind") as? JsonPrimitive)?.contentOrNull ?: "msg",
-                  ciphertext = b.ciphertext,
-                  iv = b.iv,
-                  prevHash = "",
-                  hash = b.innerHash,
-                  nonce = 0L,
-                  createdAt = java.time.Instant.ofEpochMilli(innerTs).toString(),
-                  hashVersion = 1,
-                  shredded = false,
-                )
-                val dagNode = DagNode(
-                  blockId = computedId,
-                  parentHashes = parents,
-                  ts = innerTs,
-                  clientPow = powStr,
-                )
-                openedEntries.add(dagNode to rawRow)
-              } else {
-                stillLocked.add(b)
-              }
-            }
-          }
-
-          if (openedEntries.isEmpty()) break
-          openedEntries.forEach { failedDecryptEpoch.remove(it.second.id) }
-          val byId = openedEntries.associate { it.first.blockId.lowercase(Locale.US) to it.second }
-          val sortedNodes = DagLedger.sortDagNodes(
-            openedEntries.map { it.first },
-            dagLedger.burnedHashes.keys,
-          )
-          val sortedRows = sortedNodes.ordered.mapNotNull { node ->
-            val r = byId[node.blockId] ?: return@mapNotNull null
-            val assigned = nostrAssignedHeights.getOrPut(r.id) { ++nostrHeightCounter }
-            r.copy(height = assigned)
-          }
-
-          val decoded = withContext(Dispatchers.Default) {
-            ChainEngine.decodeRawBlocksWithRatchet(
-              rows = sortedRows,
-              bundle = curSession.bundle,
-              myPubFp = curSession.identity.pubFp,
-              myAlias = curSession.alias,
-              graceKey = graceKey,
-              nowMs = System.currentTimeMillis(),
-              priorEpochKeys = priorEpochKeys,
-              seenSenderSeq = seenSenderSeq,
-              allowLegacyV2 = _uiState.value.transportSettings.allowLegacyV2,
-              myIdentity = curSession.identity,
-              burnedHashes = dagLedger.burnedHashes,
-            )
-          }
-          if (session == null) return
-          val rawMap = sortedRows.associateBy { it.id }
-          val decodedIds = decoded.blocks.mapTo(HashSet()) { it.id }
-          for (r in sortedRows) {
-            if (r.id !in decodedIds) {
-              // Burned or expired block rejected by anti-/drop-resurrection guard
-              seenIds.add(r.id)
-            }
-          }
-          val selfFpLower = curSession.identity.pubFp.lowercase(Locale.US)
-          for (b in decoded.blocks) {
-            if (!b.sigValid) forgedSigCount += 1
-            seenIds.add(b.id)
-            lastHeight = maxOf(lastHeight, b.height)
-            decodedHistory.add(b)
-            val rawRow = rawMap[b.id]
-            val dagId = b.blockId
-            if (b.sigValid && !b.replayAttack && dagId != null) {
-              dagLedger.addBlock(
-                DagNode(
-                  blockId = dagId,
-                  parentHashes = b.parentHashes,
-                  ts = ChainEngine.parseIsoMillis(b.createdAt) ?: nowMs,
-                  clientPow = b.clientPow.orEmpty(),
-                  expiresAtMs = b.expiresAtMs,
-                  sigValid = true,
-                  replayAttack = false,
-                ),
-                nowMs = nowMs,
-                ciphertext = rawRow?.ciphertext,
-                iv = rawRow?.iv,
-              )
-              if (
-                b.kind == "dag_sync" &&
-                b.pubFp?.lowercase(Locale.US) != selfFpLower &&
-                respondedDagRequests.add(dagId)
-              ) {
-                val wants = (b.meta?.get("want") as? JsonArray)
-                  ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
-                  ?.take(4)
-                  .orEmpty()
-                for (wHash in wants) {
-                  val gossipPair = dagLedger.getSealedForGossip(wHash, nowMs)
-                  if (gossipPair != null) {
-                    viewModelScope.launch {
-                      try {
-                        mesh.publishSealedBlock(
-                          gossipPair.first,
-                          gossipPair.second,
-                          curSession.bundle.tagKeyBytes,
-                        )
-                      } catch (_: Exception) {
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-          reorderHistoryByDag()
-          graceKey = decoded.graceKey
-          priorEpochKeys.clear()
-          priorEpochKeys.putAll(decoded.priorEpochKeys)
-          if (decoded.ratcheted) {
-            session = curSession.copy(bundle = decoded.bundle)
-            curSession.bundle.wipe()
-            sentSinceRekey = 0
-          }
-          val s = session ?: return
-          val folded = ChainEngine.foldBlocks(
-            decodedHistory,
-            s.identity.pubFp,
-            s.alias,
-            localVerifications = localVerifications,
-            showInvalid = _uiState.value.transportSettings.showInvalid,
-            verifiedPeers = verifiedPeers,
-          )
-          _uiState.update {
-            it.copy(
-              epoch = s.bundle.epoch,
-              totalHeight = maxOf(it.totalHeight, lastHeight),
-              folded = folded,
-            )
-          }
-          remaining = stillLocked
-          if (!decoded.ratcheted) break
-        }
-        val activeEpochAfter = session?.bundle?.epoch ?: curEpoch
-        for (b in remaining) {
-          failedDecryptEpoch[b.innerHash] = activeEpochAfter
-        }
+        processNostrWrappedBlocks(fetchRes.blocks, fromBle = false)
         val missing = dagLedger.getOrderedState().missingParents
         val nowReq = System.currentTimeMillis()
         val need = missing.filter { h -> nowReq - (requestedDagParents[h] ?: 0L) > 60_000L }.take(4)
@@ -1506,7 +1828,7 @@ class MainViewModel internal constructor(
               burnedHashes = dagLedger.burnedHashes,
             )
           }
-          if (session == null) return
+          if (session == null) return@withLock
           val decodedById = decoded.blocks.associateBy { it.id }
           var hitDeferred = false
           for (r in fresh) {
@@ -1576,7 +1898,7 @@ class MainViewModel internal constructor(
             curActive.bundle.wipe()
             sentSinceRekey = 0
           }
-          val s = session ?: return
+          val s = session ?: return@withLock
           val folded = ChainEngine.foldBlocks(
             decodedHistory,
             s.identity.pubFp,
@@ -1598,6 +1920,7 @@ class MainViewModel internal constructor(
       }
     } catch (_: Exception) {
       // Silent retry on next poll tick
+    }
     }
   }
 
@@ -1666,7 +1989,7 @@ class MainViewModel internal constructor(
           sendEnvelope(parsed.kind, parsed.text, parsed.meta, parsed.ttl)
         }
       }
-      is ParsedCommand.VerifyTx -> verifyTxOnChain(parsed.height, parsed.txid)
+      is ParsedCommand.VerifyTx -> verifyTxOnChain(parsed.height, parsed.txid, parsed.blockHash)
       is ParsedCommand.Settle -> settleBlock(parsed.height)
       is ParsedCommand.Local -> handleLocalCommand(parsed.command, parsed.rest, active)
     }
@@ -1923,7 +2246,8 @@ class MainViewModel internal constructor(
     val effectiveTtl = ttl ?: if (kind !in PERSISTENT_KINDS) defaultTtl else null
 
     return try {
-      val sealed = withContext(Dispatchers.Default) {
+      val bleEnabled = _uiState.value.transportSettings.bleMeshEnabled
+      val (sealed, createdExpiresAtMs) = withContext(Dispatchers.Default) {
         val clientSeq = CryptoEngine.randomHex(12)
         val ts = System.currentTimeMillis()
         val expiresAtMs = if (effectiveTtl != null && effectiveTtl > 0) ts + effectiveTtl.toLong() * 1000L else null
@@ -1973,15 +2297,43 @@ class MainViewModel internal constructor(
           keyBytes = active.bundle.aesKeyBytes,
           jsonString = envJson,
           aad = CryptoEngine.epochAad(active.bundle),
-        )
+        ) to expiresAtMs
+      }
+
+      if (bleEnabled) {
+        bleMeshTransport.broadcastSealedBlock(sealed.ciphertext, sealed.iv, createdExpiresAtMs)
       }
 
       if (active.transport.isNostrMesh) {
-        active.transport.nostrMesh!!.publishSealedBlock(
-          ciphertext = sealed.ciphertext,
-          iv = sealed.iv,
-          tagKeyBytes = active.bundle.tagKeyBytes,
-        )
+        try {
+          active.transport.nostrMesh!!.publishSealedBlock(
+            ciphertext = sealed.ciphertext,
+            iv = sealed.iv,
+            tagKeyBytes = active.bundle.tagKeyBytes,
+          )
+        } catch (pubErr: Exception) {
+          if (bleEnabled) {
+            val innerHash = NostrMeshProtocol.computeInnerPayloadHash(sealed.ciphertext, sealed.iv)
+            bleMeshTransport.queuePendingBridge(sealed.ciphertext, sealed.iv, createdExpiresAtMs)
+            syncMutex.withLock {
+              processNostrWrappedBlocks(
+                listOf(
+                  NostrWrappedBlock(
+                    innerHash = innerHash,
+                    ciphertext = sealed.ciphertext,
+                    iv = sealed.iv,
+                    createdAtSec = System.currentTimeMillis() / 1000L,
+                    eventId = innerHash,
+                    outerPubkey = "",
+                  ),
+                ),
+                fromBle = true,
+              )
+            }
+            return true
+          }
+          throw pubErr
+        }
       } else {
         active.transport.commitBlock(
           codeHash = active.bundle.fingerprint,
@@ -2182,13 +2534,18 @@ class MainViewModel internal constructor(
   }
 
   fun verifyTxOnChain(requestedHeight: Int?, txid: String) {
+    verifyTxOnChain(requestedHeight, txid, null)
+  }
+
+  fun verifyTxOnChain(requestedHeight: Int?, txid: String, blockHash: String?) {
     val active = session ?: return
     val folded = _uiState.value.folded
     val candidates = folded.visibleBlocks.filter { it.kind == "pay" || it.kind == "split" }
     val block = if (requestedHeight != null) {
       candidates.lastOrNull { it.height == requestedHeight.toLong() }
     } else {
-      candidates.lastOrNull()
+      candidates.lastOrNull { it.meta?.get("rail")?.jsonPrimitive?.contentOrNull != "lightning" }
+        ?: candidates.lastOrNull()
     }
     if (block == null) {
       _uiState.update { it.copy(notice = NoticeBanner("No payment block found to verify", true)) }
@@ -2211,7 +2568,12 @@ class MainViewModel internal constructor(
       return
     }
 
-    _uiState.update { it.copy(notice = NoticeBanner("Verifying txid on mempool.space (provider-reported)…")) }
+    val sourceLabel = when {
+      _uiState.value.transportSettings.btcRpcUrl.isNotBlank() -> "Bitcoin Core RPC"
+      _uiState.value.transportSettings.electrumUrl.isNotBlank() -> "Electrum + Esplora quorum"
+      else -> "multi-source Esplora mirrors"
+    }
+    _uiState.update { it.copy(notice = NoticeBanner("Verifying txid via $sourceLabel…")) }
     viewModelScope.launch {
       val previouslyConfirmed = localVerifications["${block.height}:$cleanTx"]?.verifiedOnChain == true
       val res = active.transport.verifyTxOnMempool(
@@ -2220,6 +2582,7 @@ class MainViewModel internal constructor(
         minSats,
         DEFAULT_MIN_CONFIRMATIONS,
         previouslyConfirmed = previouslyConfirmed,
+        blockHash = blockHash,
       )
       if (!res.ok || !res.found) {
         _uiState.update { it.copy(notice = NoticeBanner(res.error ?: "Tx not found", true)) }
@@ -2463,6 +2826,12 @@ class MainViewModel internal constructor(
   fun panicLock() {
     pollJob?.cancel()
     ttlJob?.cancel()
+    bleMeshTransport.stop()
+    onionRendezvousServer?.stop()
+    onionRendezvousServer = null
+    viewModelScope.launch {
+      torRuntime.stopOnionRendezvous()
+    }
     session?.transport?.close()
     session?.bundle?.wipe()
     session?.identity?.wipe()

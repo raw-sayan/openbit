@@ -1,7 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
+import net from "node:net";
+import tls from "node:tls";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { bech32 } from "@scure/base";
 import { decode as decodeBolt11 } from "light-bolt11-decoder";
+import {
+  isLoopbackEndpoint,
+  isOnionEndpoint,
+  openSocks5Socket,
+  parseProxyUrl,
+} from "./transport.mjs";
 
 export const SATS_PER_BTC = 100_000_000;
 export const MAX_BTC_SATS = 2_100_000_000_000_000;
@@ -1385,28 +1393,471 @@ export function parseTerminalCryptoCommand(rawLine, state) {
   return null;
 }
 
+export const DEFAULT_ESPLORA_MIRRORS = Object.freeze([
+  "https://mempool.space/api",
+  "https://blockstream.info/api",
+  "https://mempool.emzy.de/api",
+  "https://mempool.bisq.services/api",
+  "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/api",
+  "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api",
+]);
+
+export const DEFAULT_PRICE_FEEDS = Object.freeze([
+  { name: "mempool.space", url: "https://mempool.space/api/v1/prices", parse: (d) => d?.USD },
+  { name: "mempool.emzy.de", url: "https://mempool.emzy.de/api/v1/prices", parse: (d) => d?.USD },
+  {
+    name: "coinbase",
+    url: "https://api.coinbase.com/v2/prices/BTC-USD/spot",
+    parse: (d) => Number(d?.data?.amount),
+  },
+  {
+    name: "kraken",
+    url: "https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+    parse: (d) => Number(d?.result?.XXBTZUSD?.c?.[0]),
+  },
+  {
+    name: "bitstamp",
+    url: "https://www.bitstamp.net/api/v2/ticker/btcusd/",
+    parse: (d) => Number(d?.last),
+  },
+]);
+
+export function validateEsploraUrl(rawUrl, { hasProxy = false } = {}) {
+  const clean = String(rawUrl ?? "")
+    .trim()
+    .replace(/\/+$/, "");
+  if (!clean) return "";
+  let u;
+  try {
+    u = new URL(clean);
+  } catch {
+    throw new Error(`Invalid Esplora URL: "${rawUrl}"`);
+  }
+  const proto = u.protocol.toLowerCase();
+  if (proto === "https:") {
+    if (isOnionEndpoint(clean) && !hasProxy) {
+      throw new Error("Refusing .onion Esplora mirror without active Tor proxy (fail-closed)");
+    }
+    return clean;
+  }
+  if (proto === "http:") {
+    if (isLoopbackEndpoint(clean)) return clean;
+    if (isOnionEndpoint(clean)) {
+      if (!hasProxy) {
+        throw new Error("Refusing .onion Esplora mirror without active Tor proxy (fail-closed)");
+      }
+      return clean;
+    }
+    throw new Error(
+      `Refusing cleartext http:// Esplora mirror "${clean}" — HTTPS or .onion required`,
+    );
+  }
+  throw new Error(`Unsupported Esplora scheme "${u.protocol}"`);
+}
+
+export function selectRandomizedMirrors(
+  mirrors = DEFAULT_ESPLORA_MIRRORS,
+  { hasProxy = false, count = mirrors.length } = {},
+) {
+  const list = Array.isArray(mirrors) ? mirrors : DEFAULT_ESPLORA_MIRRORS;
+  const eligible = [];
+  const seen = new Set();
+  for (const raw of list) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) continue;
+    if (isOnionEndpoint(trimmed) && !hasProxy) continue;
+    const clean = validateEsploraUrl(trimmed, { hasProxy });
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      eligible.push(clean);
+    }
+  }
+  // CSPRNG Fisher-Yates shuffle
+  for (let i = eligible.length - 1; i > 0; i--) {
+    const j = randomInt(0, i + 1);
+    const tmp = eligible[i];
+    eligible[i] = eligible[j];
+    eligible[j] = tmp;
+  }
+  return eligible.slice(0, Math.max(0, count));
+}
+
+export function addressToElectrumScripthash(address, { allowRegtest = false } = {}) {
+  const check = validateBtcAddress(address, { allowRegtest });
+  if (!check.valid) {
+    throw new Error(check.reason);
+  }
+  const pos = check.address.lastIndexOf("1");
+  const dataPart = check.address.slice(pos + 1);
+  const words = [];
+  for (let i = 0; i < dataPart.length; i++) {
+    words.push(BECH32_CHARSET.indexOf(dataPart[i]));
+  }
+  const payloadWords = words.slice(0, -6);
+  const version = payloadWords[0];
+  const program = convertBits(payloadWords.slice(1), 5, 8, false);
+  if (!program) throw new Error("Invalid witness program");
+  const opVersion = version === 0 ? 0x00 : 0x50 + version;
+  const scriptPubKey = Buffer.from([opVersion, program.length, ...program]);
+  const hash = createHash("sha256").update(scriptPubKey).digest();
+  return Buffer.from(hash).reverse().toString("hex");
+}
+
+export function parseElectrumUrl(raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean) return null;
+  const normalized = clean.includes("://") ? clean : `ssl://${clean}`;
+  const u = new URL(normalized);
+  const scheme = u.protocol.replace(/:$/, "").toLowerCase();
+  if (scheme !== "ssl" && scheme !== "tls" && scheme !== "tcp") {
+    throw new Error(`Unsupported Electrum scheme "${scheme}" — expected ssl:// or tcp://`);
+  }
+  const host = u.hostname;
+  if (!host) throw new Error("Electrum host is required");
+  const useTls = scheme === "ssl" || scheme === "tls";
+  const port = Number(u.port || (useTls ? 50002 : 50001));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid Electrum port: ${port}`);
+  }
+  return { host, port, useTls, url: `${useTls ? "ssl" : "tcp"}://${host}:${port}` };
+}
+
+function doubleSha256ReverseHex(buf) {
+  const h1 = createHash("sha256").update(buf).digest();
+  const h2 = createHash("sha256").update(h1).digest();
+  return Buffer.from(h2).reverse().toString("hex");
+}
+
+async function openElectrumSocket(
+  parsed,
+  { proxyUrl = "", allowDirect = false, timeoutMs = 10_000 } = {},
+) {
+  const isLocal = isLoopbackEndpoint(`http://${parsed.host}:${parsed.port}`);
+  const isOnion = parsed.host.toLowerCase().endsWith(".onion");
+  if (isOnion && !proxyUrl) {
+    throw new Error("Refusing .onion Electrum server without active Tor proxy (fail-closed)");
+  }
+  if (!isLocal && !proxyUrl && !allowDirect) {
+    throw new Error("Refusing clearnet Electrum connection without active Tor proxy (fail-closed)");
+  }
+  if (!parsed.useTls && !isLocal && !isOnion) {
+    throw new Error("Refusing unencrypted tcp:// remote Electrum server — use ssl:// or .onion");
+  }
+  if (proxyUrl && !isLocal) {
+    const proxy = parseProxyUrl(proxyUrl);
+    return openSocks5Socket(proxy, parsed.host, parsed.port, parsed.useTls, {
+      ioTimeoutMs: timeoutMs,
+    });
+  }
+  if (!parsed.useTls) {
+    const sock = net.connect(parsed.port, parsed.host);
+    sock.setTimeout(timeoutMs, () => sock.destroy(new Error("Electrum socket timeout")));
+    await new Promise((resolve, reject) => {
+      sock.once("connect", resolve);
+      sock.once("error", reject);
+    });
+    return sock;
+  }
+  return new Promise((resolve, reject) => {
+    const sock = tls.connect(
+      { host: parsed.host, port: parsed.port, servername: parsed.host },
+      () => resolve(sock),
+    );
+    sock.setTimeout(timeoutMs, () => sock.destroy(new Error("Electrum TLS timeout")));
+    sock.once("error", reject);
+  });
+}
+
+async function electrumJsonRpcCall(sock, id, method, params = [], timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Electrum ${method} timed out`));
+    }, timeoutMs);
+    function cleanup() {
+      clearTimeout(timer);
+      sock.off("data", onData);
+      sock.off("error", onErr);
+      sock.off("close", onClose);
+    }
+    function onData(chunk) {
+      buf += chunk.toString("utf8");
+      let nl;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line);
+          if (msg && msg.id === id) {
+            cleanup();
+            if (buf.length > 0 && typeof sock.unshift === "function") {
+              sock.unshift(Buffer.from(buf, "utf8"));
+            }
+            if (msg.error) {
+              reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+            } else {
+              resolve(msg.result);
+            }
+            return;
+          }
+        } catch {
+          /* ignore non-JSON line */
+        }
+      }
+    }
+    function onErr(err) {
+      cleanup();
+      reject(err);
+    }
+    function onClose() {
+      cleanup();
+      reject(new Error("Electrum socket closed"));
+    }
+    sock.on("data", onData);
+    sock.on("error", onErr);
+    sock.on("close", onClose);
+    sock.resume();
+    sock.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  });
+}
+
+export async function verifyTxViaElectrum({
+  electrumUrl,
+  txid,
+  address,
+  minSats,
+  minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
+  previouslyConfirmed = false,
+  proxyUrl = "",
+  allowDirect = false,
+  blockHash = "",
+} = {}) {
+  const parsed = parseElectrumUrl(electrumUrl);
+  if (!parsed) throw new Error("Electrum URL is required");
+  const normTxId = txid.toLowerCase();
+  const addrCheck = validateBtcAddress(address);
+  if (!addrCheck.valid) {
+    return {
+      ok: false,
+      found: false,
+      txid: normTxId,
+      state: SETTLEMENT_STATES.INVALID,
+      verificationSource: `electrum (${parsed.host})`,
+      authoritative: false,
+      error: addrCheck.reason,
+    };
+  }
+  const scripthash = addressToElectrumScripthash(addrCheck.address);
+  const reqConf =
+    Number.isInteger(minConfirmations) && minConfirmations >= 1
+      ? minConfirmations
+      : DEFAULT_MIN_CONFIRMATIONS;
+
+  let sock = null;
+  try {
+    sock = await openElectrumSocket(parsed, { proxyUrl, allowDirect });
+    const tip = await electrumJsonRpcCall(sock, 1, "blockchain.headers.subscribe", []);
+    const tipHeight = Number(tip?.height ?? 0);
+    const history = await electrumJsonRpcCall(sock, 2, "blockchain.scripthash.get_history", [
+      scripthash,
+    ]);
+    const histEntry = Array.isArray(history)
+      ? history.find((h) => String(h?.tx_hash ?? "").toLowerCase() === normTxId)
+      : null;
+    if (!histEntry) {
+      return {
+        ok: false,
+        found: false,
+        txid: normTxId,
+        state: previouslyConfirmed ? SETTLEMENT_STATES.UNVERIFIED : SETTLEMENT_STATES.INVALID,
+        verificationSource: `electrum (${parsed.host})`,
+        authoritative: false,
+        error: "Transaction not found in Electrum scripthash history",
+      };
+    }
+
+    const txVerbose = await electrumJsonRpcCall(sock, 3, "blockchain.transaction.get", [
+      normTxId,
+      true,
+    ]);
+    if (!txVerbose || String(txVerbose.txid ?? "").toLowerCase() !== normTxId) {
+      return {
+        ok: false,
+        found: false,
+        txid: normTxId,
+        state: SETTLEMENT_STATES.INVALID,
+        verificationSource: `electrum (${parsed.host})`,
+        authoritative: false,
+        error: "Electrum returned mismatched txid",
+      };
+    }
+    const vout = Array.isArray(txVerbose.vout) ? txVerbose.vout : [];
+    let paidSats = 0;
+    for (const out of vout) {
+      const spk = out?.scriptPubKey ?? {};
+      const addrs = Array.isArray(spk.addresses)
+        ? spk.addresses
+        : typeof spk.address === "string"
+          ? [spk.address]
+          : [];
+      const matches = addrs.some((a) => String(a).toLowerCase() === addrCheck.address);
+      const valBtc = Number(out?.value ?? 0);
+      if (matches && Number.isFinite(valBtc) && valBtc > 0 && valBtc <= 21_000_000) {
+        paidSats += Math.round(valBtc * SATS_PER_BTC);
+      }
+    }
+
+    const txHeight = Number(histEntry.height ?? 0);
+    let txBlockHash =
+      typeof txVerbose.blockhash === "string" && /^[0-9a-f]{64}$/i.test(txVerbose.blockhash)
+        ? txVerbose.blockhash.toLowerCase()
+        : null;
+    if (txHeight > 0) {
+      const headerHex = await electrumJsonRpcCall(sock, 4, "blockchain.block.header", [txHeight]);
+      if (typeof headerHex !== "string" || !/^[0-9a-f]{160}$/i.test(headerHex)) {
+        return {
+          ok: false,
+          found: null,
+          txid: normTxId,
+          state: SETTLEMENT_STATES.UNVERIFIED,
+          verificationSource: `electrum (${parsed.host})`,
+          authoritative: false,
+          error: "Electrum returned invalid 80-byte block header",
+        };
+      }
+      const computedBlockHash = doubleSha256ReverseHex(Buffer.from(headerHex, "hex"));
+      if (txBlockHash && txBlockHash !== computedBlockHash) {
+        return {
+          ok: false,
+          found: null,
+          txid: normTxId,
+          state: SETTLEMENT_STATES.UNVERIFIED,
+          verificationSource: `electrum (${parsed.host})`,
+          authoritative: false,
+          error: "Electrum block header hash mismatch",
+        };
+      }
+      txBlockHash = computedBlockHash;
+      if (blockHash && txBlockHash !== blockHash.toLowerCase()) {
+        return {
+          ok: false,
+          found: null,
+          txid: normTxId,
+          state: SETTLEMENT_STATES.UNVERIFIED,
+          verificationSource: `electrum (${parsed.host})`,
+          authoritative: false,
+          error: "Electrum block hash does not match expected blockHash",
+        };
+      }
+    }
+
+    const confirmations =
+      txHeight > 0 && tipHeight >= txHeight
+        ? tipHeight - txHeight + 1
+        : typeof txVerbose.confirmations === "number" && txVerbose.confirmations >= 0
+          ? txVerbose.confirmations
+          : txHeight > 0
+            ? 1
+            : 0;
+    const exactMatch = paidSats >= minSats;
+    const confirmed = confirmations >= reqConf;
+    const confirmedMatch = exactMatch && confirmed;
+    const state = classifySettlementState({
+      found: true,
+      exactMatch,
+      confirmations,
+      minConfirmations: reqConf,
+      previouslyConfirmed,
+    });
+    return {
+      ok: true,
+      found: true,
+      txid: normTxId,
+      address: addrCheck.address,
+      paidSats,
+      minSats,
+      exactMatch,
+      confirmed,
+      confirmedMatch,
+      confirmations,
+      minConfirmations: reqConf,
+      state,
+      verificationSource: `electrum (${parsed.host})`,
+      authoritative: false,
+      claimantUnprovenOnChain: true,
+      blockHeight: txHeight > 0 ? txHeight : null,
+      blockHash: txBlockHash,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      found: null,
+      txid: normTxId,
+      state: SETTLEMENT_STATES.UNVERIFIED,
+      verificationSource: `electrum (${parsed.host})`,
+      authoritative: false,
+      error: err instanceof Error ? err.message : "Could not reach Electrum server",
+    };
+  } finally {
+    try {
+      sock?.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 let priceCache = null;
 const PRICE_TTL_MS = 60_000;
 
-export async function fetchBtcPriceUsd(fetcher = fetch) {
+export function resetBtcPriceCache() {
+  priceCache = null;
+}
+
+export async function fetchBtcPriceUsd(
+  fetcher = fetch,
+  { feeds = DEFAULT_PRICE_FEEDS, hasProxy = true, allowDirect = false, requireTor = false } = {},
+) {
+  if (requireTor && !hasProxy && !allowDirect) {
+    return null;
+  }
   const now = Date.now();
   if (priceCache && now - priceCache.updatedAt < PRICE_TTL_MS) {
     return priceCache.usd;
   }
-  try {
-    const res = await fetcher("https://mempool.space/api/v1/prices", {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!res.ok) return priceCache?.usd ?? null;
-    const data = await res.json();
-    if (typeof data?.USD === "number" && Number.isFinite(data.USD) && data.USD > 0) {
-      priceCache = { usd: data.USD, updatedAt: now };
-      return data.USD;
-    }
-    return priceCache?.usd ?? null;
-  } catch {
-    return priceCache?.usd ?? null;
+  const candidates = [...(Array.isArray(feeds) && feeds.length > 0 ? feeds : DEFAULT_PRICE_FEEDS)];
+  for (let i = candidates.length - 1; i > 0; i--) {
+    const j = randomInt(0, i + 1);
+    const tmp = candidates[i];
+    candidates[i] = candidates[j];
+    candidates[j] = tmp;
   }
+  const selected = candidates.slice(0, Math.min(3, candidates.length));
+  const results = await Promise.allSettled(
+    selected.map(async (feed) => {
+      const url = typeof feed === "string" ? feed : feed.url;
+      const parse = typeof feed === "function" ? feed : (feed?.parse ?? ((d) => d?.USD));
+      const res = await fetcher(url, { signal: AbortSignal.timeout(4500) });
+      if (!res.ok) return null;
+      const data = await res.json();
+      const usd = parse(data);
+      return typeof usd === "number" && Number.isFinite(usd) && usd > 0 ? usd : null;
+    }),
+  );
+  const prices = results
+    .filter((r) => r.status === "fulfilled" && typeof r.value === "number" && r.value > 0)
+    .map((r) => r.value)
+    .sort((a, b) => a - b);
+
+  if (prices.length === 0) return priceCache?.usd ?? null;
+  const median = prices[Math.floor(prices.length / 2)];
+  const consistent = prices.filter((p) => Math.abs(p - median) / median <= 0.15);
+  const finalPrices = consistent.length > 0 ? consistent : [median];
+  const chosen = finalPrices[Math.floor(finalPrices.length / 2)];
+  priceCache = { usd: chosen, updatedAt: now };
+  return chosen;
 }
 
 export function classifySettlementState({
@@ -1471,6 +1922,125 @@ export function recordLocalSettlementVerification(state, { target, actor, verifi
   return next;
 }
 
+async function querySingleEsploraMirror(
+  mirrorBase,
+  { normTxId, targetAddress, normBlockHash },
+  fetcher,
+) {
+  const base = mirrorBase.replace(/\/+$/, "");
+  const [txRes, tipRes] = await Promise.all([
+    fetcher(`${base}/tx/${normTxId}`, { signal: AbortSignal.timeout(7000) }),
+    fetcher(`${base}/blocks/tip/height`, { signal: AbortSignal.timeout(7000) }).catch(() => null),
+  ]);
+  if (txRes.status === 404) {
+    return { status: "not_found", mirror: base };
+  }
+  if (!txRes.ok) {
+    return { status: "error", mirror: base, error: `HTTP ${txRes.status}` };
+  }
+  const txData = await txRes.json();
+  if (typeof txData?.txid === "string" && txData.txid.toLowerCase() !== normTxId) {
+    return { status: "mismatch", mirror: base, error: "Mismatched txid" };
+  }
+  const vout = Array.isArray(txData?.vout) ? txData.vout : [];
+  let paidSats = 0;
+  for (const output of vout) {
+    if (
+      typeof output?.scriptpubkey_address === "string" &&
+      output.scriptpubkey_address.toLowerCase() === targetAddress &&
+      typeof output?.value === "number" &&
+      Number.isSafeInteger(output.value) &&
+      output.value > 0 &&
+      output.value <= MAX_BTC_SATS
+    ) {
+      paidSats += output.value;
+    }
+  }
+  const rawConfirmed = Boolean(txData?.status?.confirmed);
+  const blockHeight =
+    typeof txData?.status?.block_height === "number" ? txData.status.block_height : null;
+  const reportedBlockHash =
+    typeof txData?.status?.block_hash === "string" &&
+    /^[0-9a-f]{64}$/i.test(txData.status.block_hash)
+      ? txData.status.block_hash.toLowerCase()
+      : null;
+
+  if (rawConfirmed && normBlockHash && reportedBlockHash && reportedBlockHash !== normBlockHash) {
+    return { status: "error", mirror: base, error: "Block hash does not match expected blockHash" };
+  }
+
+  let verifiedBlockHash = reportedBlockHash;
+  if (rawConfirmed && blockHeight !== null) {
+    const heightHashRes = await fetcher(`${base}/block-height/${blockHeight}`, {
+      signal: AbortSignal.timeout(6000),
+    }).catch(() => null);
+    if (heightHashRes && heightHashRes.ok) {
+      const hTxt = (await heightHashRes.text()).trim().toLowerCase();
+      if (/^[0-9a-f]{64}$/.test(hTxt)) {
+        if (reportedBlockHash && hTxt !== reportedBlockHash) {
+          return {
+            status: "error",
+            mirror: base,
+            error: "Block height hash disagrees with tx block_hash",
+          };
+        }
+        verifiedBlockHash = hTxt;
+      }
+    } else if (reportedBlockHash && heightHashRes && heightHashRes.status === 404) {
+      return {
+        status: "error",
+        mirror: base,
+        error: "Mirror failed block-height header sanity check",
+      };
+    }
+
+    if (verifiedBlockHash) {
+      const blkRes = await fetcher(`${base}/block/${verifiedBlockHash}`, {
+        signal: AbortSignal.timeout(6000),
+      }).catch(() => null);
+      if (blkRes && blkRes.ok) {
+        try {
+          const blkJson = await blkRes.json();
+          const blkId =
+            typeof blkJson?.id === "string" ? blkJson.id.toLowerCase() : verifiedBlockHash;
+          const blkH = typeof blkJson?.height === "number" ? blkJson.height : blockHeight;
+          if (blkId !== verifiedBlockHash || blkH !== blockHeight) {
+            return {
+              status: "error",
+              mirror: base,
+              error: "Block header metadata mismatch",
+            };
+          }
+        } catch {
+          /* ignore non-JSON block summary */
+        }
+      }
+    }
+  }
+
+  let tipHeight = null;
+  if (tipRes && tipRes.ok) {
+    const tipNum = Number((await tipRes.text()).trim());
+    if (Number.isInteger(tipNum) && tipNum > 0) tipHeight = tipNum;
+  }
+  const confirmations =
+    rawConfirmed && blockHeight !== null && tipHeight !== null && tipHeight >= blockHeight
+      ? tipHeight - blockHeight + 1
+      : rawConfirmed
+        ? 1
+        : 0;
+
+  return {
+    status: "found",
+    mirror: base,
+    paidSats,
+    rawConfirmed,
+    blockHeight,
+    blockHash: verifiedBlockHash,
+    confirmations,
+  };
+}
+
 export async function verifyTxOnMempool(
   {
     txid,
@@ -1480,6 +2050,13 @@ export async function verifyTxOnMempool(
     previouslyConfirmed = false,
     btcRpcUrl = "",
     btcRpcAuth = "",
+    electrumUrl = "",
+    esploraMirrors = null,
+    minSources = 2,
+    hasProxy = true,
+    allowDirect = false,
+    requireTor = false,
+    proxyUrl = "",
     blockHash = "",
     allowRegtestAddress = false,
   },
@@ -1530,6 +2107,17 @@ export async function verifyTxOnMempool(
   // Optional independent Bitcoin Core JSON-RPC verification when configured.
   // Note: querying confirmed transactions without blockHash requires bitcoind -txindex=1.
   if (btcRpcUrl) {
+    if (requireTor && !hasProxy && !allowDirect && !isLoopbackEndpoint(btcRpcUrl)) {
+      return {
+        ok: false,
+        found: null,
+        txid: normTxId,
+        state: SETTLEMENT_STATES.UNVERIFIED,
+        verificationSource: "bitcoin-core-rpc",
+        authoritative: false,
+        error: "Refusing remote Bitcoin Core RPC without Tor proxy (fail-closed)",
+      };
+    }
     const rpcUnverified = (error) => ({
       ok: false,
       found: null,
@@ -1690,123 +2278,256 @@ export async function verifyTxOnMempool(
     }
   }
 
-  try {
-    const [txRes, tipRes] = await Promise.all([
-      fetcher(`https://mempool.space/api/tx/${normTxId}`, {
-        signal: AbortSignal.timeout(7000),
-      }),
-      fetcher("https://mempool.space/api/blocks/tip/height", {
-        signal: AbortSignal.timeout(7000),
-      }).catch(() => null),
-    ]);
-
-    if (txRes.status === 404) {
-      return {
-        ok: false,
-        found: false,
-        txid: normTxId,
-        state: previouslyConfirmed ? SETTLEMENT_STATES.UNVERIFIED : SETTLEMENT_STATES.INVALID,
-        verificationSource: "mempool.space (provider-reported)",
-        authoritative: false,
-        error: previouslyConfirmed
-          ? "Transaction missing on third-party provider (kept UNVERIFIED; configure Bitcoin Core RPC for authoritative reorg check)"
-          : "Transaction not found on Bitcoin mempool or chain",
-      };
+  let electrumResult = null;
+  if (electrumUrl) {
+    electrumResult = await verifyTxViaElectrum({
+      electrumUrl,
+      txid: normTxId,
+      address: addrCheck.address,
+      minSats,
+      minConfirmations: reqConf,
+      previouslyConfirmed,
+      proxyUrl,
+      allowDirect,
+      blockHash: normBlockHash,
+    });
+    if (esploraMirrors && Array.isArray(esploraMirrors) && esploraMirrors.length === 0) {
+      return electrumResult;
     }
-    if (!txRes.ok) {
-      return {
+  }
+
+  const rawPool =
+    Array.isArray(esploraMirrors) && esploraMirrors.length > 0
+      ? esploraMirrors
+      : DEFAULT_ESPLORA_MIRRORS;
+  let mirrors;
+  try {
+    mirrors = selectRandomizedMirrors(rawPool, { hasProxy });
+  } catch (err) {
+    return {
+      ok: false,
+      found: null,
+      txid: normTxId,
+      state: SETTLEMENT_STATES.UNVERIFIED,
+      verificationSource: "esplora-pool (provider-reported)",
+      authoritative: false,
+      error: err instanceof Error ? err.message : "Invalid Esplora mirror pool",
+    };
+  }
+  if (mirrors.length === 0) {
+    return (
+      electrumResult ?? {
         ok: false,
         found: null,
         txid: normTxId,
         state: SETTLEMENT_STATES.UNVERIFIED,
-        verificationSource: "mempool.space (provider-reported)",
+        verificationSource: "esplora-pool (provider-reported)",
         authoritative: false,
-        error: `Mempool verification failed (HTTP ${txRes.status})`,
-      };
+        error: "No eligible Esplora mirrors available",
+      }
+    );
+  }
+  if (requireTor && !hasProxy && !allowDirect && !mirrors.every((m) => isLoopbackEndpoint(m))) {
+    return {
+      ok: false,
+      found: null,
+      txid: normTxId,
+      state: SETTLEMENT_STATES.UNVERIFIED,
+      verificationSource: "esplora-pool (fail-closed)",
+      authoritative: false,
+      error: "Refusing clearnet Esplora check without active Tor proxy (fail-closed)",
+    };
+  }
+
+  const requiredSources = Math.min(Math.max(1, minSources), mirrors.length);
+  const initialCount = Math.min(mirrors.length, Math.max(requiredSources, 3));
+  const initialMirrors = mirrors.slice(0, initialCount);
+
+  try {
+    const queryBatch = async (batch) => {
+      const settled = await Promise.allSettled(
+        batch.map((m) =>
+          querySingleEsploraMirror(
+            m,
+            { normTxId, targetAddress: addrCheck.address, normBlockHash },
+            fetcher,
+          ),
+        ),
+      );
+      return settled.map((s) =>
+        s.status === "fulfilled" ? s.value : { status: "error", error: "network error" },
+      );
+    };
+
+    const responses = await queryBatch(initialMirrors);
+    const validSoFar = responses.filter(
+      (r) => r.status === "found" || r.status === "not_found",
+    ).length;
+    if (validSoFar < requiredSources && initialCount < mirrors.length) {
+      const extra = await queryBatch(mirrors.slice(initialCount));
+      responses.push(...extra);
     }
 
-    const txData = await txRes.json();
-    if (typeof txData?.txid === "string" && txData.txid.toLowerCase() !== normTxId) {
+    const mismatches = responses.filter((r) => r.status === "mismatch");
+    if (mismatches.length > 0 && responses.filter((r) => r.status === "found").length === 0) {
       return {
         ok: false,
         found: false,
         txid: normTxId,
         state: SETTLEMENT_STATES.INVALID,
-        verificationSource: "mempool.space (provider-reported)",
+        verificationSource: "esplora-quorum (provider-reported)",
         authoritative: false,
-        error: "Mempool API returned mismatched transaction ID",
+        error: "Esplora API returned mismatched transaction ID",
       };
     }
-    const vout = Array.isArray(txData?.vout) ? txData.vout : [];
-    let paidSats = 0;
-    for (const output of vout) {
-      if (
-        typeof output?.scriptpubkey_address === "string" &&
-        output.scriptpubkey_address.toLowerCase() === addrCheck.address &&
-        typeof output?.value === "number" &&
-        Number.isSafeInteger(output.value) &&
-        output.value > 0 &&
-        output.value <= MAX_BTC_SATS
-      ) {
-        paidSats += output.value;
+
+    const foundList = responses.filter((r) => r.status === "found");
+    const notFoundList = responses.filter((r) => r.status === "not_found");
+
+    if (foundList.length === 0 && notFoundList.length >= requiredSources) {
+      return {
+        ok: false,
+        found: false,
+        txid: normTxId,
+        state: previouslyConfirmed ? SETTLEMENT_STATES.UNVERIFIED : SETTLEMENT_STATES.INVALID,
+        verificationSource: `esplora-quorum (${notFoundList.length} mirrors)`,
+        authoritative: false,
+        error: previouslyConfirmed
+          ? "Transaction missing on third-party providers (kept UNVERIFIED; configure Bitcoin Core RPC for authoritative reorg check)"
+          : "Transaction not found on Bitcoin mempool or chain",
+      };
+    }
+
+    if (foundList.length === 0) {
+      return (
+        electrumResult ?? {
+          ok: false,
+          found: null,
+          txid: normTxId,
+          state: SETTLEMENT_STATES.UNVERIFIED,
+          verificationSource: "esplora-quorum (provider-reported)",
+          authoritative: false,
+          error: "Could not reach enough Bitcoin Esplora mirrors",
+        }
+      );
+    }
+
+    // Group found results by consensus tuple (paidSats|rawConfirmed|blockHeight|blockHash)
+    const buckets = new Map();
+    for (const r of foundList) {
+      const key = `${r.paidSats}|${r.rawConfirmed ? 1 : 0}|${r.blockHeight ?? ""}|${r.blockHash ?? ""}`;
+      const list = buckets.get(key) ?? [];
+      list.push(r);
+      buckets.set(key, list);
+    }
+    let bestBucket = [];
+    for (const list of buckets.values()) {
+      if (list.length > bestBucket.length) bestBucket = list;
+    }
+
+    // If Electrum was also queried, require agreement with Esplora consensus
+    let electrumAgreed = false;
+    if (electrumResult && bestBucket.length > 0) {
+      if (electrumResult.ok && electrumResult.found) {
+        const rep = bestBucket[0];
+        const hashAgree =
+          !rep.blockHash || !electrumResult.blockHash || rep.blockHash === electrumResult.blockHash;
+        const heightAgree =
+          rep.blockHeight === null ||
+          electrumResult.blockHeight === null ||
+          rep.blockHeight === electrumResult.blockHeight;
+        if (rep.paidSats !== electrumResult.paidSats || !hashAgree || !heightAgree) {
+          return {
+            ok: false,
+            found: null,
+            txid: normTxId,
+            state: SETTLEMENT_STATES.UNVERIFIED,
+            verificationSource: "esplora+electrum (disagreement)",
+            authoritative: false,
+            error: "Electrum and Esplora mirrors disagreed on tx amount or block header",
+          };
+        }
+        electrumAgreed = true;
+      } else if (electrumResult.found === false) {
+        return {
+          ok: false,
+          found: null,
+          txid: normTxId,
+          state: SETTLEMENT_STATES.UNVERIFIED,
+          verificationSource: "esplora+electrum (disagreement)",
+          authoritative: false,
+          error: electrumResult.error || "Configured Electrum server did not find tx for address",
+        };
       }
     }
 
-    const rawConfirmed = Boolean(txData?.status?.confirmed);
-    const blockHeight =
-      typeof txData?.status?.block_height === "number" ? txData.status.block_height : null;
-
-    let tipHeight = null;
-    if (tipRes && tipRes.ok) {
-      const tipNum = Number((await tipRes.text()).trim());
-      if (Number.isInteger(tipNum) && tipNum > 0) tipHeight = tipNum;
+    const totalAgreeing = bestBucket.length + (electrumAgreed ? 1 : 0);
+    if (totalAgreeing < requiredSources) {
+      return {
+        ok: false,
+        found: null,
+        txid: normTxId,
+        state: SETTLEMENT_STATES.UNVERIFIED,
+        verificationSource: "esplora-quorum (uncorroborated)",
+        authoritative: false,
+        error: `Multi-source sanity check failed (${totalAgreeing}/${requiredSources} agreeing sources)`,
+      };
     }
 
-    const confirmations =
-      rawConfirmed && blockHeight !== null && tipHeight !== null && tipHeight >= blockHeight
-        ? tipHeight - blockHeight + 1
-        : rawConfirmed
-          ? 1
-          : 0;
-
-    const exactMatch = paidSats >= minSats;
-    const confirmed = confirmations >= reqConf;
+    const rep = bestBucket[0];
+    const minConfirmationsObserved = Math.min(
+      ...bestBucket.map((r) => r.confirmations),
+      ...(electrumAgreed ? [electrumResult.confirmations] : []),
+    );
+    const exactMatch = rep.paidSats >= minSats;
+    const confirmed = minConfirmationsObserved >= reqConf;
     const confirmedMatch = exactMatch && confirmed;
     const state = classifySettlementState({
       found: true,
       exactMatch,
-      confirmations,
+      confirmations: minConfirmationsObserved,
       minConfirmations: reqConf,
       previouslyConfirmed,
     });
+    const hostTags = bestBucket.map((r) => {
+      try {
+        return new URL(r.mirror).hostname;
+      } catch {
+        return r.mirror;
+      }
+    });
+    if (electrumAgreed && electrumUrl) hostTags.push("electrum");
 
     return {
       ok: true,
       found: true,
       txid: normTxId,
       address: addrCheck.address,
-      paidSats,
+      paidSats: rep.paidSats,
       minSats,
       exactMatch,
       confirmed,
       confirmedMatch,
-      confirmations,
+      confirmations: minConfirmationsObserved,
       minConfirmations: reqConf,
       state,
-      verificationSource: "mempool.space (provider-reported)",
+      verificationSource: `${hostTags.join("+")} (${totalAgreeing}-source sanity checked)`,
       authoritative: false,
       claimantUnprovenOnChain: true,
-      blockHeight,
+      blockHeight: rep.blockHeight,
+      blockHash: rep.blockHash,
     };
   } catch {
-    return {
-      ok: false,
-      found: null,
-      txid: normTxId,
-      state: SETTLEMENT_STATES.UNVERIFIED,
-      verificationSource: "mempool.space (provider-reported)",
-      authoritative: false,
-      error: "Could not reach Bitcoin mempool verification service",
-    };
+    return (
+      electrumResult ?? {
+        ok: false,
+        found: null,
+        txid: normTxId,
+        state: SETTLEMENT_STATES.UNVERIFIED,
+        verificationSource: "esplora-quorum (provider-reported)",
+        authoritative: false,
+        error: "Could not reach Bitcoin mempool verification service",
+      }
+    );
   }
 }

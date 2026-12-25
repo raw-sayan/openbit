@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.openbit.ChatStyle
 import io.openbit.MainUiState
+import io.openbit.net.TorBridgeMode
 import io.openbit.net.TorMode
 import io.openbit.net.TransportBackend
 import io.openbit.ui.theme.OpenBitColors
@@ -65,6 +66,16 @@ fun LauncherScreen(
     nostrRelays: List<String>,
   ) -> Unit,
   onSetTorMode: (TorMode) -> Unit,
+  onToggleBleMesh: (Boolean) -> Unit = {},
+  onSaveBridgeAndBitcoin: (
+    torBridgeMode: TorBridgeMode,
+    torBridgeLines: List<String>,
+    torPtPath: String,
+    esploraMirrors: List<String>,
+    electrumUrl: String,
+    btcRpcUrl: String,
+  ) -> Unit = { _, _, _, _, _, _ -> },
+  onToggleOnionRendezvous: (Boolean) -> Unit = {},
   onSetChatStyle: (ChatStyle) -> Unit,
   onSetDefaultTtl: (Int?) -> Unit,
   onSetAutoRekeyEvery: (Int) -> Unit,
@@ -324,6 +335,8 @@ fun LauncherScreen(
       onNewPrivateRoom = { onNewPrivateRoom(nickInput, pinInput) },
       onJoinRoom = { input, pass, nick -> onJoinRoom(input, pass, nick.ifEmpty { nickInput }) },
       onSetTorMode = onSetTorMode,
+      onToggleBleMesh = onToggleBleMesh,
+      onToggleOnionRendezvous = onToggleOnionRendezvous,
     )
   }
 
@@ -333,6 +346,8 @@ fun LauncherScreen(
       initialTab = aboutInitialTab,
       onDismiss = { showAboutSettings = false },
       onSaveTransport = onSaveTransport,
+      onToggleBleMesh = onToggleBleMesh,
+      onSaveBridgeAndBitcoin = onSaveBridgeAndBitcoin,
       onSetChatStyle = onSetChatStyle,
       onSetDefaultTtl = onSetDefaultTtl,
       onSetAutoRekeyEvery = onSetAutoRekeyEvery,

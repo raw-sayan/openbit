@@ -8,15 +8,18 @@ import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.os.IBinder
 import androidx.localbroadcastmanager.content.LocalBroadcastManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import net.freehaven.tor.control.RawEventListener
 import net.freehaven.tor.control.TorControlCommands
 import org.torproject.jni.TorService
 import java.io.File
+import java.util.Locale
 
 enum class TorMode(val prefValue: String) {
   BUILTIN("builtin"),
@@ -26,6 +29,105 @@ enum class TorMode(val prefValue: String) {
   companion object {
     fun fromPref(raw: String?): TorMode = entries.firstOrNull { it.prefValue == raw } ?: BUILTIN
   }
+}
+
+enum class TorBridgeMode(val prefValue: String) {
+  OFF("off"),
+  OBFS4("obfs4"),
+  SNOWFLAKE("snowflake"),
+  CUSTOM("custom");
+
+  companion object {
+    fun fromPref(raw: String?): TorBridgeMode = entries.firstOrNull { it.prefValue == raw } ?: OFF
+  }
+}
+
+data class TorBridgeConfig(
+  val mode: TorBridgeMode = TorBridgeMode.OFF,
+  val bridgeLines: List<String> = emptyList(),
+  val transportPluginPath: String = "",
+)
+
+sealed interface OnionRendezvousState {
+  data object Idle : OnionRendezvousState
+  data object Starting : OnionRendezvousState
+  data class Active(val onionUrl: String, val serviceId: String, val localPort: Int) : OnionRendezvousState
+  data class Error(val message: String) : OnionRendezvousState
+}
+
+object TorBridgeProtocol {
+  val DEFAULT_SNOWFLAKE_BRIDGES = listOf(
+    "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,stun:stun.sonetel.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.voys.nl:3478 utls-imitate=hellorandomizedalpn",
+    "snowflake 192.0.2.4:80 8838024498816A039FCBBAB14E6F40A0843051FA fingerprint=8838024498816A039FCBBAB14E6F40A0843051FA url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,stun:stun.sonetel.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.voys.nl:3478 utls-imitate=hellorandomizedalpn",
+  )
+
+  private val CTL_RE = Regex("[\\r\\n\\u0000-\\u001f\\u007f]")
+  private val ONION_ID_RE = Regex("^[a-z2-7]{56}$")
+
+  fun validateBridgeLine(rawLine: String): String {
+    var line = rawLine.trim()
+    if (line.isEmpty()) return ""
+    require(!CTL_RE.containsMatchIn(line)) { "Unsafe control characters in Tor bridge line" }
+    if (line.lowercase(Locale.US).startsWith("bridge ")) {
+      line = line.replaceFirst(Regex("^bridge\\s+", RegexOption.IGNORE_CASE), "").trim()
+    }
+    require(line.length in 7..2048 && !line.startsWith("-")) { "Invalid Tor bridge line format" }
+    val tokens = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    require(tokens.size >= 2) { "Tor bridge line must include endpoint and transport/fingerprint" }
+    return line
+  }
+
+  fun validatePtPath(rawPath: String): String {
+    val clean = rawPath.trim()
+    if (clean.isEmpty()) return ""
+    require(!CTL_RE.containsMatchIn(clean)) { "Unsafe characters in pluggable transport path" }
+    return clean
+  }
+
+  fun buildTorrcContent(
+    config: TorBridgeConfig,
+    ptBinaryExists: (String) -> Boolean = { File(it).let { f -> f.exists() && f.canExecute() } },
+    requirePtBinary: Boolean = true,
+  ): String {
+    if (config.mode == TorBridgeMode.OFF) return ""
+    val cleaned = config.bridgeLines.map { validateBridgeLine(it) }.filter { it.isNotEmpty() }
+    val effectiveLines = if (config.mode == TorBridgeMode.SNOWFLAKE && cleaned.isEmpty()) {
+      DEFAULT_SNOWFLAKE_BRIDGES
+    } else {
+      cleaned
+    }
+    require(effectiveLines.isNotEmpty()) {
+      "Tor bridge mode ${config.mode.prefValue} requires at least one Bridge line"
+    }
+
+    val transportsNeeded = LinkedHashSet<String>()
+    for (line in effectiveLines) {
+      val head = line.split(Regex("\\s+")).firstOrNull()?.lowercase(Locale.US).orEmpty()
+      if (head in setOf("obfs4", "snowflake", "webtunnel", "meek_lite")) {
+        transportsNeeded.add(head)
+      }
+    }
+
+    val sb = StringBuilder()
+    sb.append("UseBridges 1\n")
+    if (transportsNeeded.isNotEmpty()) {
+      val ptPath = validatePtPath(config.transportPluginPath)
+      if (requirePtBinary) {
+        require(ptPath.isNotEmpty() && ptBinaryExists(ptPath)) {
+          "Pluggable transport (${transportsNeeded.joinToString(",")}) binary not configured/executable on Android. Set PT binary path or use External Proxy (Orbot with Snowflake/obfs4)."
+        }
+      }
+      if (ptPath.isNotEmpty()) {
+        sb.append("ClientTransportPlugin ${transportsNeeded.joinToString(",")} exec $ptPath\n")
+      }
+    }
+    for (line in effectiveLines) {
+      sb.append("Bridge $line\n")
+    }
+    return sb.toString()
+  }
+
+  fun isValidOnionServiceId(id: String): Boolean = ONION_ID_RE.matches(id.trim().lowercase(Locale.US))
 }
 
 sealed interface TorState {
@@ -39,10 +141,16 @@ sealed interface TorState {
 
 interface TorRuntime {
   val state: StateFlow<TorState>
+  val onionState: StateFlow<OnionRendezvousState>
+    get() = MutableStateFlow(OnionRendezvousState.Idle)
   fun start()
   fun stop()
   fun wipeCache()
   suspend fun awaitReady(timeoutMs: Long = 45_000L): TorState
+  fun configureBridges(config: TorBridgeConfig) {}
+  suspend fun startOnionRendezvous(localPort: Int, virtualPort: Int = 8787): OnionRendezvousState =
+    OnionRendezvousState.Error("Onion rendezvous unsupported")
+  suspend fun stopOnionRendezvous() {}
 }
 
 class EmbeddedTorManager(context: Context) : TorRuntime {
@@ -50,10 +158,15 @@ class EmbeddedTorManager(context: Context) : TorRuntime {
   private val _state = MutableStateFlow<TorState>(TorState.Stopped)
   override val state: StateFlow<TorState> = _state.asStateFlow()
 
+  private val _onionState = MutableStateFlow<OnionRendezvousState>(OnionRendezvousState.Idle)
+  override val onionState: StateFlow<OnionRendezvousState> = _onionState.asStateFlow()
+
+  private var bridgeConfig = TorBridgeConfig()
   private var boundService: TorService? = null
   private var bound = false
   private var receiverRegistered = false
   private var eventListenerAttached = false
+  private var activeOnionServiceId: String? = null
 
   private val progressRegex = Regex("BOOTSTRAP\\s+PROGRESS=(\\d+)")
   private val summaryRegex = Regex("SUMMARY=\"([^\"]*)\"")
@@ -148,8 +261,48 @@ class EmbeddedTorManager(context: Context) : TorRuntime {
   }
 
   @Synchronized
+  override fun configureBridges(config: TorBridgeConfig) {
+    val changed = config != bridgeConfig
+    bridgeConfig = config
+    val isActive = bound || _state.value is TorState.Ready || _state.value is TorState.Starting
+    if (!isActive && config.mode != TorBridgeMode.OFF) {
+      return
+    }
+    val torrcContent = try {
+      TorBridgeProtocol.buildTorrcContent(config)
+    } catch (e: Exception) {
+      _state.value = TorState.Error(e.message ?: "Invalid Tor bridge configuration")
+      return
+    }
+    try {
+      val torrc = TorService.getTorrc(appContext)
+      torrc.parentFile?.mkdirs()
+      torrc.writeText(torrcContent)
+    } catch (e: Exception) {
+      _state.value = TorState.Error("Unable to write torrc: ${e.message}")
+      return
+    }
+    if (changed && isActive) {
+      stop()
+      start()
+    }
+  }
+
+  @Synchronized
   override fun start() {
     if (bound && (_state.value is TorState.Ready || _state.value is TorState.Starting)) {
+      return
+    }
+    if (bound) {
+      stop()
+    }
+    try {
+      val torrcContent = TorBridgeProtocol.buildTorrcContent(bridgeConfig)
+      val torrc = TorService.getTorrc(appContext)
+      torrc.parentFile?.mkdirs()
+      torrc.writeText(torrcContent)
+    } catch (e: Exception) {
+      _state.value = TorState.Error(e.message ?: "Invalid Tor bridge configuration")
       return
     }
     if (!receiverRegistered) {
@@ -173,8 +326,86 @@ class EmbeddedTorManager(context: Context) : TorRuntime {
     }
   }
 
+  override suspend fun startOnionRendezvous(localPort: Int, virtualPort: Int): OnionRendezvousState {
+    require(localPort in 1..65535 && virtualPort in 1..65535) { "Invalid port for onion rendezvous" }
+    _onionState.value = OnionRendezvousState.Starting
+    val ready = awaitReady(45_000L)
+    if (ready !is TorState.Ready) {
+      val err = (ready as? TorState.Error)?.message ?: "Tor is not ready for onion service"
+      val res = OnionRendezvousState.Error(err)
+      _onionState.value = res
+      return res
+    }
+    val ctrl = boundService?.torControlConnection
+    if (ctrl == null) {
+      val res = OnionRendezvousState.Error("Tor control connection unavailable")
+      _onionState.value = res
+      return res
+    }
+    return withContext(Dispatchers.IO) {
+      try {
+        activeOnionServiceId?.let { prev ->
+          try {
+            ctrl.delOnion(prev)
+          } catch (_: Exception) {
+          }
+        }
+        val reply = ctrl.addOnion(
+          "NEW:ED25519-V3",
+          mapOf(virtualPort to "127.0.0.1:$localPort"),
+          listOf("DiscardPK"),
+        )
+        val serviceId = (
+          reply["onionAddress"]
+            ?: reply["serviceID"]
+            ?: reply["ServiceID"]
+            ?: reply.values.firstOrNull()
+          )
+          ?.trim()
+          ?.removeSuffix(".onion")
+          ?.lowercase(Locale.US)
+          .orEmpty()
+        if (!TorBridgeProtocol.isValidOnionServiceId(serviceId)) {
+          val errState = OnionRendezvousState.Error("Tor did not return a valid v3 ServiceID")
+          _onionState.value = errState
+          return@withContext errState
+        }
+        activeOnionServiceId = serviceId
+        val active = OnionRendezvousState.Active(
+          onionUrl = "http://$serviceId.onion:$virtualPort",
+          serviceId = serviceId,
+          localPort = localPort,
+        )
+        _onionState.value = active
+        active
+      } catch (e: Exception) {
+        val errState = OnionRendezvousState.Error(e.message ?: "ADD_ONION failed")
+        _onionState.value = errState
+        errState
+      }
+    }
+  }
+
+  override suspend fun stopOnionRendezvous() {
+    val svcId = activeOnionServiceId ?: run {
+      _onionState.value = OnionRendezvousState.Idle
+      return
+    }
+    activeOnionServiceId = null
+    val ctrl = boundService?.torControlConnection
+    withContext(Dispatchers.IO) {
+      try {
+        ctrl?.delOnion(svcId)
+      } catch (_: Exception) {
+      }
+    }
+    _onionState.value = OnionRendezvousState.Idle
+  }
+
   @Synchronized
   override fun stop() {
+    activeOnionServiceId = null
+    _onionState.value = OnionRendezvousState.Idle
     val ctrl = boundService?.torControlConnection
     if (ctrl != null && eventListenerAttached) {
       try {

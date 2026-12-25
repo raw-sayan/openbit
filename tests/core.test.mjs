@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import * as nodeCrypto from "node:crypto";
 import { promisify } from "node:util";
 import { argon2idAsync as nobleArgon2idAsync } from "@noble/hashes/argon2.js";
@@ -82,30 +83,47 @@ import {
   wipeNwcConfig,
 } from "../bin/nwc.mjs";
 import {
+  DEFAULT_ESPLORA_MIRRORS,
+  DEFAULT_PRICE_FEEDS,
   SETTLEMENT_STATES,
+  addressToElectrumScripthash,
   applyBlockToLedgerState,
   btcToSats,
   buildBip21Uri,
   computePeerSafetyNumber,
   createSplitSnapshot,
   createTerminalLedgerState,
+  fetchBtcPriceUsd,
   getBlockExpectedSats,
   getBlockTargetKeyStatus,
   getBlockWalletUri,
   isPeerVerified,
+  parseElectrumUrl,
   parseInteractiveAmount,
   parseLightningInvoice,
   parseSatsInput,
   parseTerminalCryptoCommand,
   recordLocalSettlementVerification,
+  resetBtcPriceCache,
   resolveTargetAddressForBlock,
   satsToBtc,
+  selectRandomizedMirrors,
   splitAddressEdges,
   validateBtcAddress,
+  validateEsploraUrl,
   validateLightningBlockAmount,
   verifyPeerFingerprint,
   verifyTxOnMempool,
 } from "../bin/terminal-pay.mjs";
+import {
+  BLE_DEFAULT_MAX_HOPS,
+  BLE_MAX_FRAME_BYTES,
+  chunkBlePacket,
+  createBleGossipMesh,
+  decodeBleChunk,
+  deriveBleServiceUuid,
+  prepareBleRelayFrame,
+} from "../bin/ble-mesh.mjs";
 import {
   DEFAULT_NOSTR_FANOUT,
   DEFAULT_NOSTR_RELAYS,
@@ -119,6 +137,7 @@ import {
 } from "../bin/nostr-transport.mjs";
 import {
   TOR_EXPERT_BUNDLE_TARGETS,
+  buildTorBridgeArgs,
   createCliTransport,
   createSocksFetch,
   detectTorProxy,
@@ -129,7 +148,10 @@ import {
   parseProxyUrl,
   probeSocks5Port,
   resolveTorTransport,
+  torControlAddOnion,
+  torControlDelOnion,
   validateRelayEndpointUrl,
+  validateTorBridgeLine,
 } from "../bin/transport.mjs";
 import zlib from "node:zlib";
 import { WebSocketServer } from "ws";
@@ -5639,4 +5661,549 @@ test("Phase 2 regressions: wipeBundle after ratchet preserves tagKeyBytes, relay
     wipeIdentity(aliceId);
     await Promise.all(cluster.map((r) => r.close()));
   }
+});
+
+test("Phase 3: shared protocol-v4 BLE mesh & Electrum scripthash vectors + multi-hop gossip & anti-/drop-resurrection", () => {
+  const vectorsPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "vectors/protocol-v4.json",
+  );
+  const vec = JSON.parse(fs.readFileSync(vectorsPath, "utf8"));
+  const bleVec = vec.bleMesh;
+  assert.equal(deriveBleServiceUuid(bleVec.tagKeyHex, bleVec.dayBucket), bleVec.serviceUuid);
+  assert.equal(
+    deriveBleServiceUuid(bleVec.tagKeyHex, bleVec.dayBucket + 1),
+    bleVec.serviceUuidNext,
+  );
+
+  const single = chunkBlePacket({
+    ciphertext: bleVec.sampleCiphertext,
+    iv: bleVec.sampleIv,
+    tagKey: bleVec.tagKeyHex,
+    expiresAtMs: bleVec.expiresAtMs,
+    maxHops: BLE_DEFAULT_MAX_HOPS,
+    maxFrameBytes: BLE_MAX_FRAME_BYTES,
+  });
+  assert.equal(single.length, 1);
+  assert.equal(single[0].toString("hex"), bleVec.singleChunkHex);
+
+  const hop1 = prepareBleRelayFrame(single[0], { nowMs: bleVec.expiresAtMs - 10_000 });
+  assert.ok(hop1);
+  assert.equal(hop1.toString("hex"), bleVec.relayedHop1Hex);
+  const decodedHop1 = decodeBleChunk(hop1, bleVec.tagKeyHex, {
+    nowMs: bleVec.expiresAtMs - 10_000,
+  });
+  assert.equal(decodedHop1.valid, true);
+  assert.equal(decodedHop1.hopCount, 1);
+
+  const multi = chunkBlePacket({
+    ciphertext: bleVec.multiCiphertext,
+    iv: bleVec.sampleIv,
+    tagKey: bleVec.tagKeyHex,
+  });
+  assert.equal(multi.length, bleVec.multiChunksHex.length);
+  assert.ok(multi.every((c) => c.length <= BLE_MAX_FRAME_BYTES));
+  assert.deepEqual(
+    multi.map((c) => c.toString("hex")),
+    bleVec.multiChunksHex,
+  );
+
+  // Out-of-order reassembly + duplicate suppression + hop limit = 5
+  const mesh = createBleGossipMesh({ tagKey: bleVec.tagKeyHex });
+  const r1 = mesh.ingestChunk(multi[1], { fromPeer: "AA:BB:CC:DD:EE:01", nowMs: 1000 });
+  assert.equal(r1.accepted, true);
+  assert.equal(r1.reason, "buffered");
+  assert.ok(r1.relayFrame);
+  assert.equal(r1.relayFrame[2], 1);
+
+  // Duplicate chunk rejected via Bloom + LRU
+  const dup = mesh.ingestChunk(multi[1], { fromPeer: "AA:BB:CC:DD:EE:02", nowMs: 1000 });
+  assert.equal(dup.accepted, false);
+  assert.equal(dup.reason, "duplicate_chunk");
+
+  const r0 = mesh.ingestChunk(multi[0], { fromPeer: "AA:BB:CC:DD:EE:01", nowMs: 1000 });
+  assert.equal(r0.accepted, true);
+  assert.equal(r0.reason, "assembled");
+  assert.equal(r0.assembled.ciphertext, bleVec.multiCiphertext);
+  assert.equal(r0.assembled.iv, bleVec.sampleIv);
+
+  // Max hops = 5 stops further relay
+  let frame = Buffer.from(single[0]);
+  for (let h = 0; h < BLE_DEFAULT_MAX_HOPS; h++) {
+    frame = prepareBleRelayFrame(frame, { nowMs: bleVec.expiresAtMs - 10_000 });
+    assert.ok(frame);
+    assert.equal(frame[2], h + 1);
+  }
+  assert.equal(prepareBleRelayFrame(frame, { nowMs: bleVec.expiresAtMs - 10_000 }), null);
+
+  // Tampered payload or wrong key rejected by HMAC-SHA256
+  const tampered = Buffer.from(single[0]);
+  tampered[35] ^= 0xff;
+  assert.equal(
+    decodeBleChunk(tampered, bleVec.tagKeyHex, { nowMs: bleVec.expiresAtMs - 10_000 }).valid,
+    false,
+  );
+  assert.equal(
+    decodeBleChunk(single[0], "f".repeat(64), { nowMs: bleVec.expiresAtMs - 10_000 }).valid,
+    false,
+  );
+
+  // Expired /drop chunk rejected and tombstoned (anti-resurrection)
+  const expIngest = mesh.ingestChunk(single[0], { nowMs: bleVec.expiresAtMs + 1 });
+  assert.equal(expIngest.accepted, false);
+  assert.equal(expIngest.reason, "expired");
+  assert.equal(prepareBleRelayFrame(single[0], { nowMs: bleVec.expiresAtMs + 1 }), null);
+  mesh.wipe();
+
+  // Electrum scripthash vectors
+  const elecVec = vec.electrumScripthash;
+  assert.equal(addressToElectrumScripthash(elecVec.p2wpkhAddr), elecVec.p2wpkhScripthash);
+  assert.equal(addressToElectrumScripthash(elecVec.p2trAddr), elecVec.p2trScripthash);
+});
+
+test("Phase 3: Tor bridges (obfs4/Snowflake/injection block) & Tor v3 .onion rendezvous control protocol", async () => {
+  // CRLF / option injection blocked
+  assert.throws(() => validateTorBridgeLine("obfs4 1.2.3.4:443 ABC\nSocksPort 0.0.0.0:9050"));
+  assert.throws(() => validateTorBridgeLine("--SocksPort 9050"));
+
+  const fakePt = process.execPath; // exists on disk
+  const obfs4Args = buildTorBridgeArgs({
+    bridgeMode: "obfs4",
+    bridgeLines: [
+      "Bridge obfs4 198.51.100.1:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA cert=xyz iat-mode=0",
+    ],
+    transportPluginPath: fakePt,
+    findPtBinary: () => fakePt,
+  });
+  assert.ok(obfs4Args.includes("--UseBridges"));
+  assert.ok(obfs4Args.includes("--ClientTransportPlugin"));
+  assert.ok(obfs4Args.some((a) => a.startsWith("obfs4 exec ")));
+  assert.ok(obfs4Args.some((a) => a.startsWith("obfs4 198.51.100.1:443")));
+
+  const snowArgs = buildTorBridgeArgs({
+    bridgeMode: "snowflake",
+    bridgeLines: [],
+    findPtBinary: () => fakePt,
+  });
+  assert.ok(snowArgs.includes("--UseBridges"));
+  assert.ok(snowArgs.some((a) => a.startsWith("snowflake exec ")));
+  assert.ok(snowArgs.some((a) => a.startsWith("snowflake 192.0.2.")));
+
+  // Missing PT binary fails closed for obfs4/snowflake
+  assert.throws(
+    () =>
+      buildTorBridgeArgs({
+        bridgeMode: "snowflake",
+        bridgeLines: [],
+        findPtBinary: () => null,
+      }),
+    /pluggable transport/i,
+  );
+
+  // Vanilla custom bridge works without PT binary
+  const vanillaArgs = buildTorBridgeArgs({
+    bridgeMode: "custom",
+    bridgeLines: ["198.51.100.2:9001 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"],
+    findPtBinary: () => null,
+  });
+  assert.deepEqual(vanillaArgs, [
+    "--UseBridges",
+    "1",
+    "--Bridge",
+    "198.51.100.2:9001 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+  ]);
+
+  // Tor ControlPort ADD_ONION & DEL_ONION v3 rendezvous round-trip
+  const fakeServiceId = "a".repeat(56);
+  const commandsSeen = [];
+  const ctrlSrv = net.createServer((sock) => {
+    let buf = "";
+    sock.on("data", (d) => {
+      buf += d.toString("utf8");
+      while (buf.includes("\r\n")) {
+        const idx = buf.indexOf("\r\n");
+        const cmd = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        commandsSeen.push(cmd);
+        if (cmd.startsWith("AUTHENTICATE")) {
+          sock.write("250 OK\r\n");
+        } else if (cmd.startsWith("ADD_ONION NEW:ED25519-V3")) {
+          sock.write(`250-ServiceID=${fakeServiceId}\r\n250 OK\r\n`);
+        } else if (cmd.startsWith("DEL_ONION ")) {
+          sock.write("250 OK\r\n");
+        } else if (cmd === "QUIT") {
+          sock.write("250 closing connection\r\n");
+          sock.end();
+        } else {
+          sock.write("510 Unrecognized command\r\n");
+        }
+      }
+    });
+  });
+  await new Promise((resolve) => ctrlSrv.listen(0, "127.0.0.1", resolve));
+  const ctrlPort = ctrlSrv.address().port;
+  try {
+    const added = await torControlAddOnion({
+      controlPort: ctrlPort,
+      targetPort: 18787,
+      virtualPort: 8787,
+    });
+    assert.equal(added.serviceId, fakeServiceId);
+    assert.equal(added.onionUrl, `http://${fakeServiceId}.onion:8787`);
+    const deleted = await torControlDelOnion({
+      controlPort: ctrlPort,
+      serviceId: fakeServiceId,
+    });
+    assert.equal(deleted, true);
+    assert.ok(
+      commandsSeen.some((c) =>
+        c.includes("ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port=8787,127.0.0.1:18787"),
+      ),
+    );
+    assert.ok(commandsSeen.some((c) => c === `DEL_ONION ${fakeServiceId}`));
+  } finally {
+    ctrlSrv.close();
+  }
+});
+
+test("Phase 3: decentralized Esplora quorum + block-hash sanity check, Electrum over SOCKS5h, price median & Tor fail-closed", async () => {
+  const addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+  const txid = "d".repeat(64);
+  const realBlkHash = "1".repeat(64);
+  const rogueBlkHash = "9".repeat(64);
+
+  // 1. Default mirror pool includes clearnet + .onion; without proxy .onion filtered out
+  assert.ok(DEFAULT_ESPLORA_MIRRORS.some((m) => m.includes(".onion")));
+  const noProxyMirrors = selectRandomizedMirrors(DEFAULT_ESPLORA_MIRRORS, { hasProxy: false });
+  assert.ok(noProxyMirrors.length >= 4);
+  assert.ok(noProxyMirrors.every((m) => !m.includes(".onion")));
+  const withProxyMirrors = selectRandomizedMirrors(DEFAULT_ESPLORA_MIRRORS, { hasProxy: true });
+  assert.equal(withProxyMirrors.length, DEFAULT_ESPLORA_MIRRORS.length);
+  assert.throws(() => validateEsploraUrl("http://insecure.example/api", { hasProxy: false }));
+  assert.throws(() => validateEsploraUrl("http://abc.onion/api", { hasProxy: false }));
+
+  // 2. Fail-closed Tor check blocks clearnet Esplora when requireTor=true & hasProxy=false & allowDirect=false
+  const failClosedRes = await verifyTxOnMempool({
+    txid,
+    address: addr1,
+    minSats: 10_000,
+    hasProxy: false,
+    allowDirect: false,
+    requireTor: true,
+  });
+  assert.equal(failClosedRes.ok, false);
+  assert.equal(failClosedRes.state, SETTLEMENT_STATES.UNVERIFIED);
+  assert.match(failClosedRes.error, /fail-closed/i);
+
+  // 3. Multi-source Esplora quorum: 2 agreeing mirrors confirm, rogue 3rd mirror with different block_hash is outvoted
+  const mA = "https://mirror-a.example/api";
+  const mB = "https://mirror-b.example/api";
+  const mRogue = "https://mirror-rogue.example/api";
+  const quorumFetch = async (input) => {
+    const u = String(input);
+    const isRogue = u.startsWith(mRogue);
+    const bh = isRogue ? rogueBlkHash : realBlkHash;
+    if (u.endsWith(`/tx/${txid}`)) {
+      return new Response(
+        JSON.stringify({
+          txid,
+          vout: [{ scriptpubkey_address: addr1, value: 25_000 }],
+          status: { confirmed: true, block_height: 880_000, block_hash: bh },
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/block-height/880000")) {
+      return new Response(bh, { status: 200 });
+    }
+    if (u.endsWith(`/block/${bh}`)) {
+      return new Response(JSON.stringify({ id: bh, height: 880_000 }), { status: 200 });
+    }
+    if (u.endsWith("/blocks/tip/height")) {
+      return new Response(isRogue ? "880099" : "880002", { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+  const qOk = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      esploraMirrors: [mA, mB, mRogue],
+      minSources: 2,
+      hasProxy: false,
+    },
+    quorumFetch,
+  );
+  assert.equal(qOk.ok, true);
+  assert.equal(qOk.confirmed, true);
+  assert.equal(qOk.confirmations, 3); // rogue 880099 ignored!
+  assert.equal(qOk.blockHash, realBlkHash);
+  assert.equal(qOk.state, SETTLEMENT_STATES.CONFIRMED);
+
+  // 4. Split-brain: 2 mirrors disagree on block_hash -> must NOT mark CONFIRMED -> UNVERIFIED
+  const splitRes = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      esploraMirrors: [mA, mRogue],
+      minSources: 2,
+      hasProxy: false,
+    },
+    quorumFetch,
+  );
+  assert.equal(splitRes.ok, false);
+  assert.equal(splitRes.state, SETTLEMENT_STATES.UNVERIFIED);
+
+  // 5. Mirror whose /block-height/H disagrees with tx.status.block_hash fails header sanity check
+  const badHeaderFetch = async (input) => {
+    const u = String(input);
+    if (u.endsWith(`/tx/${txid}`)) {
+      return new Response(
+        JSON.stringify({
+          txid,
+          vout: [{ scriptpubkey_address: addr1, value: 25_000 }],
+          status: { confirmed: true, block_height: 880_000, block_hash: realBlkHash },
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/block-height/880000")) {
+      return new Response(rogueBlkHash, { status: 200 });
+    }
+    return new Response("880002", { status: 200 });
+  };
+  const badHdrRes = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      esploraMirrors: [mA, mB],
+      minSources: 2,
+      hasProxy: false,
+    },
+    badHeaderFetch,
+  );
+  assert.equal(badHdrRes.ok, false);
+  assert.equal(badHdrRes.state, SETTLEMENT_STATES.UNVERIFIED);
+
+  // 6. Electrum JSON-RPC over Tor SOCKS5h + 80-byte header double-SHA256 verification
+  assert.equal(parseElectrumUrl("electrum.example:50002")?.useTls, true);
+  const header80 = Buffer.alloc(80, 0x22);
+  const expectedBlkHash = Buffer.from(
+    createHash("sha256").update(createHash("sha256").update(header80).digest()).digest(),
+  )
+    .reverse()
+    .toString("hex");
+  const elecSrv = net.createServer((sock) => {
+    let buf = "";
+    sock.on("data", (d) => {
+      buf += d.toString("utf8");
+      while (buf.includes("\n")) {
+        const nl = buf.indexOf("\n");
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        let result = null;
+        if (req.method === "blockchain.headers.subscribe") {
+          result = { height: 880_005, hex: header80.toString("hex") };
+        } else if (req.method === "blockchain.scripthash.get_history") {
+          result = [{ tx_hash: txid, height: 880_000 }];
+        } else if (req.method === "blockchain.transaction.get") {
+          result = {
+            txid,
+            blockhash: expectedBlkHash,
+            vout: [{ value: 0.00025, scriptPubKey: { address: addr1 } }],
+          };
+        } else if (req.method === "blockchain.block.header") {
+          result = header80.toString("hex");
+        }
+        sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+      }
+    });
+  });
+  await new Promise((resolve) => elecSrv.listen(0, "127.0.0.1", resolve));
+  const elecPort = elecSrv.address().port;
+
+  // Minimal SOCKS5h proxy forwarding ATYP=0x03 "*.onion" to our local Electrum TCP server
+  let socksObservedOnion = false;
+  const socksSrv = net.createServer((client) => {
+    let stage = 0;
+    let upstream = null;
+    client.on("data", (chunk) => {
+      if (stage === 0) {
+        client.write(Buffer.from([0x05, 0x00]));
+        stage = 1;
+      } else if (stage === 1) {
+        const atyp = chunk[3];
+        if (atyp === 0x03) {
+          const len = chunk[4];
+          const host = chunk.subarray(5, 5 + len).toString("utf8");
+          if (host.endsWith(".onion")) socksObservedOnion = true;
+        }
+        upstream = net.connect(elecPort, "127.0.0.1", () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          stage = 2;
+        });
+        upstream.on("data", (uData) => client.write(uData));
+        upstream.on("close", () => client.end());
+        upstream.on("error", () => client.destroy());
+      } else if (stage === 2 && upstream) {
+        upstream.write(chunk);
+      }
+    });
+    client.on("close", () => upstream?.destroy());
+  });
+  await new Promise((resolve) => socksSrv.listen(0, "127.0.0.1", resolve));
+  const socksPort = socksSrv.address().port;
+
+  try {
+    const elecRes = await verifyTxOnMempool({
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      electrumUrl: "tcp://electrumtestaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion:50001",
+      esploraMirrors: [],
+      proxyUrl: `socks5h://127.0.0.1:${socksPort}`,
+      hasProxy: true,
+    });
+    assert.equal(socksObservedOnion, true);
+    assert.equal(elecRes.ok, true);
+    assert.equal(elecRes.confirmed, true);
+    assert.equal(elecRes.confirmations, 6);
+    assert.equal(elecRes.state, SETTLEMENT_STATES.FINAL);
+    assert.equal(elecRes.blockHash, expectedBlkHash);
+  } finally {
+    elecSrv.close();
+    socksSrv.close();
+  }
+
+  // 7. Decentralized BTC price feeds: median filters outlier & fail-closed without Tor
+  resetBtcPriceCache();
+  assert.equal(
+    await fetchBtcPriceUsd(fetch, { requireTor: true, hasProxy: false, allowDirect: false }),
+    null,
+  );
+  const priceFeeds = [
+    { name: "f1", url: "https://f1.example/p", parse: (d) => d.USD },
+    { name: "f2", url: "https://f2.example/p", parse: (d) => d.USD },
+    { name: "f3", url: "https://f3.example/p", parse: (d) => d.USD },
+  ];
+  const priceFetch = async (u) => {
+    if (String(u).includes("f1"))
+      return new Response(JSON.stringify({ USD: 95000 }), { status: 200 });
+    if (String(u).includes("f2"))
+      return new Response(JSON.stringify({ USD: 95500 }), { status: 200 });
+    return new Response(JSON.stringify({ USD: 999999 }), { status: 200 }); // rogue outlier
+  };
+  const usd = await fetchBtcPriceUsd(priceFetch, {
+    feeds: priceFeeds,
+    hasProxy: true,
+    requireTor: true,
+  });
+  assert.ok(usd === 95000 || usd === 95500);
+  assert.ok(DEFAULT_PRICE_FEEDS.length >= 4);
+  resetBtcPriceCache();
+});
+
+test("Phase 3 regressions: Esplora fallback beyond 3 mirrors, Electrum found=false disagreement, and --onion-rendezvous vs --proxy conflict", async () => {
+  const addr1 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+  const txid = "e".repeat(64);
+  const blkHash = "2".repeat(64);
+
+  // 1. Esplora pool falls back past first 3 mirrors if 2 of 4 fail with 503
+  const okM1 = "https://ok-1.example/api";
+  const okM2 = "https://ok-2.example/api";
+  const badM1 = "https://down-1.example/api";
+  const badM2 = "https://down-2.example/api";
+  const fallbackFetch = async (input) => {
+    const u = String(input);
+    if (u.startsWith(badM1) || u.startsWith(badM2)) {
+      return new Response("down", { status: 503 });
+    }
+    if (u.endsWith(`/tx/${txid}`)) {
+      return new Response(
+        JSON.stringify({
+          txid,
+          vout: [{ scriptpubkey_address: addr1, value: 25_000 }],
+          status: { confirmed: true, block_height: 880_000, block_hash: blkHash },
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/block-height/880000")) return new Response(blkHash, { status: 200 });
+    if (u.endsWith(`/block/${blkHash}`)) {
+      return new Response(JSON.stringify({ id: blkHash, height: 880_000 }), { status: 200 });
+    }
+    if (u.endsWith("/blocks/tip/height")) return new Response("880001", { status: 200 });
+    return new Response("Not found", { status: 404 });
+  };
+  const fbRes = await verifyTxOnMempool(
+    {
+      txid,
+      address: addr1,
+      minSats: 25_000,
+      esploraMirrors: [badM1, badM2, okM1, okM2],
+      minSources: 2,
+      hasProxy: false,
+    },
+    fallbackFetch,
+  );
+  assert.equal(fbRes.ok, true);
+  assert.equal(fbRes.state, SETTLEMENT_STATES.CONFIRMED);
+
+  // 2. Electrum explicitly reporting tx NOT in scripthash history prevents Esplora-only CONFIRMED
+  const emptyElecSrv = net.createServer((sock) => {
+    let buf = "";
+    sock.on("data", (d) => {
+      buf += d.toString("utf8");
+      while (buf.includes("\n")) {
+        const nl = buf.indexOf("\n");
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        const result =
+          req.method === "blockchain.headers.subscribe"
+            ? { height: 880_001 }
+            : req.method === "blockchain.scripthash.get_history"
+              ? []
+              : null;
+        sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+      }
+    });
+  });
+  await new Promise((resolve) => emptyElecSrv.listen(0, "127.0.0.1", resolve));
+  try {
+    const disagreeRes = await verifyTxOnMempool(
+      {
+        txid,
+        address: addr1,
+        minSats: 25_000,
+        electrumUrl: `tcp://127.0.0.1:${emptyElecSrv.address().port}`,
+        esploraMirrors: [okM1, okM2],
+        minSources: 2,
+        hasProxy: false,
+      },
+      fallbackFetch,
+    );
+    assert.equal(disagreeRes.ok, false);
+    assert.equal(disagreeRes.state, SETTLEMENT_STATES.UNVERIFIED);
+    assert.match(disagreeRes.verificationSource, /disagreement/i);
+  } finally {
+    emptyElecSrv.close();
+  }
+
+  // 3. resolveTorTransport rejects conflicting --proxy + enableControlPort (--onion-rendezvous)
+  await assert.rejects(
+    () =>
+      resolveTorTransport({
+        proxyUrl: "socks5h://127.0.0.1:9050",
+        enableControlPort: true,
+        probePort: async () => true,
+      }),
+    /ControlPort/i,
+  );
 });

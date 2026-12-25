@@ -532,6 +532,12 @@ async function startTerminalChat(
     showInvalid = false,
     defaultTtl = DEFAULT_MESSAGE_TTL_SEC,
     autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL,
+    torBridgeMode = "",
+    torBridgeLines = null,
+    torPtBin = "",
+    onionRendezvous = false,
+    esploraMirrors = null,
+    electrumUrl = "",
   } = {},
 ) {
   loadEnv();
@@ -554,22 +560,49 @@ async function startTerminalChat(
     process.env.OPENBIT_PROXY ||
     process.env.BITCHAIN_PROXY ||
     (allowDirect ? "" : cfg.proxyUrl || "");
-  const effectiveExplicitTor = explicitTor || Boolean(cfg.preferTor && !allowDirect);
-  const effectiveAllowDirect = allowDirect || (cfg.torMode === "direct" && !explicitTor);
+  const effectiveBridgeMode =
+    torBridgeMode || process.env.OPENBIT_TOR_BRIDGES?.trim() || cfg.bridgeMode || "off";
+  const effectiveBridgeLines =
+    Array.isArray(torBridgeLines) && torBridgeLines.length > 0
+      ? torBridgeLines
+      : process.env.OPENBIT_TOR_BRIDGE_LINES
+        ? process.env.OPENBIT_TOR_BRIDGE_LINES.split(/\r?\n|;/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : Array.isArray(cfg.bridgeLines)
+          ? cfg.bridgeLines
+          : [];
+  const effectiveTorPtBin =
+    torPtBin || process.env.OPENBIT_TOR_PT_BIN?.trim() || cfg.transportPluginPath || "";
+  const resolvedEsploraMirrors =
+    Array.isArray(esploraMirrors) && esploraMirrors.length > 0
+      ? esploraMirrors
+      : process.env.OPENBIT_ESPLORA_URLS
+        ? process.env.OPENBIT_ESPLORA_URLS.split(/[\s,;]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : null;
+  const resolvedElectrumUrl = electrumUrl || process.env.OPENBIT_ELECTRUM_URL?.trim() || "";
+  const effectiveExplicitTor =
+    explicitTor || onionRendezvous || Boolean(cfg.preferTor && !allowDirect);
+  const effectiveAllowDirect =
+    allowDirect || (cfg.torMode === "direct" && !explicitTor && !onionRendezvous);
   const hasCliOrEnvNostr = Boolean(nostrRelays || process.env.OPENBIT_NOSTR_RELAYS);
   const explicitLocalFallback =
     useLocal || (!resolvedRelay && !useSupabase && hasUrlEnv && !envUrl && !hasCliOrEnvNostr);
 
   let embeddedRelay = null;
-  if (explicitLocalFallback) {
+  if (explicitLocalFallback || onionRendezvous) {
     embeddedRelay = await startEmbeddedRelay();
     resolvedRelay = embeddedRelay.relayUrl;
-    if (embeddedRelay.reused) {
-      console.log(`${C.dim}Connected to local room server (${resolvedRelay})${C.reset}`);
-    } else {
-      console.log(
-        `${C.dim}Started local room server (${resolvedRelay}) — run "openbit setup" to chat across devices.${C.reset}`,
-      );
+    if (!onionRendezvous) {
+      if (embeddedRelay.reused) {
+        console.log(`${C.dim}Connected to local room server (${resolvedRelay})${C.reset}`);
+      } else {
+        console.log(
+          `${C.dim}Started local room server (${resolvedRelay}) — run "openbit setup" to chat across devices.${C.reset}`,
+        );
+      }
     }
   }
 
@@ -619,6 +652,10 @@ async function startTerminalChat(
       proxyUrl: configuredProxy,
       explicitTor: effectiveExplicitTor,
       allowDirect: effectiveAllowDirect,
+      bridgeMode: effectiveBridgeMode,
+      bridgeLines: effectiveBridgeLines,
+      transportPluginPath: effectiveTorPtBin,
+      enableControlPort: onionRendezvous,
       promptInstall: () =>
         promptPreRoomYesNo(
           `${C.bold}Tor is not installed on this PC.${C.reset} Download & verify official Tor runtime (~15 MB) from torproject.org? ${C.dim}[Y/n]${C.reset}: `,
@@ -656,8 +693,32 @@ async function startTerminalChat(
 
   let managedTorProcess = torResolution.managedTor;
   let resolvedProxy = torResolution.proxyUrl;
+  let activeOnionRendezvous = null;
+  if (onionRendezvous && embeddedRelay && managedTorProcess?.addOnion) {
+    try {
+      const localPort = Number(new URL(embeddedRelay.relayUrl).port || 8787);
+      activeOnionRendezvous = await managedTorProcess.addOnion(localPort, 8787);
+      console.log(
+        `${C.green}✓ Tor v3 .onion rendezvous active:${C.reset} ${C.bold}${activeOnionRendezvous.onionUrl}${C.reset}`,
+      );
+      console.log(
+        `${C.dim}Peers can join .onion-to-.onion via: openbit <invite> --relay ${activeOnionRendezvous.onionUrl}${C.reset}`,
+      );
+    } catch (err) {
+      console.log(
+        `${C.amber}⚠ Could not publish Tor v3 onion service: ${err instanceof Error ? err.message : String(err)}${C.reset}`,
+      );
+    }
+  }
   let transport = null;
   const stopManagedTor = () => {
+    try {
+      if (activeOnionRendezvous?.serviceId && managedTorProcess?.delOnion) {
+        void managedTorProcess.delOnion(activeOnionRendezvous.serviceId).catch(() => {});
+      }
+    } catch {
+      /* ignore */
+    }
     try {
       transport?.close?.();
     } catch {
@@ -1148,7 +1209,11 @@ async function startTerminalChat(
 
   function ensureBtcPrice() {
     if (btcPricePromise) return btcPricePromise;
-    btcPricePromise = fetchBtcPriceUsd(transport.fetcher)
+    btcPricePromise = fetchBtcPriceUsd(transport.fetcher, {
+      hasProxy: Boolean(resolvedProxy),
+      allowDirect: effectiveAllowDirect || torResolution.directFallback,
+      requireTor: true,
+    })
       .then((p) => {
         if (typeof p === "number" && p > 0) btcUsd = p;
         return btcUsd;
@@ -2991,7 +3056,31 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
   ${C.bold}/verifypeer${C.reset} [#N|@alias]      Verify peer key safety number out-of-band
   ${C.bold}/verify${C.reset}                      Check Merkle-DAG & ECDSA chain integrity
   ${C.bold}/tor${C.reset} [on|off|status|reset] Check Tor status or toggle the Tor kill switch
+  ${C.bold}/rendezvous${C.reset} [status|off]     Inspect or stop Tor v3 .onion peer rendezvous
   ${C.bold}/clear${C.reset}  ${C.bold}/lock${C.reset}  ${C.bold}/nuke${C.reset}  ${C.bold}/quit${C.reset}  Wipe scrollback / lock / nuke vault / exit`);
+      return;
+    }
+    if (text === "/rendezvous" || text.startsWith("/rendezvous ")) {
+      const sub = text.slice(11).trim().toLowerCase();
+      if (sub === "off") {
+        if (activeOnionRendezvous?.serviceId && managedTorProcess?.delOnion) {
+          await managedTorProcess.delOnion(activeOnionRendezvous.serviceId).catch(() => {});
+          activeOnionRendezvous = null;
+          logLine(`${C.amber}✓ Tor v3 .onion rendezvous stopped.${C.reset}`);
+        } else {
+          logLine(`${C.dim}No active Tor v3 .onion rendezvous.${C.reset}`);
+        }
+        return;
+      }
+      if (activeOnionRendezvous) {
+        logLine(
+          `${C.green}✓ Tor v3 .onion rendezvous:${C.reset} ${C.bold}${activeOnionRendezvous.onionUrl}${C.reset}\n  ${C.dim}Peers join via: openbit <invite> --relay ${activeOnionRendezvous.onionUrl}${C.reset}`,
+        );
+      } else {
+        logLine(
+          `${C.dim}No active .onion rendezvous. Launch with --onion-rendezvous to host a Tor v3 peer endpoint.${C.reset}`,
+        );
+      }
       return;
     }
     if (text === "/invite") {
@@ -3656,8 +3745,13 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
         const btcRpcUrl = process.env.OPENBIT_BTC_RPC_URL?.trim() || "";
         const btcRpcAuth = process.env.OPENBIT_BTC_RPC_AUTH?.trim() || "";
         const txFetcher = btcRpcUrl && isLoopbackEndpoint(btcRpcUrl) ? fetch : transport.fetcher;
+        const sourceLabel = btcRpcUrl
+          ? "Bitcoin Core RPC"
+          : resolvedElectrumUrl
+            ? "Electrum + Esplora quorum"
+            : "multi-source Esplora mirrors";
         const txSpin = startSpinner(
-          `Verifying txid against ${btcRpcUrl ? "Bitcoin Core RPC" : "mempool.space (provider-reported)"} (min ${formatSats(minSats)}, min ${minConfirmations} conf)…`,
+          `Verifying txid against ${sourceLabel} (min ${formatSats(minSats)}, min ${minConfirmations} conf)…`,
         );
         const prevLocal = ledgerState.localVerifications?.get(`${block.height}:${cryptoCmd.txid}`);
         const res = await verifyTxOnMempool(
@@ -3669,6 +3763,12 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
             previouslyConfirmed: Boolean(prevLocal?.verifiedOnChain),
             btcRpcUrl,
             btcRpcAuth,
+            electrumUrl: resolvedElectrumUrl,
+            esploraMirrors: resolvedEsploraMirrors,
+            hasProxy: Boolean(resolvedProxy),
+            allowDirect: effectiveAllowDirect || torResolution.directFallback,
+            requireTor: true,
+            proxyUrl: resolvedProxy,
             blockHash: cryptoCmd.blockHash ?? "",
           },
           txFetcher,
@@ -4223,6 +4323,11 @@ ${C.bold}Quick start:${C.reset}
   openbit 4829                    Create or join encrypted room #4829 via Tor
   openbit 4829 --direct           Disable Tor for this session (direct connection)
   openbit 4829 --tor              Require Tor strictly (fail-closed even if config=direct)
+  openbit --tor-bridges <mode>    Use Tor bridges (obfs4|snowflake|custom|off)
+  openbit --tor-bridge "<line>"   Add a custom Tor Bridge line (repeatable)
+  openbit --onion-rendezvous      Host a Tor v3 .onion peer-to-peer rendezvous endpoint
+  openbit --esplora <urls>        Comma-separated Esplora / Mempool mirrors for /verifytx
+  openbit --electrum <url>        Optional Electrum server (ssl://host:50002) over Tor
   openbit --nostr-relays <urls>   Comma-separated wss:// / .onion Nostr relay pool
   openbit 4829 --relay <url>      Connect through your own server or .onion URL
   openbit 4829 --local            Use local embedded room server (offline single-PC)
@@ -4254,6 +4359,12 @@ ${C.bold}Quick start:${C.reset}
   let showInvalid = false;
   let defaultTtl = DEFAULT_MESSAGE_TTL_SEC;
   let autoRekeyEvery = DEFAULT_AUTO_REKEY_INTERVAL;
+  let torBridgeMode = "";
+  const torBridgeLines = [];
+  let torPtBin = "";
+  let onionRendezvous = false;
+  let esploraMirrors = null;
+  let electrumUrl = "";
   const words = [];
 
   for (let i = 0; i < rawArgs.length; i++) {
@@ -4268,6 +4379,21 @@ ${C.bold}Quick start:${C.reset}
       explicitTor = true;
     } else if (a === "--direct") {
       allowDirect = true;
+    } else if (a === "--tor-bridges" && rawArgs[i + 1]) {
+      torBridgeMode = rawArgs[++i].trim().toLowerCase();
+    } else if (a === "--tor-bridge" && rawArgs[i + 1]) {
+      torBridgeLines.push(rawArgs[++i]);
+    } else if (a === "--tor-pt-bin" && rawArgs[i + 1]) {
+      torPtBin = rawArgs[++i];
+    } else if (a === "--onion-rendezvous") {
+      onionRendezvous = true;
+    } else if (a === "--esplora" && rawArgs[i + 1]) {
+      esploraMirrors = rawArgs[++i]
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (a === "--electrum" && rawArgs[i + 1]) {
+      electrumUrl = rawArgs[++i];
     } else if (a === "--allow-legacy-v2") {
       allowLegacyV2 = true;
     } else if (a === "--allow-unverified-pay") {
@@ -4340,6 +4466,12 @@ ${C.bold}Quick start:${C.reset}
     showInvalid,
     defaultTtl,
     autoRekeyEvery,
+    torBridgeMode,
+    torBridgeLines,
+    torPtBin,
+    onionRendezvous,
+    esploraMirrors,
+    electrumUrl,
   });
 }
 

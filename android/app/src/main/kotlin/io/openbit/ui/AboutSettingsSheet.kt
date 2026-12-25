@@ -59,8 +59,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.openbit.ChatStyle
 import io.openbit.MainUiState
+import io.openbit.net.BleMeshStatus
 import io.openbit.net.NostrMeshProtocol
 import io.openbit.net.Socks5HttpClient
+import io.openbit.net.TorBridgeMode
+import io.openbit.net.TorBridgeProtocol
 import io.openbit.net.TorMode
 import io.openbit.net.TorState
 import io.openbit.net.TransportBackend
@@ -79,6 +82,15 @@ fun AboutSettingsSheet(
     backend: TransportBackend,
     nostrRelays: List<String>,
   ) -> Unit,
+  onToggleBleMesh: (Boolean) -> Unit = {},
+  onSaveBridgeAndBitcoin: (
+    torBridgeMode: TorBridgeMode,
+    torBridgeLines: List<String>,
+    torPtPath: String,
+    esploraMirrors: List<String>,
+    electrumUrl: String,
+    btcRpcUrl: String,
+  ) -> Unit = { _, _, _, _, _, _ -> },
   onSetChatStyle: (ChatStyle) -> Unit,
   onSetDefaultTtl: (Int?) -> Unit,
   onSetAutoRekeyEvery: (Int) -> Unit,
@@ -111,6 +123,25 @@ fun AboutSettingsSheet(
   var proxyDraft by remember(ts.proxyUrl) {
     mutableStateOf(ts.proxyUrl)
   }
+  var bridgeModeDraft by remember(ts.torBridgeMode) {
+    mutableStateOf(ts.torBridgeMode)
+  }
+  var bridgeLinesDraft by remember(ts.torBridgeLines) {
+    mutableStateOf(ts.torBridgeLines.joinToString("\n"))
+  }
+  var ptPathDraft by remember(ts.torPtPath) {
+    mutableStateOf(ts.torPtPath)
+  }
+  var esploraDraft by remember(ts.esploraMirrors) {
+    mutableStateOf(ts.esploraMirrors.joinToString("\n"))
+  }
+  var electrumDraft by remember(ts.electrumUrl) {
+    mutableStateOf(ts.electrumUrl)
+  }
+  var btcRpcDraft by remember(ts.btcRpcUrl) {
+    mutableStateOf(ts.btcRpcUrl)
+  }
+  var btcVerifyStatusMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
   Dialog(
     onDismissRequest = onDismiss,
@@ -429,6 +460,152 @@ fun AboutSettingsSheet(
                 modifier = Modifier.fillMaxWidth(),
               ) {
                 Text("Save Network Settings", fontWeight = FontWeight.Bold)
+              }
+
+              SettingSwitchRow(
+                title = "Offline Bluetooth Mesh",
+                subtitle = when (val bs = state.bleStatus) {
+                  is BleMeshStatus.Active -> "Active · ${bs.peerCount} peer(s) · ${bs.relayedCount} relayed"
+                  is BleMeshStatus.PermissionRequired -> "Needs Bluetooth permission when enabled"
+                  is BleMeshStatus.Unavailable -> bs.reason
+                  BleMeshStatus.Disabled -> "Off · zero extra permissions at startup"
+                },
+                checked = ts.bleMeshEnabled,
+                onCheckedChange = onToggleBleMesh,
+                activeColor = OpenBitColors.Cyan,
+              )
+            }
+          }
+
+          // 2b. Tor Bridges & Multi-Node Bitcoin Verification
+          Surface(
+            color = OpenBitColors.Surface,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.dp, OpenBitColors.Border, RoundedCornerShape(16.dp)),
+          ) {
+            Column(
+              modifier = Modifier.padding(14.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Text(
+                text = "Tor Bridges & Bitcoin Nodes",
+                color = OpenBitColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.5.sp,
+              )
+              Text("Tor Bridges (Censorship Bypass)", color = OpenBitColors.TextMuted, fontSize = 12.sp)
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                listOf(
+                  TorBridgeMode.OFF to "Off",
+                  TorBridgeMode.OBFS4 to "obfs4",
+                  TorBridgeMode.SNOWFLAKE to "Snowflake",
+                  TorBridgeMode.CUSTOM to "Custom",
+                ).forEach { (mode, label) ->
+                  SegmentPill(
+                    label = label,
+                    selected = bridgeModeDraft == mode,
+                    onClick = { bridgeModeDraft = mode },
+                    modifier = Modifier.weight(1f),
+                  )
+                }
+              }
+              if (bridgeModeDraft != TorBridgeMode.OFF) {
+                OutlinedTextField(
+                  value = bridgeLinesDraft,
+                  onValueChange = { bridgeLinesDraft = it },
+                  label = {
+                    Text(
+                      if (bridgeModeDraft == TorBridgeMode.SNOWFLAKE) {
+                        "Bridge lines (leave blank for default Snowflake)"
+                      } else {
+                        "Bridge lines (1 per line)"
+                      },
+                    )
+                  },
+                  minLines = 2,
+                  maxLines = 4,
+                  modifier = Modifier.fillMaxWidth(),
+                )
+                if (bridgeModeDraft == TorBridgeMode.OBFS4 || bridgeModeDraft == TorBridgeMode.SNOWFLAKE) {
+                  OutlinedTextField(
+                    value = ptPathDraft,
+                    onValueChange = { ptPathDraft = it },
+                    label = { Text("Pluggable Transport binary path (or use Orbot proxy)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                  )
+                }
+              }
+
+              OutlinedTextField(
+                value = esploraDraft,
+                onValueChange = { esploraDraft = it },
+                label = { Text("Esplora / Mempool Mirrors (1 per line)") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth(),
+              )
+              OutlinedTextField(
+                value = electrumDraft,
+                onValueChange = { electrumDraft = it },
+                label = { Text("Optional Electrum Server (ssl://host:50002)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+              )
+              OutlinedTextField(
+                value = btcRpcDraft,
+                onValueChange = { btcRpcDraft = it },
+                label = { Text("Optional Bitcoin Core RPC (https:// or .onion)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+              )
+              if (btcVerifyStatusMsg != null) {
+                val (msg, isErr) = btcVerifyStatusMsg!!
+                Text(
+                  text = msg,
+                  color = if (isErr) OpenBitColors.Alert else OpenBitColors.Green,
+                  fontSize = 12.sp,
+                )
+              }
+              OutlinedButton(
+                onClick = {
+                  val lines = bridgeLinesDraft.split(Regex("[\\r\\n]+")).map { it.trim() }.filter { it.isNotEmpty() }
+                  val mirrors = esploraDraft.split(Regex("[\\r\\n,;]+")).map { it.trim() }.filter { it.isNotEmpty() }
+                  try {
+                    val hasProxy = ts.torMode != TorMode.DIRECT
+                    val cfg = io.openbit.net.TorBridgeConfig(bridgeModeDraft, lines, ptPathDraft.trim())
+                    TorBridgeProtocol.buildTorrcContent(
+                      cfg,
+                      requirePtBinary = ts.torMode == TorMode.BUILTIN,
+                    )
+                    mirrors.forEach {
+                      if (!it.lowercase().contains(".onion") || hasProxy) {
+                        TransportClient.validateEsploraUrl(it, hasProxy)
+                      }
+                    }
+                    if (electrumDraft.trim().isNotEmpty()) TransportClient.parseElectrumUrl(electrumDraft)
+                    if (btcRpcDraft.trim().isNotEmpty()) TransportClient.validateRelayUrl(btcRpcDraft, hasProxy)
+                    btcVerifyStatusMsg = "Bridge & Bitcoin node settings saved." to false
+                    onSaveBridgeAndBitcoin(
+                      bridgeModeDraft,
+                      lines,
+                      ptPathDraft.trim(),
+                      mirrors.ifEmpty { TransportClient.DEFAULT_ESPLORA_MIRRORS },
+                      electrumDraft.trim(),
+                      btcRpcDraft.trim(),
+                    )
+                  } catch (e: Exception) {
+                    btcVerifyStatusMsg = (e.message ?: "Invalid bridge or Bitcoin node settings") to true
+                  }
+                },
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Text("Save Bridges & Node Settings", color = OpenBitColors.Green, fontWeight = FontWeight.SemiBold)
               }
             }
           }

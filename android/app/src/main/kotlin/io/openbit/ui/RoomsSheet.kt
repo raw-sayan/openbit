@@ -22,11 +22,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -53,6 +55,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.openbit.MainUiState
+import io.openbit.net.BleMeshStatus
+import io.openbit.net.OnionRendezvousState
 import io.openbit.net.TorMode
 import io.openbit.net.TorState
 import io.openbit.net.TransportBackend
@@ -65,11 +69,14 @@ fun RoomsSheet(
   onNewPrivateRoom: () -> Unit,
   onJoinRoom: (roomInput: String, passcode: String, nick: String) -> Unit,
   onSetTorMode: (TorMode) -> Unit,
+  onToggleBleMesh: (Boolean) -> Unit = {},
+  onToggleOnionRendezvous: (Boolean) -> Unit = {},
 ) {
   val context = LocalContext.current
   var joinInput by remember { mutableStateOf("") }
   var showInviteQr by remember { mutableStateOf(false) }
   var copiedBanner by remember { mutableStateOf(false) }
+  var copiedOnionBanner by remember { mutableStateOf(false) }
 
   Dialog(
     onDismissRequest = onDismiss,
@@ -331,6 +338,99 @@ fun RoomsSheet(
                   checkedTrackColor = OpenBitColors.Green,
                 ),
               )
+            }
+
+            // Opt-in Offline Bluetooth Mesh (zero extra permissions unless toggled on)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Icon(
+                imageVector = Icons.Filled.Bluetooth,
+                contentDescription = null,
+                tint = if (state.transportSettings.bleMeshEnabled) OpenBitColors.Cyan else OpenBitColors.TextMuted,
+                modifier = Modifier.size(20.dp),
+              )
+              Spacer(modifier = Modifier.width(12.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Offline Bluetooth Mesh",
+                  color = OpenBitColors.TextPrimary,
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 14.sp,
+                )
+                val bleDesc = when (val bs = state.bleStatus) {
+                  is BleMeshStatus.Active -> "Active · ${bs.peerCount} peer(s) · ${bs.relayedCount} relayed (max 5 hops)"
+                  is BleMeshStatus.PermissionRequired -> "Bluetooth permission required when enabled"
+                  is BleMeshStatus.Unavailable -> bs.reason
+                  BleMeshStatus.Disabled -> if (state.transportSettings.bleMeshEnabled) {
+                    "Standby (starts inside room)"
+                  } else {
+                    "Off · zero extra permissions"
+                  }
+                }
+                Text(text = bleDesc, color = OpenBitColors.TextMuted, fontSize = 12.sp)
+              }
+              Switch(
+                checked = state.transportSettings.bleMeshEnabled,
+                onCheckedChange = { checked -> onToggleBleMesh(checked) },
+                colors = SwitchDefaults.colors(
+                  checkedThumbColor = OpenBitColors.Bg,
+                  checkedTrackColor = OpenBitColors.Cyan,
+                ),
+              )
+            }
+
+            // Optional Tor v3 .onion Peer Rendezvous
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Icon(
+                imageVector = Icons.Filled.VisibilityOff,
+                contentDescription = null,
+                tint = if (state.onionRendezvousState is OnionRendezvousState.Active) OpenBitColors.Green else OpenBitColors.TextMuted,
+                modifier = Modifier.size(20.dp),
+              )
+              Spacer(modifier = Modifier.width(12.dp))
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Tor v3 .onion Rendezvous",
+                  color = OpenBitColors.TextPrimary,
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 14.sp,
+                )
+                val onionDesc = when (val os = state.onionRendezvousState) {
+                  is OnionRendezvousState.Active -> os.onionUrl
+                  OnionRendezvousState.Starting -> "Publishing ephemeral v3 .onion…"
+                  is OnionRendezvousState.Error -> os.message
+                  OnionRendezvousState.Idle -> "Direct .onion-to-.onion host (no Nostr relays)"
+                }
+                Text(
+                  text = onionDesc,
+                  color = OpenBitColors.TextMuted,
+                  fontFamily = if (state.onionRendezvousState is OnionRendezvousState.Active) FontFamily.Monospace else FontFamily.Default,
+                  fontSize = 11.5.sp,
+                )
+              }
+              Switch(
+                checked = state.onionRendezvousState is OnionRendezvousState.Active ||
+                  state.onionRendezvousState is OnionRendezvousState.Starting,
+                onCheckedChange = { checked -> onToggleOnionRendezvous(checked) },
+                colors = SwitchDefaults.colors(
+                  checkedThumbColor = OpenBitColors.Bg,
+                  checkedTrackColor = OpenBitColors.Green,
+                ),
+              )
+            }
+            val activeOnion = state.onionRendezvousState as? OnionRendezvousState.Active
+            if (activeOnion != null) {
+              OutlinedButton(
+                onClick = {
+                  val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                  cm?.setPrimaryClip(ClipData.newPlainText("OpenBit Onion Rendezvous", activeOnion.onionUrl))
+                  copiedOnionBanner = true
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+              ) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (copiedOnionBanner) "Copied .onion URL!" else "Copy .onion Peer URL", fontSize = 12.sp)
+              }
             }
           }
         }

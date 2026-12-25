@@ -5,9 +5,13 @@ import io.openbit.btc.BtcEngine
 import io.openbit.btc.DEFAULT_MIN_CONFIRMATIONS
 import io.openbit.btc.FINAL_CONFIRMATIONS
 import io.openbit.btc.MAX_BTC_SATS
+import io.openbit.btc.SATS_PER_BTC
 import io.openbit.btc.SettlementState
 import io.openbit.crypto.CryptoEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -23,17 +27,23 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
 import java.net.URL
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 private const val MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 private val HEADER_NAME_RE = Regex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
@@ -115,6 +125,8 @@ data class VerifyChainResult(
   @SerialName("broken_at") val brokenAt: Long? = null,
 )
 
+data class ElectrumEndpoint(val host: String, val port: Int, val useTls: Boolean, val url: String)
+
 data class MempoolVerifyResult(
   val ok: Boolean,
   val found: Boolean,
@@ -126,8 +138,10 @@ data class MempoolVerifyResult(
   val confirmations: Int = 0,
   val minConfirmations: Int = DEFAULT_MIN_CONFIRMATIONS,
   val state: SettlementState = SettlementState.INVALID,
-  val verificationSource: String = "mempool.space (provider-reported)",
+  val verificationSource: String = "esplora-quorum (provider-reported)",
   val authoritative: Boolean = false,
+  val blockHeight: Long? = null,
+  val blockHash: String? = null,
   val error: String? = null,
 )
 
@@ -353,15 +367,114 @@ class TransportClient(
   val backend: TransportBackend = TransportBackend.SUPABASE,
   val nostrRelays: List<String>? = null,
   val allowDirect: Boolean = false,
+  val esploraMirrors: List<String>? = null,
+  val electrumUrl: String = "",
+  val btcRpcUrl: String = "",
+  val btcRpcAuth: String = "",
 ) {
   companion object {
     const val DEFAULT_SUPABASE_URL = "https://ysibtufnczfizyxwdkzt.supabase.co"
     const val DEFAULT_SUPABASE_KEY = "sb_publishable_KHycO2YnnoskJZbYdGP_8A_d3A4OO-7"
     const val DEFAULT_TOR_PROXY = "socks5h://127.0.0.1:9050"
 
+    val DEFAULT_ESPLORA_MIRRORS = listOf(
+      "https://mempool.space/api",
+      "https://blockstream.info/api",
+      "https://mempool.emzy.de/api",
+      "https://mempool.bisq.services/api",
+      "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/api",
+      "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api",
+    )
+
+    val DEFAULT_PRICE_FEED_URLS = listOf(
+      "https://mempool.space/api/v1/prices",
+      "https://mempool.emzy.de/api/v1/prices",
+      "https://api.coinbase.com/v2/prices/BTC-USD/spot",
+      "https://api.kraken.com/0/public/Ticker?pair=XBTUSD",
+      "https://www.bitstamp.net/api/v2/ticker/btcusd/",
+    )
+
+    private val rng = SecureRandom()
+
     fun isLoopbackHost(host: String): Boolean {
       val h = host.lowercase(Locale.US)
       return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" || h == "10.0.2.2"
+    }
+
+    fun isLoopbackUrl(rawUrl: String): Boolean {
+      return try {
+        isLoopbackHost(URI(rawUrl.trim()).host.orEmpty())
+      } catch (_: Exception) {
+        false
+      }
+    }
+
+    fun validateEsploraUrl(rawUrl: String, hasProxy: Boolean): String {
+      val clean = rawUrl.trim().trimEnd('/')
+      if (clean.isEmpty()) return ""
+      val uri = URI(clean)
+      val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+      val host = uri.host?.lowercase(Locale.US).orEmpty()
+      require(host.isNotEmpty()) { "Invalid Esplora URL: '$rawUrl'" }
+      if (scheme == "https") {
+        if (host.endsWith(".onion") && !hasProxy) {
+          throw IllegalArgumentException("Refusing .onion Esplora mirror without Tor proxy (fail-closed)")
+        }
+        return clean
+      }
+      if (scheme == "http") {
+        if (isLoopbackHost(host)) return clean
+        if (host.endsWith(".onion")) {
+          require(hasProxy) { "Refusing .onion Esplora mirror without Tor proxy (fail-closed)" }
+          return clean
+        }
+        throw IllegalArgumentException("Refusing cleartext http:// Esplora mirror '$clean' — HTTPS or .onion required")
+      }
+      throw IllegalArgumentException("Unsupported Esplora scheme '$scheme'")
+    }
+
+    fun selectRandomizedMirrors(
+      mirrors: List<String> = DEFAULT_ESPLORA_MIRRORS,
+      hasProxy: Boolean,
+      count: Int = mirrors.size,
+    ): List<String> {
+      val eligible = ArrayList<String>()
+      val seen = HashSet<String>()
+      for (raw in mirrors) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) continue
+        val isOnion = try {
+          URI(trimmed).host?.lowercase(Locale.US)?.endsWith(".onion") == true
+        } catch (_: Exception) {
+          false
+        }
+        if (isOnion && !hasProxy) continue
+        val clean = validateEsploraUrl(trimmed, hasProxy)
+        if (clean.isNotEmpty() && seen.add(clean)) eligible.add(clean)
+      }
+      for (i in eligible.size - 1 downTo 1) {
+        val j = rng.nextInt(i + 1)
+        val tmp = eligible[i]
+        eligible[i] = eligible[j]
+        eligible[j] = tmp
+      }
+      return eligible.take(maxOf(0, count))
+    }
+
+    fun parseElectrumUrl(raw: String): ElectrumEndpoint? {
+      val clean = raw.trim()
+      if (clean.isEmpty()) return null
+      val normalized = if (clean.contains("://")) clean else "ssl://$clean"
+      val uri = URI(normalized)
+      val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+      require(scheme == "ssl" || scheme == "tls" || scheme == "tcp") {
+        "Unsupported Electrum scheme '$scheme' — expected ssl:// or tcp://"
+      }
+      val host = uri.host ?: throw IllegalArgumentException("Electrum host is required")
+      val useTls = scheme == "ssl" || scheme == "tls"
+      val port = if (uri.port > 0) uri.port else if (useTls) 50002 else 50001
+      require(port in 1..65535) { "Invalid Electrum port: $port" }
+      return ElectrumEndpoint(host, port, useTls, "${if (useTls) "ssl" else "tcp"}://$host:$port")
     }
 
     fun validateRelayUrl(rawUrl: String, hasProxy: Boolean): String {
@@ -672,67 +785,109 @@ class TransportClient(
     return rows.firstOrNull() ?: throw IllegalStateException("Verify chain failed")
   }
 
-  suspend fun fetchBtcPriceUsd(): Double? {
+  private val priceCacheLock = Any()
+  private var cachedBtcUsd: Pair<Double, Long>? = null
+
+  private fun parsePriceResponse(url: String, body: String): Double? {
     return try {
-      val res = httpRequest("https://mempool.space/api/v1/prices")
-      if (res.status !in 200..299) return null
-      val obj = json.parseToJsonElement(res.body).jsonObject
-      obj["USD"]?.jsonPrimitive?.doubleOrNull
+      val obj = json.parseToJsonElement(body).jsonObject
+      when {
+        url.contains("coinbase.com") ->
+          obj["data"]?.jsonObject?.get("amount")?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+        url.contains("kraken.com") ->
+          obj["result"]?.jsonObject?.get("XXBTZUSD")?.jsonObject?.get("c")
+            ?.jsonArray?.firstOrNull()?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+        url.contains("bitstamp.net") ->
+          obj["last"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+        else -> obj["USD"]?.jsonPrimitive?.doubleOrNull
+      }?.takeIf { it.isFinite() && it > 0.0 }
     } catch (_: Exception) {
       null
     }
   }
 
-  suspend fun verifyTxOnMempool(
-    txid: String,
-    address: String,
-    minSats: Long,
-    minConfirmations: Int = DEFAULT_MIN_CONFIRMATIONS,
-    previouslyConfirmed: Boolean = false,
-  ): MempoolVerifyResult {
-    val cleanTx = txid.trim().lowercase(Locale.US)
-    if (!BtcEngine.isValidTxId(cleanTx)) {
-      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = "Invalid 64-hex Bitcoin txid")
+  suspend fun fetchBtcPriceUsd(
+    feedUrls: List<String> = DEFAULT_PRICE_FEED_URLS,
+  ): Double? {
+    if (proxyEndpoint == null && !allowDirect && feedUrls.any { !isLoopbackUrl(it) }) {
+      return null
     }
-    val addrCheck = BtcEngine.validateBtcAddress(address)
-    if (addrCheck !is BtcAddressResult.Valid) {
-      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = "Invalid mainnet address")
+    val now = System.currentTimeMillis()
+    synchronized(priceCacheLock) {
+      val cur = cachedBtcUsd
+      if (cur != null && now - cur.second < 60_000L) return cur.first
     }
-    val reqConf = minConfirmations.coerceAtLeast(1)
+    val shuffled = feedUrls.toMutableList()
+    for (i in shuffled.size - 1 downTo 1) {
+      val j = rng.nextInt(i + 1)
+      val tmp = shuffled[i]
+      shuffled[i] = shuffled[j]
+      shuffled[j] = tmp
+    }
+    val selected = shuffled.take(minOf(3, shuffled.size))
+    val prices = coroutineScope {
+      selected.map { url ->
+        async {
+          try {
+            val res = httpRequest(url)
+            if (res.status in 200..299) parsePriceResponse(url, res.body) else null
+          } catch (_: Exception) {
+            null
+          }
+        }
+      }.awaitAll().filterNotNull().sorted()
+    }
+    if (prices.isEmpty()) return synchronized(priceCacheLock) { cachedBtcUsd?.first }
+    val median = prices[prices.size / 2]
+    val consistent = prices.filter { abs(it - median) / median <= 0.15 }
+    val finalList = consistent.ifEmpty { listOf(median) }
+    val chosen = finalList[finalList.size / 2]
+    synchronized(priceCacheLock) {
+      cachedBtcUsd = chosen to now
+    }
+    return chosen
+  }
+
+  private sealed interface MirrorCheckResult {
+    data class Found(
+      val mirror: String,
+      val paidSats: Long,
+      val rawConfirmed: Boolean,
+      val blockHeight: Long?,
+      val blockHash: String?,
+      val confirmations: Int,
+    ) : MirrorCheckResult
+    data class NotFound(val mirror: String) : MirrorCheckResult
+    data class Mismatch(val mirror: String, val error: String) : MirrorCheckResult
+    data class Error(val mirror: String, val error: String) : MirrorCheckResult
+  }
+
+  private suspend fun querySingleEsploraMirror(
+    mirrorBase: String,
+    cleanTx: String,
+    targetAddress: String,
+    normBlockHash: String?,
+  ): MirrorCheckResult {
+    val base = mirrorBase.trimEnd('/')
     return try {
-      val txRes = httpRequest("https://mempool.space/api/tx/$cleanTx")
-      if (txRes.status == 404) {
-        return MempoolVerifyResult(
-          ok = false,
-          found = false,
-          txid = cleanTx,
-          state = if (previouslyConfirmed) SettlementState.UNVERIFIED else SettlementState.INVALID,
-          error = if (previouslyConfirmed) {
-            "Transaction missing on third-party provider (kept UNVERIFIED; use Bitcoin Core RPC for authoritative reorg check)"
-          } else {
-            "Transaction not found on mempool.space yet"
-          },
-        )
+      val (txRes, tipRes) = coroutineScope {
+        val txDef = async { httpRequest("$base/tx/$cleanTx") }
+        val tipDef = async {
+          try {
+            httpRequest("$base/blocks/tip/height")
+          } catch (_: Exception) {
+            null
+          }
+        }
+        txDef.await() to tipDef.await()
       }
-      if (txRes.status !in 200..299) {
-        return MempoolVerifyResult(
-          ok = false,
-          found = false,
-          txid = cleanTx,
-          state = SettlementState.UNVERIFIED,
-          error = "Mempool API returned HTTP ${txRes.status}",
-        )
-      }
+      if (txRes.status == 404) return MirrorCheckResult.NotFound(base)
+      if (txRes.status !in 200..299) return MirrorCheckResult.Error(base, "HTTP ${txRes.status}")
+
       val txJson = json.parseToJsonElement(txRes.body).jsonObject
       val returnedTxid = txJson["txid"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
       if (returnedTxid != null && returnedTxid != cleanTx) {
-        return MempoolVerifyResult(
-          ok = false,
-          found = false,
-          txid = cleanTx,
-          state = SettlementState.INVALID,
-          error = "Mempool API returned mismatched transaction ID",
-        )
+        return MirrorCheckResult.Mismatch(base, "Mismatched txid")
       }
       val vout = txJson["vout"] as? JsonArray ?: JsonArray(emptyList())
       var paidSats = 0L
@@ -740,24 +895,353 @@ class TransportClient(
         val vo = item as? JsonObject ?: continue
         val outAddr = vo["scriptpubkey_address"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
         val valSats = vo["value"]?.jsonPrimitive?.longOrNull ?: 0L
-        if (outAddr == addrCheck.address && valSats in 1L..MAX_BTC_SATS) {
+        if (outAddr == targetAddress && valSats in 1L..MAX_BTC_SATS) {
           paidSats += valSats
         }
       }
       val statusObj = txJson["status"]?.jsonObject
       val rawConfirmed = statusObj?.get("confirmed")?.jsonPrimitive?.content == "true"
       val blockHeight = statusObj?.get("block_height")?.jsonPrimitive?.longOrNull
-      var confirmations = 0
+      val reportedHash = statusObj?.get("block_hash")?.jsonPrimitive?.contentOrNull
+        ?.trim()?.lowercase(Locale.US)?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
+
+      if (rawConfirmed && normBlockHash != null && reportedHash != null && reportedHash != normBlockHash) {
+        return MirrorCheckResult.Error(base, "Block hash disagrees with expected blockHash")
+      }
+
+      var verifiedBlockHash = reportedHash
       if (rawConfirmed && blockHeight != null) {
-        val tipRes = httpRequest("https://mempool.space/api/blocks/tip/height")
-        if (tipRes.status in 200..299) {
-          val tipHeight = tipRes.body.trim().toLongOrNull()
-          if (tipHeight != null && tipHeight >= blockHeight) {
-            confirmations = (tipHeight - blockHeight + 1).toInt()
+        val heightHashRes = try {
+          httpRequest("$base/block-height/$blockHeight")
+        } catch (_: Exception) {
+          null
+        }
+        if (heightHashRes != null && heightHashRes.status in 200..299) {
+          val hTxt = heightHashRes.body.trim().lowercase(Locale.US)
+          if (Regex("^[0-9a-f]{64}$").matches(hTxt)) {
+            if (reportedHash != null && hTxt != reportedHash) {
+              return MirrorCheckResult.Error(base, "Block height hash disagrees with tx block_hash")
+            }
+            verifiedBlockHash = hTxt
+          }
+        } else if (reportedHash != null && heightHashRes?.status == 404) {
+          return MirrorCheckResult.Error(base, "Mirror failed block-height header sanity check")
+        }
+        if (verifiedBlockHash != null) {
+          val blkRes = try {
+            httpRequest("$base/block/$verifiedBlockHash")
+          } catch (_: Exception) {
+            null
+          }
+          if (blkRes != null && blkRes.status in 200..299) {
+            try {
+              val blkJson = json.parseToJsonElement(blkRes.body).jsonObject
+              val blkId = blkJson["id"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US) ?: verifiedBlockHash
+              val blkH = blkJson["height"]?.jsonPrimitive?.longOrNull ?: blockHeight
+              if (blkId != verifiedBlockHash || blkH != blockHeight) {
+                return MirrorCheckResult.Error(base, "Block header metadata mismatch")
+              }
+            } catch (_: Exception) {
+            }
           }
         }
-        if (confirmations == 0) confirmations = 1
       }
+
+      var confirmations = 0
+      if (rawConfirmed && blockHeight != null) {
+        val tipHeight = if (tipRes != null && tipRes.status in 200..299) {
+          tipRes.body.trim().toLongOrNull()
+        } else {
+          null
+        }
+        confirmations = if (tipHeight != null && tipHeight >= blockHeight) {
+          (tipHeight - blockHeight + 1).toInt()
+        } else {
+          1
+        }
+      }
+      MirrorCheckResult.Found(
+        mirror = base,
+        paidSats = paidSats,
+        rawConfirmed = rawConfirmed,
+        blockHeight = blockHeight,
+        blockHash = verifiedBlockHash,
+        confirmations = confirmations,
+      )
+    } catch (e: Exception) {
+      MirrorCheckResult.Error(base, e.message ?: "Mirror lookup failed")
+    }
+  }
+
+  private fun openElectrumSocket(ep: ElectrumEndpoint): Socket {
+    val isLocal = isLoopbackHost(ep.host)
+    val isOnion = ep.host.lowercase(Locale.US).endsWith(".onion")
+    if (isOnion && proxyEndpoint == null) {
+      throw IllegalStateException("Refusing .onion Electrum server without Tor proxy (fail-closed)")
+    }
+    if (!isLocal && proxyEndpoint == null && !allowDirect) {
+      throw IllegalStateException("Refusing clearnet Electrum server without Tor proxy (fail-closed)")
+    }
+    if (!ep.useTls && !isLocal && !isOnion) {
+      throw IllegalArgumentException("Refusing unencrypted tcp:// remote Electrum server — use ssl:// or .onion")
+    }
+    if (proxyEndpoint != null && !isLocal) {
+      return Socks5HttpClient.openSocks5Socket(proxyEndpoint, ep.host, ep.port, ep.useTls, 15_000)
+    }
+    val raw = Socket()
+    raw.connect(InetSocketAddress(ep.host, ep.port), 12_000)
+    raw.soTimeout = 15_000
+    if (!ep.useTls) return raw
+    val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+      .createSocket(raw, ep.host, ep.port, true) as SSLSocket
+    val sslParams = tls.sslParameters
+    sslParams.endpointIdentificationAlgorithm = "HTTPS"
+    tls.sslParameters = sslParams
+    tls.startHandshake()
+    return tls
+  }
+
+  private fun doubleSha256ReverseHex(bytes: ByteArray): String {
+    val h1 = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+    val h2 = java.security.MessageDigest.getInstance("SHA-256").digest(h1)
+    return CryptoEngine.toHex(h2.reversedArray())
+  }
+
+  suspend fun verifyTxViaElectrum(
+    electrumEndpointUrl: String,
+    txid: String,
+    address: String,
+    minSats: Long,
+    minConfirmations: Int = DEFAULT_MIN_CONFIRMATIONS,
+    previouslyConfirmed: Boolean = false,
+    blockHash: String? = null,
+  ): MempoolVerifyResult = withContext(Dispatchers.IO) {
+    val cleanTx = txid.trim().lowercase(Locale.US)
+    val ep = parseElectrumUrl(electrumEndpointUrl)
+      ?: return@withContext MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, error = "Electrum URL missing")
+    val addrCheck = BtcEngine.validateBtcAddress(address)
+    if (addrCheck !is BtcAddressResult.Valid) {
+      return@withContext MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = "Invalid mainnet address")
+    }
+    val scripthash = BtcEngine.addressToElectrumScripthash(addrCheck.address)
+    val reqConf = minConfirmations.coerceAtLeast(1)
+    try {
+      openElectrumSocket(ep).use { sock ->
+        val out = sock.getOutputStream()
+        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+
+        fun rpc(id: Int, method: String, params: JsonArray): kotlinx.serialization.json.JsonElement {
+          val req = json.encodeToString(
+            JsonObject.serializer(),
+            buildJsonObject {
+              put("jsonrpc", JsonPrimitive("2.0"))
+              put("id", JsonPrimitive(id))
+              put("method", JsonPrimitive(method))
+              put("params", params)
+            },
+          ) + "\n"
+          out.write(req.toByteArray(Charsets.UTF_8))
+          out.flush()
+          while (true) {
+            val line = reader.readLine() ?: throw IllegalStateException("Electrum socket closed")
+            if (line.isBlank()) continue
+            val obj = json.parseToJsonElement(line).jsonObject
+            if (obj["id"]?.jsonPrimitive?.intOrNull == id) {
+              val errObj = obj["error"]
+              if (errObj != null && errObj !is kotlinx.serialization.json.JsonNull) {
+                throw IllegalStateException(errObj.toString())
+              }
+              return obj["result"] ?: throw IllegalStateException("Empty Electrum result")
+            }
+          }
+        }
+
+        val tipObj = rpc(1, "blockchain.headers.subscribe", JsonArray(emptyList())).jsonObject
+        val tipHeight = tipObj["height"]?.jsonPrimitive?.longOrNull ?: 0L
+        val history = rpc(2, "blockchain.scripthash.get_history", JsonArray(listOf(JsonPrimitive(scripthash)))).jsonArray
+        val histEntry = history.firstOrNull {
+          (it as? JsonObject)?.get("tx_hash")?.jsonPrimitive?.contentOrNull?.equals(cleanTx, ignoreCase = true) == true
+        } as? JsonObject ?: return@withContext MempoolVerifyResult(
+          ok = false,
+          found = false,
+          txid = cleanTx,
+          state = if (previouslyConfirmed) SettlementState.UNVERIFIED else SettlementState.INVALID,
+          verificationSource = "electrum (${ep.host})",
+          error = "Transaction not found in Electrum scripthash history",
+        )
+
+        val txVerbose = rpc(3, "blockchain.transaction.get", JsonArray(listOf(JsonPrimitive(cleanTx), JsonPrimitive(true)))).jsonObject
+        val returnedTxid = txVerbose["txid"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+        if (returnedTxid != cleanTx) {
+          return@withContext MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, verificationSource = "electrum (${ep.host})", error = "Electrum returned mismatched txid")
+        }
+        val vout = txVerbose["vout"] as? JsonArray ?: JsonArray(emptyList())
+        var paidSats = 0L
+        for (item in vout) {
+          val vo = item as? JsonObject ?: continue
+          val spk = vo["scriptPubKey"] as? JsonObject ?: continue
+          val addrs = (spk["addresses"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.lowercase(Locale.US) }
+            ?: listOfNotNull(spk["address"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US))
+          val valBtc = vo["value"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+          if (addrCheck.address in addrs && valBtc > 0.0 && valBtc <= 21_000_000.0) {
+            paidSats += (valBtc * SATS_PER_BTC).roundToLong()
+          }
+        }
+
+        val txHeight = histEntry["height"]?.jsonPrimitive?.longOrNull ?: 0L
+        var txBlockHash = txVerbose["blockhash"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+          ?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
+        if (txHeight > 0L) {
+          val headerHex = rpc(4, "blockchain.block.header", JsonArray(listOf(JsonPrimitive(txHeight)))).jsonPrimitive.content.trim()
+          if (!Regex("^[0-9a-fA-F]{160}$").matches(headerHex)) {
+            return@withContext MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, verificationSource = "electrum (${ep.host})", error = "Invalid 80-byte Electrum block header")
+          }
+          val computedHash = doubleSha256ReverseHex(CryptoEngine.fromHex(headerHex))
+          if (txBlockHash != null && txBlockHash != computedHash) {
+            return@withContext MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, verificationSource = "electrum (${ep.host})", error = "Electrum block header hash mismatch")
+          }
+          txBlockHash = computedHash
+          val normExpectedHash = blockHash?.trim()?.lowercase(Locale.US)?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
+          if (normExpectedHash != null && txBlockHash != normExpectedHash) {
+            return@withContext MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, verificationSource = "electrum (${ep.host})", error = "Electrum block hash does not match expected blockHash")
+          }
+        }
+
+        val confirmations = when {
+          txHeight > 0L && tipHeight >= txHeight -> (tipHeight - txHeight + 1L).toInt()
+          txVerbose["confirmations"]?.jsonPrimitive?.intOrNull != null -> txVerbose["confirmations"]!!.jsonPrimitive.intOrNull!!
+          txHeight > 0L -> 1
+          else -> 0
+        }
+        val exactMatch = paidSats >= minSats
+        val confirmed = confirmations >= reqConf
+        val confirmedMatch = exactMatch && confirmed
+        val state = when {
+          !exactMatch -> SettlementState.INVALID
+          confirmations <= 0 -> if (previouslyConfirmed) SettlementState.REORGED else SettlementState.MEMPOOL_SEEN
+          confirmations < reqConf -> SettlementState.CONFIRMING
+          confirmations >= FINAL_CONFIRMATIONS -> SettlementState.FINAL
+          else -> SettlementState.CONFIRMED
+        }
+        MempoolVerifyResult(
+          ok = true,
+          found = true,
+          txid = cleanTx,
+          paidSats = paidSats,
+          exactMatch = exactMatch,
+          confirmed = confirmed,
+          confirmedMatch = confirmedMatch,
+          confirmations = confirmations,
+          minConfirmations = reqConf,
+          state = state,
+          verificationSource = "electrum (${ep.host})",
+          authoritative = false,
+          blockHeight = if (txHeight > 0L) txHeight else null,
+          blockHash = txBlockHash,
+        )
+      }
+    } catch (e: Exception) {
+      MempoolVerifyResult(
+        ok = false,
+        found = false,
+        txid = cleanTx,
+        state = SettlementState.UNVERIFIED,
+        verificationSource = "electrum (${ep.host})",
+        error = e.message ?: "Electrum lookup failed",
+      )
+    }
+  }
+
+  private suspend fun verifyTxViaBitcoinCoreRpc(
+    rpcUrl: String,
+    rpcAuth: String,
+    cleanTx: String,
+    targetAddress: String,
+    minSats: Long,
+    reqConf: Int,
+    previouslyConfirmed: Boolean,
+    normBlockHash: String?,
+  ): MempoolVerifyResult {
+    if (proxyEndpoint == null && !allowDirect && !isLoopbackUrl(rpcUrl)) {
+      return MempoolVerifyResult(
+        ok = false,
+        found = false,
+        txid = cleanTx,
+        state = SettlementState.UNVERIFIED,
+        verificationSource = "bitcoin-core-rpc",
+        error = "Refusing remote Bitcoin Core RPC without Tor proxy (fail-closed)",
+      )
+    }
+    return try {
+      val parsedUri = URI(rpcUrl)
+      val effectiveAuth = rpcAuth.ifBlank { parsedUri.userInfo.orEmpty() }
+      val cleanRpcUrl = if (!parsedUri.userInfo.isNullOrEmpty()) {
+        URI(
+          parsedUri.scheme,
+          null,
+          parsedUri.host,
+          parsedUri.port,
+          parsedUri.rawPath,
+          parsedUri.rawQuery,
+          parsedUri.rawFragment,
+        ).toString()
+      } else {
+        rpcUrl
+      }
+      val headers = LinkedHashMap<String, String>()
+      headers["Content-Type"] = "application/json"
+      if (effectiveAuth.isNotBlank()) {
+        headers["Authorization"] = "Basic " + Base64.getEncoder().encodeToString(effectiveAuth.toByteArray(Charsets.UTF_8))
+      }
+      val params = if (normBlockHash != null) {
+        JsonArray(listOf(JsonPrimitive(cleanTx), JsonPrimitive(true), JsonPrimitive(normBlockHash)))
+      } else {
+        JsonArray(listOf(JsonPrimitive(cleanTx), JsonPrimitive(true)))
+      }
+      val bodyStr = json.encodeToString(
+        JsonObject.serializer(),
+        buildJsonObject {
+          put("jsonrpc", JsonPrimitive("2.0"))
+          put("id", JsonPrimitive("openbit"))
+          put("method", JsonPrimitive("getrawtransaction"))
+          put("params", params)
+        },
+      )
+      val res = httpRequest(cleanRpcUrl, method = "POST", headers = headers, body = bodyStr)
+      if (res.status !in 200..299) {
+        return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, verificationSource = "bitcoin-core-rpc", error = "Bitcoin Core RPC returned HTTP ${res.status}")
+      }
+      val rpcJson = json.parseToJsonElement(res.body).jsonObject
+      val errObj = rpcJson["error"] as? JsonObject
+      if (errObj != null) {
+        val code = errObj["code"]?.jsonPrimitive?.intOrNull
+        val msg = errObj["message"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (code == -5 && (normBlockHash != null || msg.contains("blockchain transaction", ignoreCase = true))) {
+          return MempoolVerifyResult(
+            ok = false,
+            found = false,
+            txid = cleanTx,
+            state = if (previouslyConfirmed) SettlementState.REORGED else SettlementState.INVALID,
+            verificationSource = "bitcoin-core-rpc",
+            authoritative = true,
+            error = if (previouslyConfirmed) "Previously confirmed tx missing on Bitcoin Core node (possible reorg)" else msg.ifBlank { "Transaction not found on Bitcoin Core node" },
+          )
+        }
+        return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, verificationSource = "bitcoin-core-rpc", error = msg.ifBlank { "Bitcoin Core RPC error" })
+      }
+      val txResult = rpcJson["result"] as? JsonObject
+        ?: return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, verificationSource = "bitcoin-core-rpc", authoritative = true, error = "Missing tx result")
+      val vout = txResult["vout"] as? JsonArray ?: JsonArray(emptyList())
+      var paidSats = 0L
+      for (item in vout) {
+        val vo = item as? JsonObject ?: continue
+        val outAddr = vo["scriptPubKey"]?.jsonObject?.get("address")?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+        val valBtc = vo["value"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        if (outAddr == targetAddress && valBtc > 0.0 && valBtc <= 21_000_000.0) {
+          paidSats += (valBtc * SATS_PER_BTC).roundToLong()
+        }
+      }
+      val confirmations = txResult["confirmations"]?.jsonPrimitive?.intOrNull ?: 0
       val exactMatch = paidSats >= minSats
       val confirmed = confirmations >= reqConf
       val confirmedMatch = exactMatch && confirmed
@@ -779,11 +1263,233 @@ class TransportClient(
         confirmations = confirmations,
         minConfirmations = reqConf,
         state = state,
-        verificationSource = "mempool.space (provider-reported)",
-        authoritative = false,
+        verificationSource = "bitcoin-core-rpc",
+        authoritative = true,
       )
     } catch (e: Exception) {
-      MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, error = e.message ?: "Mempool lookup failed")
+      MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, verificationSource = "bitcoin-core-rpc", error = e.message ?: "Bitcoin Core RPC unreachable")
     }
+  }
+
+  suspend fun verifyTxOnMempool(
+    txid: String,
+    address: String,
+    minSats: Long,
+    minConfirmations: Int = DEFAULT_MIN_CONFIRMATIONS,
+    previouslyConfirmed: Boolean = false,
+    minSources: Int = 2,
+    blockHash: String? = null,
+    mirrorsOverride: List<String>? = null,
+    electrumOverride: String? = null,
+    btcRpcUrlOverride: String? = null,
+    btcRpcAuthOverride: String? = null,
+  ): MempoolVerifyResult {
+    val cleanTx = txid.trim().lowercase(Locale.US)
+    if (!BtcEngine.isValidTxId(cleanTx)) {
+      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = "Invalid 64-hex Bitcoin txid")
+    }
+    val addrCheck = BtcEngine.validateBtcAddress(address)
+    if (addrCheck !is BtcAddressResult.Valid) {
+      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, error = "Invalid mainnet address")
+    }
+    val reqConf = minConfirmations.coerceAtLeast(1)
+    val normBlockHash = blockHash?.trim()?.lowercase(Locale.US)?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
+
+    val effectiveRpcUrl = (btcRpcUrlOverride ?: btcRpcUrl).trim()
+    val effectiveRpcAuth = (btcRpcAuthOverride ?: btcRpcAuth).trim()
+    if (effectiveRpcUrl.isNotEmpty()) {
+      return verifyTxViaBitcoinCoreRpc(
+        rpcUrl = effectiveRpcUrl,
+        rpcAuth = effectiveRpcAuth,
+        cleanTx = cleanTx,
+        targetAddress = addrCheck.address,
+        minSats = minSats,
+        reqConf = reqConf,
+        previouslyConfirmed = previouslyConfirmed,
+        normBlockHash = normBlockHash,
+      )
+    }
+
+    val effectiveElectrum = (electrumOverride ?: electrumUrl).trim()
+    val rawMirrors = mirrorsOverride ?: esploraMirrors
+    val electrumResult = if (effectiveElectrum.isNotEmpty()) {
+      verifyTxViaElectrum(
+        electrumEndpointUrl = effectiveElectrum,
+        txid = cleanTx,
+        address = addrCheck.address,
+        minSats = minSats,
+        minConfirmations = reqConf,
+        previouslyConfirmed = previouslyConfirmed,
+        blockHash = normBlockHash,
+      )
+    } else {
+      null
+    }
+    if (rawMirrors != null && rawMirrors.isEmpty() && electrumResult != null) {
+      return electrumResult
+    }
+
+    val hasProxy = proxyEndpoint != null
+    val mirrors = try {
+      selectRandomizedMirrors(
+        mirrors = rawMirrors?.takeIf { it.isNotEmpty() } ?: DEFAULT_ESPLORA_MIRRORS,
+        hasProxy = hasProxy,
+      )
+    } catch (e: Exception) {
+      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, error = e.message ?: "Invalid Esplora mirror pool")
+    }
+    if (mirrors.isEmpty()) {
+      return electrumResult ?: MempoolVerifyResult(false, false, cleanTx, state = SettlementState.UNVERIFIED, error = "No eligible Esplora mirrors")
+    }
+    if (!hasProxy && !allowDirect && !mirrors.all { isLoopbackUrl(it) }) {
+      return MempoolVerifyResult(
+        ok = false,
+        found = false,
+        txid = cleanTx,
+        state = SettlementState.UNVERIFIED,
+        verificationSource = "esplora-pool (fail-closed)",
+        error = "Refusing clearnet Esplora verification without active Tor proxy (fail-closed)",
+      )
+    }
+
+    val requiredSources = minOf(maxOf(1, minSources), mirrors.size)
+    val initialCount = minOf(mirrors.size, maxOf(requiredSources, 3))
+    val initialBatch = mirrors.take(initialCount)
+    val responses = coroutineScope {
+      initialBatch.map { mirror ->
+        async { querySingleEsploraMirror(mirror, cleanTx, addrCheck.address, normBlockHash) }
+      }.awaitAll()
+    }.toMutableList()
+
+    val validSoFar = responses.count { it is MirrorCheckResult.Found || it is MirrorCheckResult.NotFound }
+    if (validSoFar < requiredSources && initialCount < mirrors.size) {
+      val fallbackBatch = mirrors.drop(initialCount)
+      val extraResponses = coroutineScope {
+        fallbackBatch.map { mirror ->
+          async { querySingleEsploraMirror(mirror, cleanTx, addrCheck.address, normBlockHash) }
+        }.awaitAll()
+      }
+      responses.addAll(extraResponses)
+    }
+
+    val mismatches = responses.filterIsInstance<MirrorCheckResult.Mismatch>()
+    val foundList = responses.filterIsInstance<MirrorCheckResult.Found>()
+    val notFoundList = responses.filterIsInstance<MirrorCheckResult.NotFound>()
+
+    if (mismatches.isNotEmpty() && foundList.isEmpty()) {
+      return MempoolVerifyResult(false, false, cleanTx, state = SettlementState.INVALID, verificationSource = "esplora-quorum (provider-reported)", error = "Esplora API returned mismatched transaction ID")
+    }
+    if (foundList.isEmpty() && notFoundList.size >= requiredSources) {
+      return MempoolVerifyResult(
+        ok = false,
+        found = false,
+        txid = cleanTx,
+        state = if (previouslyConfirmed) SettlementState.UNVERIFIED else SettlementState.INVALID,
+        verificationSource = "esplora-quorum (${notFoundList.size} mirrors)",
+        error = if (previouslyConfirmed) {
+          "Transaction missing on third-party providers (kept UNVERIFIED; use Bitcoin Core RPC for authoritative reorg check)"
+        } else {
+          "Transaction not found on Bitcoin mempool or chain"
+        },
+      )
+    }
+    if (foundList.isEmpty()) {
+      return electrumResult ?: MempoolVerifyResult(
+        ok = false,
+        found = false,
+        txid = cleanTx,
+        state = SettlementState.UNVERIFIED,
+        error = "Could not reach enough Bitcoin Esplora mirrors",
+      )
+    }
+
+    val buckets = LinkedHashMap<String, MutableList<MirrorCheckResult.Found>>()
+    for (r in foundList) {
+      val key = "${r.paidSats}|${if (r.rawConfirmed) 1 else 0}|${r.blockHeight ?: ""}|${r.blockHash ?: ""}"
+      buckets.getOrPut(key) { ArrayList() }.add(r)
+    }
+    val bestBucket = buckets.values.maxByOrNull { it.size } ?: emptyList()
+
+    var electrumAgreed = false
+    if (electrumResult != null && bestBucket.isNotEmpty()) {
+      if (electrumResult.ok && electrumResult.found) {
+        val rep = bestBucket[0]
+        val hashAgree = rep.blockHash == null || electrumResult.blockHash == null || rep.blockHash == electrumResult.blockHash
+        val heightAgree = rep.blockHeight == null || electrumResult.blockHeight == null || rep.blockHeight == electrumResult.blockHeight
+        if (rep.paidSats != electrumResult.paidSats || !hashAgree || !heightAgree) {
+          return MempoolVerifyResult(
+            ok = false,
+            found = false,
+            txid = cleanTx,
+            state = SettlementState.UNVERIFIED,
+            verificationSource = "esplora+electrum (disagreement)",
+            error = "Electrum and Esplora mirrors disagreed on tx amount or block header",
+          )
+        }
+        electrumAgreed = true
+      } else if (!electrumResult.found && electrumResult.state == SettlementState.INVALID) {
+        return MempoolVerifyResult(
+          ok = false,
+          found = false,
+          txid = cleanTx,
+          state = SettlementState.UNVERIFIED,
+          verificationSource = "esplora+electrum (disagreement)",
+          error = electrumResult.error ?: "Configured Electrum server did not find tx for address",
+        )
+      }
+    }
+
+    val totalAgreeing = bestBucket.size + (if (electrumAgreed) 1 else 0)
+    if (totalAgreeing < requiredSources) {
+      return MempoolVerifyResult(
+        ok = false,
+        found = false,
+        txid = cleanTx,
+        state = SettlementState.UNVERIFIED,
+        verificationSource = "esplora-quorum (uncorroborated)",
+        error = "Multi-source sanity check failed ($totalAgreeing/$requiredSources agreeing sources)",
+      )
+    }
+
+    val rep = bestBucket[0]
+    val minConfObserved = minOf(
+      bestBucket.minOf { it.confirmations },
+      if (electrumAgreed) electrumResult!!.confirmations else Int.MAX_VALUE,
+    )
+    val exactMatch = rep.paidSats >= minSats
+    val confirmed = minConfObserved >= reqConf
+    val confirmedMatch = exactMatch && confirmed
+    val state = when {
+      !exactMatch -> SettlementState.INVALID
+      minConfObserved <= 0 -> if (previouslyConfirmed) SettlementState.REORGED else SettlementState.MEMPOOL_SEEN
+      minConfObserved < reqConf -> SettlementState.CONFIRMING
+      minConfObserved >= FINAL_CONFIRMATIONS -> SettlementState.FINAL
+      else -> SettlementState.CONFIRMED
+    }
+    val hostTags = bestBucket.map { m ->
+      try {
+        URI(m.mirror).host ?: m.mirror
+      } catch (_: Exception) {
+        m.mirror
+      }
+    }.toMutableList()
+    if (electrumAgreed) hostTags.add("electrum")
+
+    return MempoolVerifyResult(
+      ok = true,
+      found = true,
+      txid = cleanTx,
+      paidSats = rep.paidSats,
+      exactMatch = exactMatch,
+      confirmed = confirmed,
+      confirmedMatch = confirmedMatch,
+      confirmations = minConfObserved,
+      minConfirmations = reqConf,
+      state = state,
+      verificationSource = "${hostTags.joinToString("+")} ($totalAgreeing-source sanity checked)",
+      authoritative = false,
+      blockHeight = rep.blockHeight,
+      blockHash = rep.blockHash,
+    )
   }
 }

@@ -733,6 +733,253 @@ export function findLocalTorBinary({ configDir = getOpenBitConfigDir() } = {}) {
   return null;
 }
 
+export const TOR_BRIDGE_MODES = Object.freeze(["off", "obfs4", "snowflake", "custom"]);
+
+export const DEFAULT_SNOWFLAKE_BRIDGES = Object.freeze([
+  "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,stun:stun.sonetel.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.voys.nl:3478 utls-imitate=hellorandomizedalpn",
+  "snowflake 192.0.2.4:80 8838024498816A039FCBBAB14E6F40A0843051FA fingerprint=8838024498816A039FCBBAB14E6F40A0843051FA url=https://1098762253.rsc.cdn77.org/ fronts=www.cdn77.com,www.phpmyadmin.net ice=stun:stun.l.google.com:19302,stun:stun.antisip.com:3478,stun:stun.bluesip.net:3478,stun:stun.dus.net:3478,stun:stun.epygi.com:3478,stun:stun.sonetel.com:3478,stun:stun.uls.co.za:3478,stun:stun.voipgate.com:3478,stun:stun.voys.nl:3478 utls-imitate=hellorandomizedalpn",
+]);
+
+export function validateTorBridgeLine(rawLine) {
+  let line = String(rawLine ?? "").trim();
+  if (!line) return "";
+  // eslint-disable-next-line no-control-regex
+  if (/[\r\n\0\x00-\x1f\x7f]/.test(line)) {
+    throw new Error("Unsafe control characters in Tor bridge line");
+  }
+  if (/^bridge\s+/i.test(line)) {
+    line = line.replace(/^bridge\s+/i, "").trim();
+  }
+  if (line.length < 7 || line.length > 2048 || line.startsWith("-")) {
+    throw new Error("Invalid Tor bridge line format");
+  }
+  const tokens = line.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) {
+    throw new Error("Tor bridge line must include endpoint (and transport or fingerprint)");
+  }
+  return line;
+}
+
+export function findPluggableTransportBinary({
+  configDir = getOpenBitConfigDir(),
+  bridgeMode = "off",
+  transportPluginPath = "",
+} = {}) {
+  const explicit =
+    String(transportPluginPath ?? "").trim() || process.env.OPENBIT_TOR_PT_BIN?.trim() || "";
+  if (explicit) {
+    if (!fs.existsSync(explicit)) {
+      throw new Error(`Configured Tor pluggable transport binary not found: ${explicit}`);
+    }
+    return explicit;
+  }
+
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const runtimeDir = getManagedTorRuntimeDir(configDir);
+  const candidates = [
+    path.join(runtimeDir, "tor", "pluggable_transports", `lyrebird${ext}`),
+    path.join(runtimeDir, "pluggable_transports", `lyrebird${ext}`),
+    path.join(runtimeDir, "tor", `lyrebird${ext}`),
+  ];
+  if (bridgeMode === "obfs4" || bridgeMode === "custom") {
+    candidates.push(
+      path.join(runtimeDir, "tor", "pluggable_transports", `obfs4proxy${ext}`),
+      path.join(runtimeDir, "tor", `obfs4proxy${ext}`),
+    );
+  }
+  if (bridgeMode === "snowflake" || bridgeMode === "custom") {
+    candidates.push(
+      path.join(runtimeDir, "tor", "pluggable_transports", `snowflake-client${ext}`),
+      path.join(runtimeDir, "tor", `snowflake-client${ext}`),
+    );
+  }
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+
+  const cmd = process.platform === "win32" ? "where.exe" : "which";
+  const pathBins =
+    bridgeMode === "snowflake"
+      ? [`lyrebird${ext}`, `snowflake-client${ext}`]
+      : bridgeMode === "obfs4"
+        ? [`lyrebird${ext}`, `obfs4proxy${ext}`]
+        : [`lyrebird${ext}`, `obfs4proxy${ext}`, `snowflake-client${ext}`];
+  for (const binName of pathBins) {
+    const res = spawnSync(cmd, [binName], { encoding: "utf8", timeout: 1500 });
+    if (res.status === 0 && res.stdout) {
+      const first = res.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .find(Boolean);
+      if (first && fs.existsSync(first)) return first;
+    }
+  }
+  return null;
+}
+
+export function buildTorBridgeArgs({
+  bridgeMode = "off",
+  bridgeLines = [],
+  transportPluginPath = "",
+  configDir = getOpenBitConfigDir(),
+  findPtBinary = findPluggableTransportBinary,
+} = {}) {
+  const mode = String(bridgeMode ?? "off")
+    .trim()
+    .toLowerCase();
+  if (!TOR_BRIDGE_MODES.includes(mode)) {
+    throw new Error(`Unsupported Tor bridge mode "${bridgeMode}"`);
+  }
+  if (mode === "off") return [];
+
+  const cleaned = (Array.isArray(bridgeLines) ? bridgeLines : [])
+    .map((l) => validateTorBridgeLine(l))
+    .filter(Boolean);
+  const effectiveLines =
+    mode === "snowflake" && cleaned.length === 0 ? [...DEFAULT_SNOWFLAKE_BRIDGES] : cleaned;
+
+  if (effectiveLines.length === 0) {
+    throw new Error(
+      `Tor bridge mode "${mode}" requires at least one Bridge line (pass --tor-bridge "<line>")`,
+    );
+  }
+
+  const transportsNeeded = new Set();
+  for (const line of effectiveLines) {
+    const head = line.split(/\s+/)[0].toLowerCase();
+    if (head === "obfs4" || head === "snowflake" || head === "webtunnel" || head === "meek_lite") {
+      transportsNeeded.add(head);
+    }
+  }
+
+  const args = ["--UseBridges", "1"];
+  if (transportsNeeded.size > 0) {
+    const ptBin = findPtBinary({ configDir, bridgeMode: mode, transportPluginPath });
+    if (!ptBin) {
+      throw new Error(
+        `Tor pluggable transport (${Array.from(transportsNeeded).join(",")}) binary not found. Set OPENBIT_TOR_PT_BIN or --tor-pt-bin.`,
+      );
+    }
+    args.push("--ClientTransportPlugin", `${Array.from(transportsNeeded).join(",")} exec ${ptBin}`);
+  }
+  for (const line of effectiveLines) {
+    args.push("--Bridge", line);
+  }
+  return args;
+}
+
+export async function sendTorControlCommands(
+  { controlPort, cookiePath = "", timeoutMs = 6000 },
+  commands = [],
+) {
+  const sock = net.connect(controlPort, "127.0.0.1");
+  sock.setTimeout(timeoutMs, () => sock.destroy(new Error("Tor control port timeout")));
+  await new Promise((resolve, reject) => {
+    sock.once("connect", resolve);
+    sock.once("error", reject);
+  });
+
+  const authArg =
+    cookiePath && fs.existsSync(cookiePath) ? fs.readFileSync(cookiePath).toString("hex") : "";
+
+  const allCmds = [authArg ? `AUTHENTICATE ${authArg}` : 'AUTHENTICATE ""', ...commands, "QUIT"];
+  const replies = [];
+
+  await new Promise((resolve, reject) => {
+    let buf = "";
+    let idx = 0;
+    const sendNext = () => {
+      if (idx < allCmds.length) {
+        sock.write(`${allCmds[idx++]}\r\n`);
+      }
+    };
+    const cleanup = () => {
+      sock.off("data", onData);
+      sock.off("error", onErr);
+      sock.off("close", onClose);
+    };
+    const onErr = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      resolve();
+    };
+    const onData = (chunk) => {
+      buf += chunk.toString("utf8");
+      while (true) {
+        const nl = buf.indexOf("\r\n");
+        if (nl === -1) break;
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 2);
+        replies.push(line);
+        if (/^[2-5]\d\d\s/.test(line)) {
+          if (!line.startsWith("250")) {
+            cleanup();
+            sock.destroy();
+            reject(new Error(`Tor control command failed: ${line}`));
+            return;
+          }
+          if (idx < allCmds.length) {
+            sendNext();
+          } else {
+            cleanup();
+            sock.end();
+            resolve();
+            return;
+          }
+        }
+      }
+    };
+    sock.on("data", onData);
+    sock.on("error", onErr);
+    sock.on("close", onClose);
+    sendNext();
+  });
+
+  return replies;
+}
+
+export async function torControlAddOnion({
+  controlPort,
+  cookiePath = "",
+  targetPort,
+  virtualPort = 8787,
+} = {}) {
+  if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+    throw new Error(`Invalid targetPort for ADD_ONION: ${targetPort}`);
+  }
+  if (!Number.isInteger(virtualPort) || virtualPort < 1 || virtualPort > 65535) {
+    throw new Error(`Invalid virtualPort for ADD_ONION: ${virtualPort}`);
+  }
+  const replies = await sendTorControlCommands({ controlPort, cookiePath }, [
+    `ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port=${virtualPort},127.0.0.1:${targetPort}`,
+  ]);
+  const svcLine = replies.find((l) => /^250-ServiceID=/i.test(l));
+  const serviceId = svcLine?.split("=")[1]?.trim().toLowerCase() ?? "";
+  if (!/^[a-z2-7]{56}$/.test(serviceId)) {
+    throw new Error("Tor ADD_ONION did not return a valid v3 onion ServiceID");
+  }
+  return {
+    serviceId,
+    onionHost: `${serviceId}.onion`,
+    onionUrl: `http://${serviceId}.onion:${virtualPort}`,
+    virtualPort,
+    targetPort,
+  };
+}
+
+export async function torControlDelOnion({ controlPort, cookiePath = "", serviceId } = {}) {
+  const clean = String(serviceId ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.onion$/, "");
+  if (!/^[a-z2-7]{56}$/.test(clean)) return false;
+  await sendTorControlCommands({ controlPort, cookiePath }, [`DEL_ONION ${clean}`]);
+  return true;
+}
+
 async function allocateLoopbackPort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -749,11 +996,16 @@ export async function tryStartLocalTor({
   configDir = getOpenBitConfigDir(),
   timeoutMs = 45_000,
   onProgress = null,
+  bridgeMode = "off",
+  bridgeLines = [],
+  transportPluginPath = "",
+  enableControlPort = false,
 } = {}) {
   const torBin = findLocalTorBinary({ configDir });
   if (!torBin) return null;
 
   const port = await allocateLoopbackPort();
+  const controlPort = enableControlPort ? await allocateLoopbackPort() : null;
   const dataDir = getManagedTorDataDir(configDir);
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") {
@@ -764,6 +1016,14 @@ export async function tryStartLocalTor({
     }
   }
 
+  const cookiePath = controlPort ? path.join(dataDir, "control_auth_cookie") : "";
+  const bridgeArgs = buildTorBridgeArgs({
+    bridgeMode,
+    bridgeLines,
+    transportPluginPath,
+    configDir,
+  });
+
   const args = [
     "--SocksPort",
     `127.0.0.1:${port}`,
@@ -771,7 +1031,18 @@ export async function tryStartLocalTor({
     dataDir,
     "--Log",
     "notice stdout",
+    ...bridgeArgs,
   ];
+  if (controlPort) {
+    args.push(
+      "--ControlPort",
+      `127.0.0.1:${controlPort}`,
+      "--CookieAuthentication",
+      "1",
+      "--CookieAuthFile",
+      cookiePath,
+    );
+  }
   const runtimeDir = getManagedTorRuntimeDir(configDir);
   const geoip = path.join(runtimeDir, "data", "geoip");
   const geoip6 = path.join(runtimeDir, "data", "geoip6");
@@ -826,7 +1097,24 @@ export async function tryStartLocalTor({
     return null;
   }
 
-  return { proxyUrl: `socks5h://127.0.0.1:${port}`, pid: child.pid, stop };
+  return {
+    proxyUrl: `socks5h://127.0.0.1:${port}`,
+    pid: child.pid,
+    controlPort,
+    cookiePath,
+    bridgeMode,
+    stop,
+    addOnion(targetPort, virtualPort = 8787) {
+      if (!controlPort) {
+        throw new Error("Tor ControlPort is not enabled on this managed Tor instance");
+      }
+      return torControlAddOnion({ controlPort, cookiePath, targetPort, virtualPort });
+    },
+    delOnion(serviceId) {
+      if (!controlPort) return Promise.resolve(false);
+      return torControlDelOnion({ controlPort, cookiePath, serviceId });
+    },
+  };
 }
 
 /**
@@ -842,6 +1130,10 @@ export async function resolveTorTransport({
   allowDirect = false,
   autoStartTor = true,
   requirePrompt = true,
+  bridgeMode = "off",
+  bridgeLines = [],
+  transportPluginPath = "",
+  enableControlPort = false,
   isTTY = Boolean(process.stdin.isTTY),
   promptInstall = null,
   promptDirect = null,
@@ -856,8 +1148,14 @@ export async function resolveTorTransport({
   const cleanProxy = String(proxyUrl ?? "").trim();
   const cleanRelay = String(relayUrl ?? "").trim();
   const cleanNostr = Array.isArray(nostrRelays) ? nostrRelays.filter(Boolean) : [];
+  const wantsBridges = String(bridgeMode ?? "off").toLowerCase() !== "off";
 
   if (cleanProxy) {
+    if (enableControlPort) {
+      throw new Error(
+        "Tor v3 .onion rendezvous requires built-in managed Tor with ControlPort (cannot combine with external --proxy).",
+      );
+    }
     const parsed = parseProxyUrl(cleanProxy);
     const reachable = await probePort(parsed.host, parsed.port, 750);
     if (!reachable) {
@@ -869,7 +1167,11 @@ export async function resolveTorTransport({
   }
 
   const requiresTor =
-    explicitTor || isOnionEndpoint(cleanRelay) || cleanNostr.some((r) => isOnionEndpoint(r));
+    explicitTor ||
+    wantsBridges ||
+    enableControlPort ||
+    isOnionEndpoint(cleanRelay) ||
+    cleanNostr.some((r) => isOnionEndpoint(r));
   const allLoopbackNostr =
     !cleanRelay && cleanNostr.length > 0 && cleanNostr.every((r) => isLoopbackEndpoint(r));
   if (!requiresTor && (isLoopbackEndpoint(cleanRelay) || allLoopbackNostr)) {
@@ -887,17 +1189,27 @@ export async function resolveTorTransport({
     return { proxyUrl: "", managedTor: null, directFallback: true };
   }
 
-  const detected = await detectProxy();
-  if (detected) {
-    onStatus(`Tor privacy active (${detected})`);
-    return { proxyUrl: detected, managedTor: null, directFallback: false };
+  if (!wantsBridges && !enableControlPort) {
+    const detected = await detectProxy();
+    if (detected) {
+      onStatus(`Tor privacy active (${detected})`);
+      return { proxyUrl: detected, managedTor: null, directFallback: false };
+    }
   }
 
   if (autoStartTor) {
     if (hasBinary()) {
-      const started = await startTor({ onProgress });
+      const started = await startTor({
+        onProgress,
+        bridgeMode,
+        bridgeLines,
+        transportPluginPath,
+        enableControlPort,
+      });
       if (started) {
-        onStatus(`Tor privacy started (${started.proxyUrl})`);
+        onStatus(
+          `Tor privacy started (${started.proxyUrl}${wantsBridges ? ` · bridges:${bridgeMode}` : ""})`,
+        );
         return { proxyUrl: started.proxyUrl, managedTor: started, directFallback: false };
       }
     } else if (typeof installTor === "function") {
@@ -906,9 +1218,17 @@ export async function resolveTorTransport({
       if (canInstall) {
         try {
           await installTor({ onStatus });
-          const started = await startTor({ onProgress });
+          const started = await startTor({
+            onProgress,
+            bridgeMode,
+            bridgeLines,
+            transportPluginPath,
+            enableControlPort,
+          });
           if (started) {
-            onStatus(`Tor privacy started (${started.proxyUrl})`);
+            onStatus(
+              `Tor privacy started (${started.proxyUrl}${wantsBridges ? ` · bridges:${bridgeMode}` : ""})`,
+            );
             return { proxyUrl: started.proxyUrl, managedTor: started, directFallback: false };
           }
         } catch (err) {
@@ -922,9 +1242,11 @@ export async function resolveTorTransport({
 
   if (requiresTor) {
     throw new Error(
-      explicitTor
-        ? "Tor (--tor) requested, but Tor is not running or could not start. Aborting fail-closed."
-        : "This .onion address requires Tor, which is not running or could not start. Aborting fail-closed.",
+      wantsBridges
+        ? `Tor bridges (${bridgeMode}) requested, but Tor could not start. Aborting fail-closed.`
+        : explicitTor
+          ? "Tor (--tor) requested, but Tor is not running or could not start. Aborting fail-closed."
+          : "This .onion address requires Tor, which is not running or could not start. Aborting fail-closed.",
     );
   }
 

@@ -240,6 +240,25 @@ object BtcEngine {
     return BtcAddressResult.Valid(lower, "bc", 1, "P2TR")
   }
 
+  fun addressToElectrumScripthash(address: String): String {
+    val check = validateBtcAddress(address)
+    require(check is BtcAddressResult.Valid) { (check as BtcAddressResult.Invalid).reason }
+    val pos = check.address.lastIndexOf('1')
+    val dataPart = check.address.substring(pos + 1)
+    val data = IntArray(dataPart.length) { BECH32_CHARSET.indexOf(dataPart[it]) }
+    val payloadWords = data.copyOfRange(0, data.size - 6)
+    val version = payloadWords[0]
+    val program = convertBits(payloadWords.copyOfRange(1, payloadWords.size), 5, 8, false)
+      ?: throw IllegalArgumentException("Invalid witness program")
+    val opVersion = if (version == 0) 0x00 else 0x50 + version
+    val scriptPubKey = ByteArray(2 + program.size)
+    scriptPubKey[0] = opVersion.toByte()
+    scriptPubKey[1] = program.size.toByte()
+    for (i in program.indices) scriptPubKey[2 + i] = program[i].toByte()
+    val digest = CryptoEngine.sha256Bytes(scriptPubKey)
+    return CryptoEngine.toHex(digest.reversedArray())
+  }
+
   private fun expandScientificDecimal(raw: String): String? {
     val m = Regex("^(\\d*)(?:\\.(\\d+))?[eE]([+-]?\\d+)$").matchEntire(raw.trim()) ?: return null
     val intPart = m.groupValues[1].ifEmpty { "0" }
