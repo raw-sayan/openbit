@@ -401,6 +401,7 @@ export function parseNwcUri(raw) {
   const clientPubkey = getPublicKeyHex(secret);
   const lud16Raw = params.get("lud16")?.trim() ?? "";
   const lud16 = lud16Raw ? lud16Raw.slice(0, 120) : null;
+  const secretBytes = new Uint8Array(Buffer.from(secret, "hex"));
 
   return {
     uri: trimmed,
@@ -408,9 +409,17 @@ export function parseNwcUri(raw) {
     relay: relays[0],
     relays,
     secret,
+    secretBytes,
     clientPubkey,
     lud16,
   };
+}
+
+export function wipeNwcConfig(config) {
+  if (!config || typeof config !== "object") return;
+  if (config.secretBytes instanceof Uint8Array) {
+    config.secretBytes.fill(0);
+  }
 }
 
 function createTorWsAgent(relayUrl, proxyUrl) {

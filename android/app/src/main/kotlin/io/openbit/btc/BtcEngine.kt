@@ -108,10 +108,12 @@ object BtcEngine {
     SlashCommandSpec("/code", "<lang> | <code>", "Monospace code block", "chat"),
     SlashCommandSpec("/location", "[--exact] [note]", "Encrypted location drop", "security"),
     SlashCommandSpec("/paniccall", "[--geo] [msg]", "Emergency beacon to the room", "security"),
-    SlashCommandSpec("/verify", "", "Audit chain, PoW & ECDSA signatures", "security"),
+    SlashCommandSpec("/verify", "", "Audit Merkle-DAG, PoW & ECDSA signatures", "security"),
     SlashCommandSpec("/verifypeer", "[#N|@alias] [confirm]", "Verify peer key safety number out-of-band", "security"),
+    SlashCommandSpec("/revoke", "<#N|@alias|pubFp>", "Revoke peer & rotate key via PCS", "security"),
+    SlashCommandSpec("/invite", "", "Show self-certifying room invite URI", "local"),
     SlashCommandSpec("/ttl", "[5s..24h|off]", "Set default message auto-burn TTL (300s)", "security"),
-    SlashCommandSpec("/rekey", "[auto <N|off>]", "Rotate legacy PSK epoch key", "security"),
+    SlashCommandSpec("/rekey", "[pcs|psk|auto <N|off>]", "Rotate epoch key (PCS to verified peers)", "security"),
     SlashCommandSpec("/tor", "[on|off|status]", "Check Tor status or toggle Tor kill switch", "security"),
     SlashCommandSpec("/nick", "<alias>", "Rotate ephemeral handle", "local"),
     SlashCommandSpec("/who", "", "List peers & signed wallets", "local"),
@@ -910,7 +912,7 @@ object BtcEngine {
         )
       }
 
-      "/verify", "/verifypeer", "/rekey", "/ttl", "/tor", "/lock", "/nuke", "/nick", "/who", "/clear", "/help" ->
+      "/verify", "/verifypeer", "/revoke", "/invite", "/rekey", "/ttl", "/tor", "/lock", "/nuke", "/nick", "/who", "/clear", "/help" ->
         ParsedCommand.Local(head, rest)
 
       else -> ParsedCommand.Error("unknown command $head — try /help")

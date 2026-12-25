@@ -7,7 +7,7 @@ import * as nodeCrypto from "node:crypto";
 import { promisify } from "node:util";
 import { argon2idAsync as nobleArgon2idAsync } from "@noble/hashes/argon2.js";
 
-const { createHash, webcrypto } = nodeCrypto;
+const { createHash, diffieHellman, generateKeyPairSync, webcrypto } = nodeCrypto;
 const subtle = webcrypto.subtle;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -17,6 +17,8 @@ const nativeArgon2Async =
 export const MIN_TTL_SEC = 1;
 export const MAX_TTL_SEC = 86_400;
 export const ARGON2_V4_PARAMS = Object.freeze({ m: 32768, t: 2, p: 1, dkLen: 32 });
+const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
+const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
 
 export const DIAL_WORDS = [
   "amber",
@@ -109,6 +111,101 @@ export function b64(bytes) {
 
 export function unb64(str) {
   return new Uint8Array(Buffer.from(str, "base64"));
+}
+
+export function b64Url(bytes) {
+  return Buffer.from(bytes).toString("base64url");
+}
+
+export function unb64Url(str) {
+  if (typeof str !== "string" || !/^[A-Za-z0-9_-]+$/.test(str)) {
+    throw new Error("Invalid base64url string");
+  }
+  return new Uint8Array(Buffer.from(str, "base64url"));
+}
+
+export function encodeV4Invite(secretHex, saltHex) {
+  const cleanSecret = String(secretHex ?? "")
+    .trim()
+    .toLowerCase();
+  const cleanSalt = String(saltHex ?? "")
+    .trim()
+    .toLowerCase();
+  if (!HEX64_RE.test(cleanSecret)) {
+    throw new Error("v4-invite requires 64-hex (256-bit) room secret");
+  }
+  if (!HEX32_RE.test(cleanSalt)) {
+    throw new Error("v4-invite requires 32-hex (128-bit) KDF salt");
+  }
+  const payload = new Uint8Array(53);
+  payload[0] = 0x04;
+  payload.set(fromHex(cleanSecret), 1);
+  payload.set(fromHex(cleanSalt), 33);
+  const checksum = createHash("sha256")
+    .update("openbit:invite:v4|", "utf8")
+    .update(payload.subarray(0, 49))
+    .digest();
+  payload.set(checksum.subarray(0, 4), 49);
+  const uri = `openbit://${b64Url(payload)}`;
+  payload.fill(0);
+  return uri;
+}
+
+export function createV4Invite() {
+  const secretBytes = webcrypto.getRandomValues(new Uint8Array(32));
+  const saltBytes = webcrypto.getRandomValues(new Uint8Array(16));
+  try {
+    const secretHex = toHex(secretBytes);
+    const saltHex = toHex(saltBytes);
+    return {
+      version: 4,
+      secretHex,
+      saltHex,
+      inviteUri: encodeV4Invite(secretHex, saltHex),
+    };
+  } finally {
+    secretBytes.fill(0);
+    saltBytes.fill(0);
+  }
+}
+
+export function parseV4Invite(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!/^openbit:\/\//i.test(trimmed)) return null;
+  const encoded = trimmed.slice("openbit://".length).trim().replace(/=+$/, "");
+  if (!encoded) return null;
+  let bytes;
+  try {
+    bytes = unb64Url(encoded);
+  } catch {
+    return null;
+  }
+  if (bytes.length !== 53 || bytes[0] !== 0x04) {
+    bytes.fill(0);
+    return null;
+  }
+  if (b64Url(bytes) !== encoded) {
+    bytes.fill(0);
+    return null;
+  }
+  const expectedChecksum = createHash("sha256")
+    .update("openbit:invite:v4|", "utf8")
+    .update(bytes.subarray(0, 49))
+    .digest();
+  const actualChecksum = bytes.subarray(49, 53);
+  if (!nodeCrypto.timingSafeEqual(expectedChecksum.subarray(0, 4), actualChecksum)) {
+    bytes.fill(0);
+    return null;
+  }
+  const secretHex = toHex(bytes.subarray(1, 33));
+  const saltHex = toHex(bytes.subarray(33, 49));
+  bytes.fill(0);
+  return {
+    version: 4,
+    secretHex,
+    saltHex,
+    inviteUri: `openbit://${encoded}`,
+  };
 }
 
 export async function sha256Hex(input) {
@@ -346,11 +443,30 @@ export async function resolveTarget(rawInput, salt = "") {
   const trimmed = String(rawInput ?? "").trim();
   if (!trimmed) {
     const phrase = generateHighEntropyRoomSecret();
+    const kdfSalt = generateKdfSaltHex();
     return {
       phrase,
+      kdfSalt,
+      inviteUri: encodeV4Invite(phrase, kdfSalt),
       label: `rand-${phrase.slice(0, 8)}`,
       fromDial: null,
       generated: true,
+      isV4Invite: true,
+    };
+  }
+  if (/^openbit:\/\//i.test(trimmed)) {
+    const invite = parseV4Invite(trimmed);
+    if (!invite) {
+      throw new Error("Invalid or corrupted OpenBit v4 invite URI");
+    }
+    return {
+      phrase: invite.secretHex,
+      kdfSalt: invite.saltHex,
+      inviteUri: invite.inviteUri,
+      label: `rand-${invite.secretHex.slice(0, 8)}`,
+      fromDial: null,
+      generated: false,
+      isV4Invite: true,
     };
   }
   if (/^[0-9*#]{4,12}$/.test(trimmed)) {
@@ -429,6 +545,9 @@ export async function deriveRoomBundle(phrase, { pin = "", version = "v2", saltH
       subtle.importKey("raw", tagBits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
       subtle.importKey("raw", ratchetBits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
     ]);
+    const aesKeyBytes = new Uint8Array(cipherBits);
+    const tagKeyBytes = new Uint8Array(tagBits);
+    const ratchetKeyBytes = new Uint8Array(ratchetBits);
     masterBits.fill(0);
     return {
       version: "v4",
@@ -438,6 +557,9 @@ export async function deriveRoomBundle(phrase, { pin = "", version = "v2", saltH
       aesKey,
       tagKey,
       ratchetKey,
+      aesKeyBytes,
+      tagKeyBytes,
+      ratchetKeyBytes,
       epoch: 0,
       gateVerifier: toHex(gateVerifierBits),
     };
@@ -498,9 +620,19 @@ export async function deriveRoomBundle(phrase, { pin = "", version = "v2", saltH
     aesKey,
     tagKey,
     ratchetKey,
+    aesKeyBytes: new Uint8Array(cipherBits),
+    tagKeyBytes: new Uint8Array(tagBits),
+    ratchetKeyBytes: new Uint8Array(ratchetBits),
     epoch: 0,
     ...(gateVerifierBits ? { gateVerifier: toHex(gateVerifierBits) } : {}),
   };
+}
+
+export function wipeBundle(bundle) {
+  if (!bundle || typeof bundle !== "object") return;
+  if (bundle.aesKeyBytes instanceof Uint8Array) bundle.aesKeyBytes.fill(0);
+  if (bundle.tagKeyBytes instanceof Uint8Array) bundle.tagKeyBytes.fill(0);
+  if (bundle.ratchetKeyBytes instanceof Uint8Array) bundle.ratchetKeyBytes.fill(0);
 }
 
 export function epochAad(bundle) {
@@ -521,6 +653,8 @@ export async function ratchetBundle(bundle, nextEpoch, seed) {
   }
   let currentRatchetKey = bundle.ratchetKey;
   let currentAesKey = bundle.aesKey;
+  let currentAesBytes = bundle.aesKeyBytes ? new Uint8Array(bundle.aesKeyBytes) : null;
+  let currentRatchetBytes = bundle.ratchetKeyBytes ? new Uint8Array(bundle.ratchetKeyBytes) : null;
   for (let e = bundle.epoch + 1; e <= nextEpoch; e++) {
     const stepSeed = e === nextEpoch ? seed : `skip:${e}`;
     const nextMaterial = await subtle.sign(
@@ -539,6 +673,10 @@ export async function ratchetBundle(bundle, nextEpoch, seed) {
       subtle.sign("HMAC", stepKey, enc.encode("aes-gcm-256")),
       subtle.sign("HMAC", stepKey, enc.encode("ratchet-hmac-256")),
     ]);
+    currentAesBytes?.fill(0);
+    currentRatchetBytes?.fill(0);
+    currentAesBytes = new Uint8Array(aesBits);
+    currentRatchetBytes = new Uint8Array(ratchetBits);
     [currentAesKey, currentRatchetKey] = await Promise.all([
       subtle.importKey("raw", aesBits, { name: "AES-GCM", length: 256 }, false, [
         "encrypt",
@@ -547,7 +685,272 @@ export async function ratchetBundle(bundle, nextEpoch, seed) {
       subtle.importKey("raw", ratchetBits, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
     ]);
   }
-  return { ...bundle, aesKey: currentAesKey, ratchetKey: currentRatchetKey, epoch: nextEpoch };
+  return {
+    ...bundle,
+    aesKey: currentAesKey,
+    ratchetKey: currentRatchetKey,
+    aesKeyBytes: currentAesBytes,
+    tagKeyBytes: bundle.tagKeyBytes ? new Uint8Array(bundle.tagKeyBytes) : undefined,
+    ratchetKeyBytes: currentRatchetBytes,
+    epoch: nextEpoch,
+  };
+}
+
+/**
+ * Post-Compromise Security (PCS) epoch key rotation.
+ * Mixes 32-byte CSPRNG epochSeed (delivered individually via X25519 ECIES)
+ * into the epoch ratchet so excluded/compromised peers cannot derive the new key.
+ */
+export async function ratchetBundlePcs(bundle, nextEpoch, epochSeedBytes) {
+  if (!Number.isInteger(nextEpoch) || nextEpoch <= bundle.epoch || nextEpoch - bundle.epoch > 64) {
+    throw new Error(`Invalid PCS epoch ratchet ${bundle.epoch} -> ${nextEpoch}`);
+  }
+  const seedBuf =
+    typeof epochSeedBytes === "string"
+      ? fromHex(epochSeedBytes)
+      : new Uint8Array(epochSeedBytes ?? []);
+  if (seedBuf.length !== 32) {
+    throw new Error("PCS epochSeed must be 32 bytes");
+  }
+  if (!(bundle.ratchetKeyBytes instanceof Uint8Array) || bundle.ratchetKeyBytes.length !== 32) {
+    throw new Error("Bundle missing raw ratchetKeyBytes for PCS ratchet");
+  }
+
+  let currentRatchetBytes = new Uint8Array(bundle.ratchetKeyBytes);
+  let currentAesBytes = bundle.aesKeyBytes ? new Uint8Array(bundle.aesKeyBytes) : null;
+  try {
+    for (let e = bundle.epoch + 1; e <= nextEpoch; e++) {
+      const ikm = e === nextEpoch ? seedBuf : createHash("sha256").update(`skip:${e}`).digest();
+      const aesBits = new Uint8Array(
+        nodeCrypto.hkdfSync(
+          "sha256",
+          ikm,
+          currentRatchetBytes,
+          enc.encode(`openbit:pcs:aes:e${e}`),
+          32,
+        ),
+      );
+      const ratchetBits = new Uint8Array(
+        nodeCrypto.hkdfSync(
+          "sha256",
+          ikm,
+          currentRatchetBytes,
+          enc.encode(`openbit:pcs:ratchet:e${e}`),
+          32,
+        ),
+      );
+      currentAesBytes?.fill(0);
+      currentRatchetBytes.fill(0);
+      currentAesBytes = aesBits;
+      currentRatchetBytes = ratchetBits;
+    }
+    const [aesKey, ratchetKey] = await Promise.all([
+      subtle.importKey("raw", currentAesBytes, { name: "AES-GCM", length: 256 }, false, [
+        "encrypt",
+        "decrypt",
+      ]),
+      subtle.importKey("raw", currentRatchetBytes, { name: "HMAC", hash: "SHA-256" }, false, [
+        "sign",
+      ]),
+    ]);
+    return {
+      ...bundle,
+      aesKey,
+      ratchetKey,
+      aesKeyBytes: currentAesBytes,
+      tagKeyBytes: bundle.tagKeyBytes ? new Uint8Array(bundle.tagKeyBytes) : undefined,
+      ratchetKeyBytes: currentRatchetBytes,
+      epoch: nextEpoch,
+    };
+  } finally {
+    if (typeof epochSeedBytes === "string") {
+      seedBuf.fill(0);
+    }
+  }
+}
+
+export function generateX25519Keypair() {
+  const { publicKey, privateKey } = generateKeyPairSync("x25519");
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
+  const encPubBytes = new Uint8Array(spki.subarray(spki.length - 32));
+  const encPrivBytes = new Uint8Array(pkcs8.subarray(pkcs8.length - 32));
+  spki.fill(0);
+  pkcs8.fill(0);
+  return {
+    encPub: b64(encPubBytes),
+    encPubBytes,
+    encPriv: encPrivBytes,
+  };
+}
+
+export function deriveX25519PublicKeyFromPriv(encPrivBytes) {
+  if (!(encPrivBytes instanceof Uint8Array) || encPrivBytes.length !== 32) {
+    throw new Error("Expected 32-byte X25519 private key");
+  }
+  const privKey = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([X25519_PKCS8_PREFIX, encPrivBytes]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const spki = nodeCrypto.createPublicKey(privKey).export({ format: "der", type: "spki" });
+  return new Uint8Array(spki.subarray(spki.length - 32));
+}
+
+export function x25519SharedSecret(privBytes, pubBytes) {
+  if (!(privBytes instanceof Uint8Array) || privBytes.length !== 32) {
+    throw new Error("Expected 32-byte X25519 private key");
+  }
+  if (!(pubBytes instanceof Uint8Array) || pubBytes.length !== 32) {
+    throw new Error("Expected 32-byte X25519 public key");
+  }
+  const privKey = nodeCrypto.createPrivateKey({
+    key: Buffer.concat([X25519_PKCS8_PREFIX, privBytes]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const pubKey = nodeCrypto.createPublicKey({
+    key: Buffer.concat([X25519_SPKI_PREFIX, pubBytes]),
+    format: "der",
+    type: "spki",
+  });
+  const shared = new Uint8Array(diffieHellman({ privateKey: privKey, publicKey: pubKey }));
+  if (shared.length !== 32 || shared.every((b) => b === 0)) {
+    shared.fill(0);
+    throw new Error("Invalid X25519 shared secret (all-zero)");
+  }
+  return shared;
+}
+
+export async function eciesWrapSeed(
+  seedBytes,
+  recipientEncPubB64,
+  {
+    senderPubFp,
+    recipientPubFp,
+    nextEpoch,
+    roomFp,
+    ephPrivOverride = null,
+    ivOverride = null,
+  } = {},
+) {
+  const seed = seedBytes instanceof Uint8Array ? seedBytes : new Uint8Array(seedBytes);
+  if (seed.length !== 32) throw new Error("PCS epochSeed must be 32 bytes");
+  const theirPubBytes = unb64(recipientEncPubB64);
+  if (theirPubBytes.length !== 32) throw new Error("Invalid recipient X25519 public key");
+  if (!HEX64_RE.test(String(senderPubFp ?? "")) || !HEX64_RE.test(String(recipientPubFp ?? ""))) {
+    throw new Error("Invalid sender/recipient pubFp for ECIES wrap");
+  }
+  if (!HEX64_RE.test(String(roomFp ?? "")) || !Number.isInteger(nextEpoch) || nextEpoch < 1) {
+    throw new Error("Invalid roomFp/nextEpoch for ECIES wrap");
+  }
+
+  let ephPriv;
+  let ephPubB64;
+  if (ephPrivOverride) {
+    ephPriv = new Uint8Array(ephPrivOverride);
+    ephPubB64 = b64(deriveX25519PublicKeyFromPriv(ephPriv));
+  } else {
+    const eph = generateX25519Keypair();
+    ephPriv = eph.encPriv;
+    ephPubB64 = eph.encPub;
+  }
+
+  const shared = x25519SharedSecret(ephPriv, theirPubBytes);
+  const salt = enc.encode("openbit:pcs:rekey:v1");
+  const info = enc.encode(
+    `openbit:pcs:wrap|${senderPubFp.toLowerCase()}|${recipientPubFp.toLowerCase()}|${nextEpoch}|${roomFp.toLowerCase()}`,
+  );
+  const wrapKeyBytes = new Uint8Array(nodeCrypto.hkdfSync("sha256", shared, salt, info, 32));
+  try {
+    const wrapKey = await subtle.importKey(
+      "raw",
+      wrapKeyBytes,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt"],
+    );
+    const iv = ivOverride
+      ? new Uint8Array(ivOverride)
+      : webcrypto.getRandomValues(new Uint8Array(12));
+    if (iv.length !== 12) throw new Error("ECIES wrap IV must be 12 bytes");
+    const aad = enc.encode(
+      `openbit:pcs:aad|${roomFp.toLowerCase()}|${nextEpoch}|${recipientPubFp.toLowerCase()}`,
+    );
+    const sealed = await subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: aad },
+      wrapKey,
+      seed,
+    );
+    return {
+      epk: ephPubB64,
+      iv: b64(iv),
+      ct: b64(new Uint8Array(sealed)),
+    };
+  } finally {
+    ephPriv.fill(0);
+    shared.fill(0);
+    wrapKeyBytes.fill(0);
+  }
+}
+
+export async function eciesUnwrapSeed(
+  wrap,
+  recipientEncPrivBytes,
+  { senderPubFp, recipientPubFp, nextEpoch, roomFp } = {},
+) {
+  if (
+    !wrap ||
+    typeof wrap !== "object" ||
+    typeof wrap.epk !== "string" ||
+    typeof wrap.iv !== "string" ||
+    typeof wrap.ct !== "string"
+  ) {
+    return null;
+  }
+  let shared = null;
+  let wrapKeyBytes = null;
+  try {
+    const epkBytes = unb64(wrap.epk);
+    const iv = unb64(wrap.iv);
+    const ct = unb64(wrap.ct);
+    if (epkBytes.length !== 32 || iv.length !== 12 || ct.length < 16) return null;
+    if (!HEX64_RE.test(String(senderPubFp ?? "")) || !HEX64_RE.test(String(recipientPubFp ?? ""))) {
+      return null;
+    }
+    if (!HEX64_RE.test(String(roomFp ?? "")) || !Number.isInteger(nextEpoch) || nextEpoch < 1) {
+      return null;
+    }
+    shared = x25519SharedSecret(recipientEncPrivBytes, epkBytes);
+    const salt = enc.encode("openbit:pcs:rekey:v1");
+    const info = enc.encode(
+      `openbit:pcs:wrap|${senderPubFp.toLowerCase()}|${recipientPubFp.toLowerCase()}|${nextEpoch}|${roomFp.toLowerCase()}`,
+    );
+    wrapKeyBytes = new Uint8Array(nodeCrypto.hkdfSync("sha256", shared, salt, info, 32));
+    const wrapKey = await subtle.importKey(
+      "raw",
+      wrapKeyBytes,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"],
+    );
+    const aad = enc.encode(
+      `openbit:pcs:aad|${roomFp.toLowerCase()}|${nextEpoch}|${recipientPubFp.toLowerCase()}`,
+    );
+    const plain = new Uint8Array(
+      await subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, wrapKey, ct),
+    );
+    if (plain.length !== 32) {
+      plain.fill(0);
+      return null;
+    }
+    return plain;
+  } catch {
+    return null;
+  } finally {
+    shared?.fill(0);
+    wrapKeyBytes?.fill(0);
+  }
 }
 
 export function padPlaintext(data) {
@@ -600,6 +1003,77 @@ export function canonicalEnvelopeV3({
   ]);
 }
 
+export function normalizeParentHashes(parentHashes) {
+  if (!Array.isArray(parentHashes)) return [];
+  const clean = new Set();
+  for (const h of parentHashes) {
+    if (typeof h === "string" && HEX64_RE.test(h.trim())) {
+      clean.add(h.trim().toLowerCase());
+    }
+  }
+  return Array.from(clean).sort();
+}
+
+export function canonicalEnvelopeV4({
+  version = 4,
+  kind,
+  alias,
+  pubFp,
+  clientSeq,
+  t,
+  meta = null,
+  ttl = null,
+  expiresAtMs = null,
+  epoch = 0,
+  parentHashes = [],
+  ts = 0,
+  encPub = null,
+  roomFp,
+}) {
+  return JSON.stringify([
+    version,
+    kind,
+    alias,
+    String(pubFp ?? "").toLowerCase(),
+    clientSeq,
+    t,
+    canonicalizeJsonValue(meta ?? null),
+    ttl ?? null,
+    expiresAtMs ?? null,
+    epoch ?? 0,
+    normalizeParentHashes(parentHashes),
+    ts ?? 0,
+    encPub ?? null,
+    String(roomFp ?? "").toLowerCase(),
+  ]);
+}
+
+export function canonicalPayloadV4(payload) {
+  return JSON.stringify({
+    alias: payload.alias,
+    clientNonce: payload.clientNonce ?? null,
+    clientPow: payload.clientPow ?? null,
+    clientSeq: payload.clientSeq,
+    encPub: payload.encPub ?? null,
+    epoch: payload.epoch ?? 0,
+    expiresAtMs: payload.expiresAtMs ?? null,
+    kind: payload.kind,
+    meta: canonicalizeJsonValue(payload.meta ?? null),
+    parentHashes: normalizeParentHashes(payload.parentHashes),
+    pub: payload.pub,
+    pubFp: String(payload.pubFp ?? "").toLowerCase(),
+    sig: payload.sig,
+    t: payload.t,
+    ts: payload.ts ?? 0,
+    ttl: payload.ttl ?? null,
+    v: 4,
+  });
+}
+
+export function computeBlockIdV4(payload) {
+  return sha256HexSync(canonicalPayloadV4(payload));
+}
+
 export async function derivePubFpFromRawPub(pubB64) {
   if (typeof pubB64 !== "string" || !pubB64) return null;
   const rawPub = unb64(pubB64);
@@ -648,7 +1122,7 @@ export async function verifyPayloadEnvelope(
     return { valid: false, derivedPubFp: null, reason: "Malformed payload" };
   }
   const version = payload.v;
-  if (version !== 2 && version !== 3) {
+  if (version !== 2 && version !== 3 && version !== 4) {
     return {
       valid: false,
       derivedPubFp: null,
@@ -681,6 +1155,103 @@ export async function verifyPayloadEnvelope(
   }
 
   const claimedFp = payload.pubFp.toLowerCase();
+  if (version === 4) {
+    if (!HEX64_RE.test(claimedFp) || claimedFp !== derivedPubFp) {
+      return { valid: false, derivedPubFp, reason: "256-bit pubFp mismatch" };
+    }
+    if (!HEX64_RE.test(String(roomFp ?? ""))) {
+      return { valid: false, derivedPubFp, reason: "Missing room context for v4 verification" };
+    }
+    if (!Array.isArray(payload.parentHashes) || payload.parentHashes.length > 4) {
+      return {
+        valid: false,
+        derivedPubFp,
+        reason: "Invalid v4 parentHashes (0..4 array required)",
+      };
+    }
+    const parentSet = new Set();
+    for (const ph of payload.parentHashes) {
+      if (typeof ph !== "string" || !HEX64_RE.test(ph)) {
+        return { valid: false, derivedPubFp, reason: "Invalid 64-hex parentHash in v4 payload" };
+      }
+      const normPh = ph.toLowerCase();
+      if (parentSet.has(normPh)) {
+        return { valid: false, derivedPubFp, reason: "Duplicate parentHash in v4 payload" };
+      }
+      parentSet.add(normPh);
+    }
+    if (!Number.isSafeInteger(payload.ts) || payload.ts <= 0) {
+      return { valid: false, derivedPubFp, reason: "Invalid v4 timestamp (ts)" };
+    }
+    if (
+      payload.ttl !== undefined &&
+      payload.ttl !== null &&
+      (!Number.isInteger(payload.ttl) || payload.ttl < MIN_TTL_SEC || payload.ttl > MAX_TTL_SEC)
+    ) {
+      return { valid: false, derivedPubFp, reason: "Invalid v4 ttl" };
+    }
+    if (payload.expiresAtMs !== undefined && payload.expiresAtMs !== null) {
+      if (!Number.isSafeInteger(payload.expiresAtMs) || payload.expiresAtMs <= 0) {
+        return { valid: false, derivedPubFp, reason: "Invalid v4 expiresAtMs" };
+      }
+      if (payload.ttl !== undefined && payload.ttl !== null) {
+        if (payload.expiresAtMs !== payload.ts + payload.ttl * 1000) {
+          return { valid: false, derivedPubFp, reason: "Mismatched v4 ttl and expiresAtMs" };
+        }
+      }
+    }
+    if (payload.encPub !== undefined && payload.encPub !== null) {
+      if (typeof payload.encPub !== "string") {
+        return { valid: false, derivedPubFp, reason: "Invalid v4 encPub" };
+      }
+      try {
+        if (unb64(payload.encPub).length !== 32) {
+          return { valid: false, derivedPubFp, reason: "Invalid v4 X25519 encPub length" };
+        }
+      } catch {
+        return { valid: false, derivedPubFp, reason: "Malformed v4 encPub base64" };
+      }
+    }
+    const blockId = computeBlockIdV4({ ...payload, pubFp: derivedPubFp });
+    if (payload.blockId !== undefined && payload.blockId !== null) {
+      if (typeof payload.blockId !== "string" || payload.blockId.toLowerCase() !== blockId) {
+        return { valid: false, derivedPubFp, reason: "Content-addressed blockId mismatch" };
+      }
+    }
+    if (parentSet.has(blockId)) {
+      return { valid: false, derivedPubFp, reason: "Self-referential parentHash rejected" };
+    }
+    const canonicalV4 = canonicalEnvelopeV4({
+      version: 4,
+      kind: payload.kind,
+      alias: payload.alias,
+      pubFp: derivedPubFp,
+      clientSeq: payload.clientSeq,
+      t: payload.t,
+      meta: payload.meta ?? null,
+      ttl: payload.ttl ?? null,
+      expiresAtMs: payload.expiresAtMs ?? null,
+      epoch: payload.epoch ?? 0,
+      parentHashes: payload.parentHashes,
+      ts: payload.ts,
+      encPub: payload.encPub ?? null,
+      roomFp: roomFp.toLowerCase(),
+    });
+    const ok = await verifyEnvelope(payload.pub, payload.sig, canonicalV4);
+    return ok
+      ? {
+          valid: true,
+          derivedPubFp,
+          version: 4,
+          blockId,
+          encPub: payload.encPub ?? null,
+          parentHashes: normalizeParentHashes(payload.parentHashes),
+          ts: payload.ts,
+          expiresAtMs: payload.expiresAtMs ?? null,
+        }
+      : { valid: false, derivedPubFp, reason: "Invalid ECDSA signature" };
+  }
+
   if (version === 3) {
     if (!HEX64_RE.test(claimedFp) || claimedFp !== derivedPubFp) {
       return { valid: false, derivedPubFp, reason: "256-bit pubFp mismatch" };
@@ -763,29 +1334,41 @@ export async function createIdentity({ exportable = false, durable = false } = {
   ]);
   const rawPub = new Uint8Array(await subtle.exportKey("raw", pair.publicKey));
   const pubFp = await sha256Hex(rawPub);
+  const x25519 = generateX25519Keypair();
   return {
     pub: b64(rawPub),
     pubFp,
     signKey: pair.privateKey,
     publicKey: pair.publicKey,
+    encPub: x25519.encPub,
+    encPriv: x25519.encPriv,
     durable,
   };
+}
+
+export function wipeIdentity(identity) {
+  if (!identity || typeof identity !== "object") return;
+  if (identity.encPriv instanceof Uint8Array) {
+    identity.encPriv.fill(0);
+  }
 }
 
 export async function exportDurableIdentity(identity) {
   const pkcs8 = new Uint8Array(await subtle.exportKey("pkcs8", identity.signKey));
   return {
-    v: 1,
+    v: 2,
     pub: identity.pub,
     pubFp: identity.pubFp,
     pkcs8: b64(pkcs8),
+    encPub: identity.encPub ?? null,
+    encPriv: identity.encPriv instanceof Uint8Array ? b64(identity.encPriv) : null,
   };
 }
 
 export async function importDurableIdentity(record) {
   if (
     !record ||
-    record.v !== 1 ||
+    (record.v !== 1 && record.v !== 2) ||
     typeof record.pub !== "string" ||
     typeof record.pkcs8 !== "string"
   ) {
@@ -800,10 +1383,19 @@ export async function importDurableIdentity(record) {
     false,
     ["sign"],
   );
+  let encPub = typeof record.encPub === "string" ? record.encPub : "";
+  let encPriv = typeof record.encPriv === "string" ? unb64(record.encPriv) : null;
+  if (!encPub || !(encPriv instanceof Uint8Array) || encPriv.length !== 32) {
+    const x = generateX25519Keypair();
+    encPub = x.encPub;
+    encPriv = x.encPriv;
+  }
   return {
     pub: record.pub,
     pubFp: derivedPubFp,
     signKey,
+    encPub,
+    encPriv,
     durable: true,
   };
 }

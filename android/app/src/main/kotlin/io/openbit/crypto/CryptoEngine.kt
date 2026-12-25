@@ -7,11 +7,15 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
+import org.bouncycastle.math.ec.rfc7748.X25519
 import java.math.BigInteger
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
@@ -60,6 +64,25 @@ data class IdentityKeys(
   val pubFp: String,
   val privateKey: PrivateKey,
   val publicKey: PublicKey,
+  val encPub: String = "",
+  val encPrivBytes: ByteArray = ByteArray(0),
+) {
+  fun wipe() {
+    Arrays.fill(encPrivBytes, 0)
+  }
+}
+
+data class V4Invite(
+  val version: Int = 4,
+  val secretHex: String,
+  val saltHex: String,
+  val inviteUri: String,
+)
+
+data class EciesWrap(
+  val epk: String,
+  val iv: String,
+  val ct: String,
 )
 
 data class SealedBox(
@@ -85,6 +108,11 @@ data class EnvelopeVerificationResult(
   val derivedPubFp: String? = null,
   val version: Int = 0,
   val reason: String? = null,
+  val blockId: String? = null,
+  val encPub: String? = null,
+  val parentHashes: List<String> = emptyList(),
+  val ts: Long? = null,
+  val expiresAtMs: Long? = null,
 )
 
 object CryptoEngine {
@@ -276,6 +304,85 @@ object CryptoEngine {
 
   fun unb64(text: String): ByteArray = Base64.getDecoder().decode(text)
 
+  fun b64Url(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+  fun unb64Url(text: String): ByteArray {
+    require(Regex("^[A-Za-z0-9_-]+$").matches(text)) { "Invalid base64url string" }
+    return Base64.getUrlDecoder().decode(text)
+  }
+
+  fun encodeV4Invite(secretHex: String, saltHex: String): String {
+    val cleanSecret = secretHex.trim().lowercase()
+    val cleanSalt = saltHex.trim().lowercase()
+    require(HEX64_RE.matches(cleanSecret)) { "v4-invite requires 64-hex (256-bit) room secret" }
+    require(HEX32_RE.matches(cleanSalt)) { "v4-invite requires 32-hex (128-bit) KDF salt" }
+    val payload = ByteArray(53)
+    try {
+      payload[0] = 0x04
+      System.arraycopy(fromHex(cleanSecret), 0, payload, 1, 32)
+      System.arraycopy(fromHex(cleanSalt), 0, payload, 33, 16)
+      val prefix = "openbit:invite:v4|".toByteArray(Charsets.UTF_8)
+      val md = MessageDigest.getInstance("SHA-256")
+      md.update(prefix)
+      md.update(payload, 0, 49)
+      val checksum = md.digest()
+      System.arraycopy(checksum, 0, payload, 49, 4)
+      return "openbit://${b64Url(payload)}"
+    } finally {
+      Arrays.fill(payload, 0)
+    }
+  }
+
+  fun createV4Invite(): V4Invite {
+    val secretBytes = ByteArray(32)
+    val saltBytes = ByteArray(16)
+    random.nextBytes(secretBytes)
+    random.nextBytes(saltBytes)
+    return try {
+      val secretHex = toHex(secretBytes)
+      val saltHex = toHex(saltBytes)
+      V4Invite(
+        version = 4,
+        secretHex = secretHex,
+        saltHex = saltHex,
+        inviteUri = encodeV4Invite(secretHex, saltHex),
+      )
+    } finally {
+      Arrays.fill(secretBytes, 0)
+      Arrays.fill(saltBytes, 0)
+    }
+  }
+
+  fun parseV4Invite(raw: String): V4Invite? {
+    val trimmed = raw.trim()
+    if (!trimmed.lowercase().startsWith("openbit://")) return null
+    val encoded = trimmed.substring("openbit://".length).trim().trimEnd('=')
+    if (encoded.isEmpty()) return null
+    val bytes = try {
+      unb64Url(encoded)
+    } catch (_: Exception) {
+      return null
+    }
+    try {
+      if (bytes.size != 53 || bytes[0] != 0x04.toByte()) return null
+      if (b64Url(bytes) != encoded) return null
+      val md = MessageDigest.getInstance("SHA-256")
+      md.update("openbit:invite:v4|".toByteArray(Charsets.UTF_8))
+      md.update(bytes, 0, 49)
+      val expected = md.digest().copyOfRange(0, 4)
+      val actual = bytes.copyOfRange(49, 53)
+      if (!MessageDigest.isEqual(expected, actual)) return null
+      return V4Invite(
+        version = 4,
+        secretHex = toHex(bytes.copyOfRange(1, 33)),
+        saltHex = toHex(bytes.copyOfRange(33, 49)),
+        inviteUri = "openbit://$encoded",
+      )
+    } finally {
+      Arrays.fill(bytes, 0)
+    }
+  }
+
   fun sha256Bytes(input: ByteArray): ByteArray =
     MessageDigest.getInstance("SHA-256").digest(input)
 
@@ -444,9 +551,168 @@ object CryptoEngine {
 
     return bundle.copy(
       aesKeyBytes = currentAesKey,
+      presenceKeyBytes = bundle.presenceKeyBytes.copyOf(),
+      tagKeyBytes = bundle.tagKeyBytes.copyOf(),
       ratchetKeyBytes = currentRatchetKey,
       epoch = nextEpoch,
     )
+  }
+
+  /**
+   * Post-Compromise Security (PCS) epoch key rotation.
+   * Mixes 32-byte CSPRNG epochSeed (delivered individually via X25519 ECIES)
+   * into the epoch ratchet so excluded/compromised peers cannot derive the new key.
+   */
+  fun ratchetBundlePcs(bundle: RoomBundle, nextEpoch: Int, epochSeedBytes: ByteArray): RoomBundle {
+    require(nextEpoch > bundle.epoch && nextEpoch - bundle.epoch <= 64) {
+      "Invalid PCS epoch ratchet ${bundle.epoch} -> $nextEpoch"
+    }
+    require(epochSeedBytes.size == 32) { "PCS epochSeed must be 32 bytes" }
+    require(bundle.ratchetKeyBytes.size == 32) { "Bundle missing raw ratchetKeyBytes for PCS ratchet" }
+
+    var currentRatchetKey = bundle.ratchetKeyBytes.copyOf()
+    var currentAesKey = bundle.aesKeyBytes.copyOf()
+
+    for (e in (bundle.epoch + 1)..nextEpoch) {
+      val ikm = if (e == nextEpoch) epochSeedBytes else sha256Bytes("skip:$e")
+      val nextAes = hkdfSha256(currentRatchetKey, ikm, "openbit:pcs:aes:e$e".toByteArray(Charsets.UTF_8))
+      val nextRatchet = hkdfSha256(currentRatchetKey, ikm, "openbit:pcs:ratchet:e$e".toByteArray(Charsets.UTF_8))
+      Arrays.fill(currentAesKey, 0)
+      Arrays.fill(currentRatchetKey, 0)
+      currentAesKey = nextAes
+      currentRatchetKey = nextRatchet
+    }
+
+    return bundle.copy(
+      aesKeyBytes = currentAesKey,
+      presenceKeyBytes = bundle.presenceKeyBytes.copyOf(),
+      tagKeyBytes = bundle.tagKeyBytes.copyOf(),
+      ratchetKeyBytes = currentRatchetKey,
+      epoch = nextEpoch,
+    )
+  }
+
+  private fun primString(el: JsonElement?): String? =
+    (el as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull
+
+  private fun primIntStrict(el: JsonElement?): Int? =
+    (el as? JsonPrimitive)?.takeIf { it !is JsonNull && !it.isString }?.intOrNull
+
+  private fun primLongStrict(el: JsonElement?): Long? =
+    (el as? JsonPrimitive)?.takeIf { it !is JsonNull && !it.isString }?.longOrNull
+
+  fun deriveX25519PublicKeyFromPriv(privBytes: ByteArray): ByteArray {
+    require(privBytes.size == 32) { "Expected 32-byte X25519 private key" }
+    val pub = ByteArray(32)
+    X25519.generatePublicKey(privBytes, 0, pub, 0)
+    return pub
+  }
+
+  fun x25519SharedSecret(privBytes: ByteArray, pubBytes: ByteArray): ByteArray {
+    require(privBytes.size == 32) { "Expected 32-byte X25519 private key" }
+    require(pubBytes.size == 32) { "Expected 32-byte X25519 public key" }
+    val shared = ByteArray(32)
+    X25519.scalarMult(privBytes, 0, pubBytes, 0, shared, 0)
+    if (shared.all { it == 0.toByte() }) {
+      Arrays.fill(shared, 0)
+      throw IllegalArgumentException("Invalid X25519 shared secret (all-zero)")
+    }
+    return shared
+  }
+
+  fun eciesWrapSeed(
+    seedBytes: ByteArray,
+    recipientEncPubB64: String,
+    senderPubFp: String,
+    recipientPubFp: String,
+    nextEpoch: Int,
+    roomFp: String,
+    ephPrivOverride: ByteArray? = null,
+    ivOverride: ByteArray? = null,
+  ): EciesWrap {
+    require(seedBytes.size == 32) { "PCS epochSeed must be 32 bytes" }
+    val theirPubBytes = unb64(recipientEncPubB64)
+    require(theirPubBytes.size == 32) { "Invalid recipient X25519 public key" }
+    require(HEX64_RE.matches(senderPubFp) && HEX64_RE.matches(recipientPubFp)) {
+      "Invalid sender/recipient pubFp for ECIES wrap"
+    }
+    require(HEX64_RE.matches(roomFp) && nextEpoch >= 1) {
+      "Invalid roomFp/nextEpoch for ECIES wrap"
+    }
+
+    val ephPriv = if (ephPrivOverride != null) {
+      require(ephPrivOverride.size == 32) { "Invalid ephemeral X25519 private key" }
+      ephPrivOverride.copyOf()
+    } else {
+      ByteArray(32).also { X25519.generatePrivateKey(random, it) }
+    }
+    val ephPub = deriveX25519PublicKeyFromPriv(ephPriv)
+    val shared = x25519SharedSecret(ephPriv, theirPubBytes)
+    val salt = "openbit:pcs:rekey:v1".toByteArray(Charsets.UTF_8)
+    val info = "openbit:pcs:wrap|${senderPubFp.lowercase()}|${recipientPubFp.lowercase()}|$nextEpoch|${roomFp.lowercase()}"
+      .toByteArray(Charsets.UTF_8)
+    val wrapKeyBytes = hkdfSha256(salt, shared, info)
+    return try {
+      val iv = if (ivOverride != null) {
+        require(ivOverride.size == 12) { "ECIES wrap IV must be 12 bytes" }
+        ivOverride.copyOf()
+      } else {
+        ByteArray(12).also { random.nextBytes(it) }
+      }
+      val aad = "openbit:pcs:aad|${roomFp.lowercase()}|$nextEpoch|${recipientPubFp.lowercase()}"
+        .toByteArray(Charsets.UTF_8)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(wrapKeyBytes, "AES"), GCMParameterSpec(128, iv))
+      cipher.updateAAD(aad)
+      val ct = cipher.doFinal(seedBytes)
+      EciesWrap(epk = b64(ephPub), iv = b64(iv), ct = b64(ct))
+    } finally {
+      Arrays.fill(ephPriv, 0)
+      Arrays.fill(shared, 0)
+      Arrays.fill(wrapKeyBytes, 0)
+    }
+  }
+
+  fun eciesUnwrapSeed(
+    wrap: EciesWrap,
+    recipientEncPrivBytes: ByteArray,
+    senderPubFp: String,
+    recipientPubFp: String,
+    nextEpoch: Int,
+    roomFp: String,
+  ): ByteArray? {
+    var shared: ByteArray? = null
+    var wrapKeyBytes: ByteArray? = null
+    return try {
+      val epkBytes = unb64(wrap.epk)
+      val iv = unb64(wrap.iv)
+      val ct = unb64(wrap.ct)
+      if (epkBytes.size != 32 || iv.size != 12 || ct.size < 16) return null
+      if (!HEX64_RE.matches(senderPubFp) || !HEX64_RE.matches(recipientPubFp)) return null
+      if (!HEX64_RE.matches(roomFp) || nextEpoch < 1) return null
+      shared = x25519SharedSecret(recipientEncPrivBytes, epkBytes)
+      val salt = "openbit:pcs:rekey:v1".toByteArray(Charsets.UTF_8)
+      val info = "openbit:pcs:wrap|${senderPubFp.lowercase()}|${recipientPubFp.lowercase()}|$nextEpoch|${roomFp.lowercase()}"
+        .toByteArray(Charsets.UTF_8)
+      wrapKeyBytes = hkdfSha256(salt, shared, info)
+      val aad = "openbit:pcs:aad|${roomFp.lowercase()}|$nextEpoch|${recipientPubFp.lowercase()}"
+        .toByteArray(Charsets.UTF_8)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrapKeyBytes, "AES"), GCMParameterSpec(128, iv))
+      cipher.updateAAD(aad)
+      val plain = cipher.doFinal(ct)
+      if (plain.size != 32) {
+        Arrays.fill(plain, 0)
+        null
+      } else {
+        plain
+      }
+    } catch (_: Exception) {
+      null
+    } finally {
+      if (shared != null) Arrays.fill(shared, 0)
+      if (wrapKeyBytes != null) Arrays.fill(wrapKeyBytes, 0)
+    }
   }
 
   fun ephemeralBlockAlias(): String = "nd_${randomHex(7)}"
@@ -508,11 +774,15 @@ object CryptoEngine {
     val rawPub = exportRawPublicKey(pair.public)
     val pub = b64(rawPub)
     val pubFp = sha256Hex(rawPub)
+    val encPriv = ByteArray(32).also { X25519.generatePrivateKey(random, it) }
+    val encPubRaw = deriveX25519PublicKeyFromPriv(encPriv)
     return IdentityKeys(
       pub = pub,
       pubFp = pubFp,
       privateKey = pair.private,
       publicKey = pair.public,
+      encPub = b64(encPubRaw),
+      encPrivBytes = encPriv,
     )
   }
 
@@ -688,23 +958,106 @@ object CryptoEngine {
     return jsonCompact.encodeToString(JsonElement.serializer(), arr)
   }
 
+  fun normalizeParentHashes(parentHashes: List<String>?): List<String> {
+    if (parentHashes.isNullOrEmpty()) return emptyList()
+    val set = LinkedHashSet<String>()
+    for (h in parentHashes) {
+      val clean = h.trim().lowercase()
+      if (HEX64_RE.matches(clean)) set.add(clean)
+    }
+    return set.sorted()
+  }
+
+  fun canonicalEnvelopeV4(
+    version: Int = 4,
+    kind: String,
+    alias: String,
+    pubFp: String,
+    clientSeq: String,
+    t: String,
+    meta: JsonObject? = null,
+    ttl: Int? = null,
+    expiresAtMs: Long? = null,
+    epoch: Int = 0,
+    parentHashes: List<String> = emptyList(),
+    ts: Long = 0L,
+    encPub: String? = null,
+    roomFp: String,
+  ): String {
+    val normParents = normalizeParentHashes(parentHashes)
+    val arr = buildJsonArray {
+      add(JsonPrimitive(version))
+      add(JsonPrimitive(kind))
+      add(JsonPrimitive(alias))
+      add(JsonPrimitive(pubFp.lowercase()))
+      add(JsonPrimitive(clientSeq))
+      add(JsonPrimitive(t))
+      add(if (meta != null) canonicalizeJsonElement(meta) else JsonNull)
+      add(if (ttl != null) JsonPrimitive(ttl) else JsonNull)
+      add(if (expiresAtMs != null) JsonPrimitive(expiresAtMs) else JsonNull)
+      add(JsonPrimitive(epoch))
+      add(buildJsonArray { normParents.forEach { add(JsonPrimitive(it)) } })
+      add(JsonPrimitive(ts))
+      add(if (encPub != null) JsonPrimitive(encPub) else JsonNull)
+      add(JsonPrimitive(roomFp.lowercase()))
+    }
+    return jsonCompact.encodeToString(JsonElement.serializer(), arr)
+  }
+
+  fun canonicalPayloadV4(parsedObj: JsonObject): String {
+    val parentList = (parsedObj["parentHashes"] as? JsonArray)
+      ?.mapNotNull { primString(it) }
+      .orEmpty()
+    val normParents = normalizeParentHashes(parentList)
+    val metaObj = parsedObj["meta"] as? JsonObject
+    val canonicalObj = buildJsonObject {
+      put("alias", JsonPrimitive(primString(parsedObj["alias"]).orEmpty()))
+      val cNonce = primIntStrict(parsedObj["clientNonce"])
+      put("clientNonce", if (cNonce != null) JsonPrimitive(cNonce) else JsonNull)
+      val cPow = primString(parsedObj["clientPow"])
+      put("clientPow", if (cPow != null) JsonPrimitive(cPow) else JsonNull)
+      put("clientSeq", JsonPrimitive(primString(parsedObj["clientSeq"]).orEmpty()))
+      val ePub = primString(parsedObj["encPub"])
+      put("encPub", if (ePub != null) JsonPrimitive(ePub) else JsonNull)
+      put("epoch", JsonPrimitive(primIntStrict(parsedObj["epoch"]) ?: 0))
+      val exp = primLongStrict(parsedObj["expiresAtMs"])
+      put("expiresAtMs", if (exp != null) JsonPrimitive(exp) else JsonNull)
+      put("kind", JsonPrimitive(primString(parsedObj["kind"]).orEmpty()))
+      put("meta", if (metaObj != null) canonicalizeJsonElement(metaObj) else JsonNull)
+      put("parentHashes", buildJsonArray { normParents.forEach { add(JsonPrimitive(it)) } })
+      put("pub", JsonPrimitive(primString(parsedObj["pub"]).orEmpty()))
+      put("pubFp", JsonPrimitive(primString(parsedObj["pubFp"]).orEmpty().lowercase()))
+      put("sig", JsonPrimitive(primString(parsedObj["sig"]).orEmpty()))
+      put("t", JsonPrimitive(primString(parsedObj["t"]).orEmpty()))
+      put("ts", JsonPrimitive(primLongStrict(parsedObj["ts"]) ?: 0L))
+      val ttlVal = primIntStrict(parsedObj["ttl"])
+      put("ttl", if (ttlVal != null) JsonPrimitive(ttlVal) else JsonNull)
+      put("v", JsonPrimitive(4))
+    }
+    return jsonCompact.encodeToString(JsonElement.serializer(), canonicalObj)
+  }
+
+  fun computeBlockIdV4(parsedObj: JsonObject): String =
+    sha256Hex(canonicalPayloadV4(parsedObj))
+
   fun verifyPayloadEnvelope(
     parsedObj: JsonObject,
     roomFp: String,
     allowLegacyV2: Boolean = false,
     roomKdfVersion: Int? = null,
   ): EnvelopeVerificationResult {
-    val version = parsedObj["v"]?.jsonPrimitive?.intOrNull ?: 1
-    if (version != 2 && version != 3) {
+    val vEl = parsedObj["v"]
+    val version = if (vEl == null || vEl is JsonNull) 1 else (primIntStrict(vEl) ?: -1)
+    if (version != 2 && version != 3 && version != 4) {
       return EnvelopeVerificationResult(valid = false, version = version, reason = "Unauthenticated legacy v1 payload")
     }
-    val pub = parsedObj["pub"]?.jsonPrimitive?.contentOrNull
-    val sig = parsedObj["sig"]?.jsonPrimitive?.contentOrNull
-    val clientSeq = parsedObj["clientSeq"]?.jsonPrimitive?.contentOrNull
-    val claimedFp = parsedObj["pubFp"]?.jsonPrimitive?.contentOrNull
-    val kind = parsedObj["kind"]?.jsonPrimitive?.contentOrNull
-    val alias = parsedObj["alias"]?.jsonPrimitive?.contentOrNull
-    val text = parsedObj["t"]?.jsonPrimitive?.contentOrNull
+    val pub = primString(parsedObj["pub"])
+    val sig = primString(parsedObj["sig"])
+    val clientSeq = primString(parsedObj["clientSeq"])
+    val claimedFp = primString(parsedObj["pubFp"])
+    val kind = primString(parsedObj["kind"])
+    val alias = primString(parsedObj["alias"])
+    val text = primString(parsedObj["t"])
     if (pub.isNullOrEmpty() || sig.isNullOrEmpty() || clientSeq.isNullOrEmpty() ||
       clientSeq.length > 128 || claimedFp.isNullOrEmpty() || kind.isNullOrEmpty() ||
       alias == null || text == null
@@ -715,9 +1068,126 @@ object CryptoEngine {
     val derivedPubFp = derivePubFpFromRawPub(pub)
       ?: return EnvelopeVerificationResult(valid = false, version = version, reason = "Invalid P-256 public key")
 
-    val meta = parsedObj["meta"] as? JsonObject
-    val ttl = parsedObj["ttl"]?.jsonPrimitive?.intOrNull
-    val epoch = parsedObj["epoch"]?.jsonPrimitive?.intOrNull ?: 0
+    val metaEl = parsedObj["meta"]
+    if (metaEl != null && metaEl !is JsonNull && metaEl !is JsonObject) {
+      return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = version, reason = "Invalid meta field")
+    }
+    val meta = metaEl as? JsonObject
+    val ttlEl = parsedObj["ttl"]
+    val ttl = if (ttlEl != null && ttlEl !is JsonNull) {
+      primIntStrict(ttlEl) ?: return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = version, reason = "Invalid ttl field")
+    } else {
+      null
+    }
+    val epochEl = parsedObj["epoch"]
+    val epoch = if (epochEl != null && epochEl !is JsonNull) {
+      primIntStrict(epochEl) ?: return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = version, reason = "Invalid epoch field")
+    } else {
+      0
+    }
+
+    if (version == 4) {
+      if (!HEX64_RE.matches(claimedFp) || !claimedFp.equals(derivedPubFp, ignoreCase = true)) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "256-bit pubFp mismatch")
+      }
+      if (!HEX64_RE.matches(roomFp)) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Missing room context")
+      }
+      val parentArr = parsedObj["parentHashes"] as? JsonArray
+        ?: return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Invalid v4 parentHashes")
+      if (parentArr.size > 4) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Too many v4 parentHashes")
+      }
+      val parentList = ArrayList<String>(parentArr.size)
+      val parentSet = HashSet<String>()
+      for (el in parentArr) {
+        val rawPh = primString(el)
+        if (rawPh == null || !HEX64_RE.matches(rawPh)) {
+          return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Invalid 64-hex parentHash")
+        }
+        val normPh = rawPh.lowercase()
+        if (!parentSet.add(normPh)) {
+          return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Duplicate parentHash")
+        }
+        parentList.add(normPh)
+      }
+      val tsVal = primLongStrict(parsedObj["ts"])
+      if (tsVal == null || tsVal <= 0L) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Invalid v4 timestamp")
+      }
+      if (ttl != null && ttl !in 1..86_400) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Invalid v4 ttl")
+      }
+      val expiresEl = parsedObj["expiresAtMs"]
+      val expiresAtMs = if (expiresEl != null && expiresEl !is JsonNull) {
+        val vExp = primLongStrict(expiresEl)
+        if (vExp == null || vExp <= 0L) {
+          return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Invalid v4 expiresAtMs")
+        }
+        if (ttl != null && vExp != tsVal + ttl.toLong() * 1000L) {
+          return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Mismatched v4 ttl and expiresAtMs")
+        }
+        vExp
+      } else {
+        null
+      }
+      val encPubEl = parsedObj["encPub"]
+      val encPub = if (encPubEl != null && encPubEl !is JsonNull) {
+        val ep = primString(encPubEl)
+          ?: return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Invalid v4 encPub")
+        val encBytes = try {
+          unb64(ep)
+        } catch (_: Exception) {
+          return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Malformed v4 encPub")
+        }
+        if (encBytes.size != 32) {
+          return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Invalid v4 X25519 encPub length")
+        }
+        ep
+      } else {
+        null
+      }
+      val normObj = JsonObject(parsedObj + ("pubFp" to JsonPrimitive(derivedPubFp)))
+      val blockId = computeBlockIdV4(normObj)
+      val claimedBlockIdEl = parsedObj["blockId"]
+      if (claimedBlockIdEl != null && claimedBlockIdEl !is JsonNull) {
+        val claimedId = primString(claimedBlockIdEl)
+        if (claimedId == null || !claimedId.equals(blockId, ignoreCase = true)) {
+          return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Content-addressed blockId mismatch")
+        }
+      }
+      if (parentSet.contains(blockId)) {
+        return EnvelopeVerificationResult(valid = false, derivedPubFp = derivedPubFp, version = 4, reason = "Self-referential parentHash rejected")
+      }
+      val canonicalV4 = canonicalEnvelopeV4(
+        version = 4,
+        kind = kind,
+        alias = alias,
+        pubFp = derivedPubFp,
+        clientSeq = clientSeq,
+        t = text,
+        meta = meta,
+        ttl = ttl,
+        expiresAtMs = expiresAtMs,
+        epoch = epoch,
+        parentHashes = parentList,
+        ts = tsVal,
+        encPub = encPub,
+        roomFp = roomFp.lowercase(),
+      )
+      val ok = verifyEnvelope(pub, sig, canonicalV4)
+      return EnvelopeVerificationResult(
+        valid = ok,
+        derivedPubFp = derivedPubFp,
+        version = 4,
+        reason = if (ok) null else "Invalid ECDSA signature",
+        blockId = if (ok) blockId else null,
+        encPub = if (ok) encPub else null,
+        parentHashes = if (ok) normalizeParentHashes(parentList) else emptyList(),
+        ts = if (ok) tsVal else null,
+        expiresAtMs = if (ok) expiresAtMs else null,
+      )
+    }
 
     if (version == 3) {
       if (!HEX64_RE.matches(claimedFp) || !claimedFp.equals(derivedPubFp, ignoreCase = true)) {

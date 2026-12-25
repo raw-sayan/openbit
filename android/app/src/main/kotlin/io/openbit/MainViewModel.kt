@@ -26,10 +26,13 @@ import io.openbit.net.TorState
 import io.openbit.net.TransportBackend
 import io.openbit.net.TransportClient
 import io.openbit.state.ChainEngine
+import io.openbit.state.DagLedger
+import io.openbit.state.DagNode
 import io.openbit.state.DecodedBlock
 import io.openbit.state.FoldedChainState
 import io.openbit.state.GraceKey
 import io.openbit.state.PayloadV2
+import io.openbit.state.PayloadV4
 import io.openbit.state.SettlementEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +52,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -102,6 +106,7 @@ data class GatePromptState(
   val gateSupported: Boolean = true,
   val kdfVersion: Int = 3,
   val kdfSalt: String? = null,
+  val shareableSecret: String? = null,
   val submitting: Boolean = false,
   val error: String? = null,
 )
@@ -208,6 +213,7 @@ class MainViewModel internal constructor(
   private val verifiedPeers = HashSet<String>()
   private val decodedHistory = ArrayList<DecodedBlock>()
   private val seenIds = HashSet<String>()
+  private val failedDecryptEpoch = LinkedHashMap<String, Int>()
   private val localVerifications = LinkedHashMap<String, SettlementEntry>()
   private var lastHeight = 0L
   private var nostrSinceSec = 0L
@@ -219,12 +225,15 @@ class MainViewModel internal constructor(
   private var forgedSigCount = 0
   private var sentSinceRekey = 0
   private var rekeyInFlight = false
+  private val dagLedger = DagLedger()
+  private val requestedDagParents = LinkedHashMap<String, Long>()
+  private val respondedDagRequests = HashSet<String>()
   private var backgroundedAtMs: Long? = null
   private var pollJob: Job? = null
   private var ttlJob: Job? = null
 
   companion object {
-    private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack")
+    private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack", "dag_sync")
     private const val BACKGROUND_AUTO_LOCK_MS = 30_000L
     private const val TOR_BOOTSTRAP_TIMEOUT_MS = 45_000L
   }
@@ -575,25 +584,47 @@ class MainViewModel internal constructor(
 
   fun createNewPrivateRoom(nick: String = "", pin: String = "") {
     if (_uiState.value.connecting) return
-    val secret = CryptoEngine.generateHighEntropyRoomSecret()
-    val label = "rand-${secret.take(8)}"
+    val invite = CryptoEngine.createV4Invite()
+    val label = "rand-${invite.secretHex.take(8)}"
     beginGateEntry(
-      phrase = secret,
+      phrase = invite.secretHex,
       label = label,
       prefilledPin = pin,
       nick = nick,
-      shareableSecret = secret,
+      shareableSecret = invite.inviteUri,
+      kdfSalt = invite.saltHex,
     )
   }
 
   fun joinRoomInput(rawInput: String, pin: String = "", nick: String = "") {
-    val trimmed = rawInput.trim()
-      .replace(Regex("^openbit://", RegexOption.IGNORE_CASE), "")
-      .trim()
-    if (trimmed.isEmpty()) {
+    val rawTrimmed = rawInput.trim()
+    if (rawTrimmed.isEmpty()) {
       createNewPrivateRoom(nick = nick, pin = pin)
       return
     }
+    if (rawTrimmed.lowercase(Locale.US).startsWith("openbit://")) {
+      val invite = CryptoEngine.parseV4Invite(rawTrimmed)
+      if (invite == null) {
+        val msg = "Invalid or corrupted OpenBit v4 invite"
+        _uiState.update {
+          it.copy(
+            dialStatus = msg,
+            notice = if (session != null) NoticeBanner(msg, true) else it.notice,
+          )
+        }
+        return
+      }
+      beginGateEntry(
+        phrase = invite.secretHex,
+        label = "rand-${invite.secretHex.take(8)}",
+        prefilledPin = pin,
+        nick = nick,
+        shareableSecret = invite.inviteUri,
+        kdfSalt = invite.saltHex,
+      )
+      return
+    }
+    val trimmed = rawTrimmed
     val digitsOnly = CryptoEngine.normalizeDialDigits(trimmed)
     if (Regex("^[0-9*#]{4,12}$").matches(trimmed) && digitsOnly.length >= 4) {
       if (digitsOnly == "*#06#" || digitsOnly == "*#21#") {
@@ -656,6 +687,7 @@ class MainViewModel internal constructor(
     prefilledPin: String,
     nick: String,
     shareableSecret: String? = null,
+    kdfSalt: String = "",
   ) {
     if (_uiState.value.connecting) return
     val cleanPrefill = prefilledPin.replace(Regex("^[\\r\\n]+|[\\r\\n]+$"), "")
@@ -709,7 +741,7 @@ class MainViewModel internal constructor(
                   lockedSeconds = 0,
                   gateSupported = false,
                   kdfVersion = 4,
-                  kdfSalt = null,
+                  kdfSalt = kdfSalt.ifEmpty { null },
                 ),
               )
             }
@@ -722,6 +754,7 @@ class MainViewModel internal constructor(
             passcode = cleanPrefill,
             nick = nick,
             shareableSecret = shareableSecret,
+            kdfSalt = kdfSalt,
           )
           return@launch
         }
@@ -733,7 +766,11 @@ class MainViewModel internal constructor(
         val isNew = probe == null || !probe.exists
         val lockedSec = probe?.lockedSeconds ?: 0
         val kdfVersion = probe?.kdfVersion ?: 3
-        val kdfSalt = probe?.kdfSalt
+        val effectiveSalt = if (isNew) {
+          kdfSalt.ifEmpty { null }
+        } else {
+          probe?.kdfSalt ?: kdfSalt.ifEmpty { null }
+        }
 
         if (cleanPrefill.isNotEmpty()) {
           performGateJoin(
@@ -745,7 +782,8 @@ class MainViewModel internal constructor(
             isNewChannel = isNew,
             gateSupported = gateSupported,
             kdfVersion = kdfVersion,
-            kdfSalt = kdfSalt,
+            kdfSalt = effectiveSalt,
+            shareableSecret = shareableSecret,
             fromDialog = false,
           )
         } else {
@@ -762,7 +800,8 @@ class MainViewModel internal constructor(
                 lockedSeconds = lockedSec,
                 gateSupported = gateSupported,
                 kdfVersion = kdfVersion,
-                kdfSalt = kdfSalt,
+                kdfSalt = effectiveSalt,
+                shareableSecret = shareableSecret,
               ),
             )
           }
@@ -788,9 +827,10 @@ class MainViewModel internal constructor(
     passcode: String,
     nick: String,
     shareableSecret: String?,
+    kdfSalt: String = "",
   ) {
     val bundle = withContext(Dispatchers.Default) {
-      CryptoEngine.deriveRoomBundle(phrase, pin = passcode, version = "v4")
+      CryptoEngine.deriveRoomBundle(phrase, pin = passcode, version = "v4", saltHex = kdfSalt)
     }
     val identity = withContext(Dispatchers.Default) {
       CryptoEngine.createIdentity()
@@ -807,15 +847,22 @@ class MainViewModel internal constructor(
 
     session?.transport?.close()
     session?.bundle?.wipe()
+    session?.identity?.wipe()
     graceKey?.wipe()
     priorEpochKeys.values.forEach { it.wipe() }
     priorEpochKeys.clear()
     seenSenderSeq.clear()
+    verifiedPeers.clear()
     localVerifications.clear()
+    dagLedger.wipe()
+    requestedDagParents.clear()
+    respondedDagRequests.clear()
     session = VaultSession(room, bundle, identity, alias, client)
     graceKey = null
     decodedHistory.clear()
     seenIds.clear()
+    failedDecryptEpoch.clear()
+    failedDecryptEpoch.clear()
     lastHeight = 0L
     nostrSinceSec = 0L
     nostrHeightCounter = 0L
@@ -951,7 +998,8 @@ class MainViewModel internal constructor(
             label = prompt.label,
             passcode = cleanPass,
             nick = prompt.nick,
-            shareableSecret = null,
+            shareableSecret = prompt.shareableSecret,
+            kdfSalt = prompt.kdfSalt.orEmpty(),
           )
         } catch (e: Exception) {
           client.close()
@@ -972,6 +1020,7 @@ class MainViewModel internal constructor(
         gateSupported = prompt.gateSupported,
         kdfVersion = prompt.kdfVersion,
         kdfSalt = prompt.kdfSalt,
+        shareableSecret = prompt.shareableSecret,
         fromDialog = true,
       )
     }
@@ -988,12 +1037,13 @@ class MainViewModel internal constructor(
     gateSupported: Boolean,
     kdfVersion: Int = 3,
     kdfSalt: String? = null,
+    shareableSecret: String? = null,
     fromDialog: Boolean,
   ) {
     try {
       val creds = withContext(Dispatchers.Default) {
         if (isNewChannel && gateSupported) {
-          CryptoEngine.computeGateCredentials(phrase, passcode, version = "v4")
+          CryptoEngine.computeGateCredentials(phrase, passcode, version = "v4", kdfSalt = kdfSalt.orEmpty())
         } else if (kdfVersion == 4 && !kdfSalt.isNullOrEmpty()) {
           CryptoEngine.computeGateCredentials(phrase, passcode, version = "v4", kdfSalt = kdfSalt)
         } else {
@@ -1062,15 +1112,21 @@ class MainViewModel internal constructor(
 
       session?.transport?.close()
       session?.bundle?.wipe()
+      session?.identity?.wipe()
       graceKey?.wipe()
       priorEpochKeys.values.forEach { it.wipe() }
       priorEpochKeys.clear()
       seenSenderSeq.clear()
+      verifiedPeers.clear()
       localVerifications.clear()
+      dagLedger.wipe()
+      requestedDagParents.clear()
+      respondedDagRequests.clear()
       session = VaultSession(room, creds.bundle, identity, alias, client)
       graceKey = null
       decodedHistory.clear()
       seenIds.clear()
+      failedDecryptEpoch.clear()
       lastHeight = 0L
       expectedPrevHash = room.genesisHash.ifEmpty { null }
       expectedNextHeight = 1L
@@ -1096,6 +1152,7 @@ class MainViewModel internal constructor(
           dialStatus = null,
           gatePrompt = null,
           roomLabel = label,
+          shareRoomSecret = shareableSecret,
           fingerprint = creds.bundle.fingerprint,
           epoch = creds.bundle.epoch,
           alias = alias,
@@ -1177,6 +1234,7 @@ class MainViewModel internal constructor(
           ttl > 0 && !b.burnedLocally
         }
         if (hasActiveDrop) {
+          dagLedger.purgeExpired(now)
           val folded = ChainEngine.foldBlocks(
             decodedHistory,
             s.identity.pubFp,
@@ -1199,6 +1257,8 @@ class MainViewModel internal constructor(
 
   private suspend fun pullOnce() {
     val active = session ?: return
+    val nowMs = System.currentTimeMillis()
+    dagLedger.purgeExpired(nowMs)
     try {
       if (active.transport.isNostrMesh) {
         val mesh = active.transport.nostrMesh ?: return
@@ -1212,14 +1272,17 @@ class MainViewModel internal constructor(
             nostrTotalRelays = fetchRes.queriedRelays,
           )
         }
-        val pending = fetchRes.blocks.filter { !seenIds.contains(it.innerHash) }
+        val curEpoch = active.bundle.epoch
+        val pending = fetchRes.blocks.filter {
+          !seenIds.contains(it.innerHash) && failedDecryptEpoch[it.innerHash] != curEpoch
+        }
         if (pending.isEmpty()) return
 
         var remaining = pending
         for (pass in 0 until 4) {
           if (remaining.isEmpty()) break
           val curSession = session ?: return
-          val openedRows = ArrayList<Pair<Long, RawBlock>>()
+          val openedEntries = ArrayList<Pair<DagNode, RawBlock>>()
           val stillLocked = ArrayList<NostrWrappedBlock>()
           val currentAad = CryptoEngine.epochAad(curSession.bundle)
 
@@ -1234,16 +1297,32 @@ class MainViewModel internal constructor(
               }
               if (plain != null) {
                 val parsed = try {
-                  json.parseToJsonElement(plain).jsonObject
+                  json.parseToJsonElement(plain) as? JsonObject
                 } catch (_: Exception) {
                   null
                 }
-                val innerTs = parsed?.get("ts")?.jsonPrimitive?.longOrNull ?: (b.createdAtSec * 1000L)
+                val tsPrim = parsed?.get("ts") as? JsonPrimitive
+                val innerTs = tsPrim?.takeIf { !it.isString }?.longOrNull ?: (b.createdAtSec * 1000L)
+                val vPrim = parsed?.get("v") as? JsonPrimitive
+                val vNum = vPrim?.takeIf { !it.isString }?.intOrNull ?: 3
+                val computedId = if (vNum == 4 && parsed != null) {
+                  try {
+                    CryptoEngine.computeBlockIdV4(parsed)
+                  } catch (_: Exception) {
+                    b.innerHash
+                  }
+                } else {
+                  b.innerHash
+                }
+                val parents = (parsed?.get("parentHashes") as? JsonArray)
+                  ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                  .orEmpty()
+                val powStr = (parsed?.get("clientPow") as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val rawRow = RawBlock(
                   id = b.innerHash,
                   height = 0L,
-                  alias = parsed?.get("alias")?.jsonPrimitive?.contentOrNull ?: "anon",
-                  kind = parsed?.get("kind")?.jsonPrimitive?.contentOrNull ?: "msg",
+                  alias = (parsed?.get("alias") as? JsonPrimitive)?.contentOrNull ?: "anon",
+                  kind = (parsed?.get("kind") as? JsonPrimitive)?.contentOrNull ?: "msg",
                   ciphertext = b.ciphertext,
                   iv = b.iv,
                   prevHash = "",
@@ -1253,20 +1332,31 @@ class MainViewModel internal constructor(
                   hashVersion = 1,
                   shredded = false,
                 )
-                openedRows.add(innerTs to rawRow)
+                val dagNode = DagNode(
+                  blockId = computedId,
+                  parentHashes = parents,
+                  ts = innerTs,
+                  clientPow = powStr,
+                )
+                openedEntries.add(dagNode to rawRow)
               } else {
                 stillLocked.add(b)
               }
             }
           }
 
-          if (openedRows.isEmpty()) break
-          val sortedRows = openedRows
-            .sortedWith(compareBy<Pair<Long, RawBlock>> { it.first }.thenBy { it.second.id })
-            .map { (_, r) ->
-              val assigned = nostrAssignedHeights.getOrPut(r.id) { ++nostrHeightCounter }
-              r.copy(height = assigned)
-            }
+          if (openedEntries.isEmpty()) break
+          openedEntries.forEach { failedDecryptEpoch.remove(it.second.id) }
+          val byId = openedEntries.associate { it.first.blockId.lowercase(Locale.US) to it.second }
+          val sortedNodes = DagLedger.sortDagNodes(
+            openedEntries.map { it.first },
+            dagLedger.burnedHashes.keys,
+          )
+          val sortedRows = sortedNodes.ordered.mapNotNull { node ->
+            val r = byId[node.blockId] ?: return@mapNotNull null
+            val assigned = nostrAssignedHeights.getOrPut(r.id) { ++nostrHeightCounter }
+            r.copy(height = assigned)
+          }
 
           val decoded = withContext(Dispatchers.Default) {
             ChainEngine.decodeRawBlocksWithRatchet(
@@ -1275,23 +1365,80 @@ class MainViewModel internal constructor(
               myPubFp = curSession.identity.pubFp,
               myAlias = curSession.alias,
               graceKey = graceKey,
+              nowMs = System.currentTimeMillis(),
               priorEpochKeys = priorEpochKeys,
               seenSenderSeq = seenSenderSeq,
               allowLegacyV2 = _uiState.value.transportSettings.allowLegacyV2,
+              myIdentity = curSession.identity,
+              burnedHashes = dagLedger.burnedHashes,
             )
           }
           if (session == null) return
+          val rawMap = sortedRows.associateBy { it.id }
+          val decodedIds = decoded.blocks.mapTo(HashSet()) { it.id }
+          for (r in sortedRows) {
+            if (r.id !in decodedIds) {
+              // Burned or expired block rejected by anti-/drop-resurrection guard
+              seenIds.add(r.id)
+            }
+          }
+          val selfFpLower = curSession.identity.pubFp.lowercase(Locale.US)
           for (b in decoded.blocks) {
             if (!b.sigValid) forgedSigCount += 1
             seenIds.add(b.id)
             lastHeight = maxOf(lastHeight, b.height)
             decodedHistory.add(b)
+            val rawRow = rawMap[b.id]
+            val dagId = b.blockId
+            if (b.sigValid && !b.replayAttack && dagId != null) {
+              dagLedger.addBlock(
+                DagNode(
+                  blockId = dagId,
+                  parentHashes = b.parentHashes,
+                  ts = ChainEngine.parseIsoMillis(b.createdAt) ?: nowMs,
+                  clientPow = b.clientPow.orEmpty(),
+                  expiresAtMs = b.expiresAtMs,
+                  sigValid = true,
+                  replayAttack = false,
+                ),
+                nowMs = nowMs,
+                ciphertext = rawRow?.ciphertext,
+                iv = rawRow?.iv,
+              )
+              if (
+                b.kind == "dag_sync" &&
+                b.pubFp?.lowercase(Locale.US) != selfFpLower &&
+                respondedDagRequests.add(dagId)
+              ) {
+                val wants = (b.meta?.get("want") as? JsonArray)
+                  ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                  ?.take(4)
+                  .orEmpty()
+                for (wHash in wants) {
+                  val gossipPair = dagLedger.getSealedForGossip(wHash, nowMs)
+                  if (gossipPair != null) {
+                    viewModelScope.launch {
+                      try {
+                        mesh.publishSealedBlock(
+                          gossipPair.first,
+                          gossipPair.second,
+                          curSession.bundle.tagKeyBytes,
+                        )
+                      } catch (_: Exception) {
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
+          reorderHistoryByDag()
           graceKey = decoded.graceKey
           priorEpochKeys.clear()
           priorEpochKeys.putAll(decoded.priorEpochKeys)
           if (decoded.ratcheted) {
             session = curSession.copy(bundle = decoded.bundle)
+            curSession.bundle.wipe()
             sentSinceRekey = 0
           }
           val s = session ?: return
@@ -1313,6 +1460,26 @@ class MainViewModel internal constructor(
           remaining = stillLocked
           if (!decoded.ratcheted) break
         }
+        val activeEpochAfter = session?.bundle?.epoch ?: curEpoch
+        for (b in remaining) {
+          failedDecryptEpoch[b.innerHash] = activeEpochAfter
+        }
+        val missing = dagLedger.getOrderedState().missingParents
+        val nowReq = System.currentTimeMillis()
+        val need = missing.filter { h -> nowReq - (requestedDagParents[h] ?: 0L) > 60_000L }.take(4)
+        if (need.isNotEmpty() && session != null) {
+          need.forEach { requestedDagParents[it] = nowReq }
+          viewModelScope.launch {
+            commitEnvelopeSuspend(
+              kind = "dag_sync",
+              text = "dag backfill request",
+              meta = buildJsonObject {
+                put("want", buildJsonArray { need.forEach { add(JsonPrimitive(it)) } })
+              },
+              ttl = 30,
+            )
+          }
+        }
         return
       }
 
@@ -1323,68 +1490,90 @@ class MainViewModel internal constructor(
         val fresh = ordered.filter { !seenIds.contains(it.id) }
 
         if (fresh.isNotEmpty()) {
+          val curActive = session ?: return
           val decoded = withContext(Dispatchers.Default) {
             ChainEngine.decodeRawBlocksWithRatchet(
               rows = fresh,
-              bundle = active.bundle,
-              myPubFp = active.identity.pubFp,
-              myAlias = active.alias,
+              bundle = curActive.bundle,
+              myPubFp = curActive.identity.pubFp,
+              myAlias = curActive.alias,
               graceKey = graceKey,
+              nowMs = System.currentTimeMillis(),
               priorEpochKeys = priorEpochKeys,
               seenSenderSeq = seenSenderSeq,
               allowLegacyV2 = _uiState.value.transportSettings.allowLegacyV2,
+              myIdentity = curActive.identity,
+              burnedHashes = dagLedger.burnedHashes,
             )
           }
           if (session == null) return
-          val rawById = fresh.associateBy { it.id }
+          val decodedById = decoded.blocks.associateBy { it.id }
           var hitDeferred = false
-          for (b in decoded.blocks) {
-            val defer = decoded.ratcheted && b.sealed && !b.shredded
+          for (r in fresh) {
+            val b = decodedById[r.id]
+            val defer = b != null && decoded.ratcheted && b.sealed && !b.shredded
             if (defer) {
               hitDeferred = true
               break
             }
-            val r = rawById[b.id]
-            if (r != null) {
-              if (r.height != expectedNextHeight && localBrokenAt == null) {
-                localBrokenAt = r.height
-              }
-              if (expectedPrevHash != null && r.prevHash != expectedPrevHash && localBrokenAt == null) {
-                localBrokenAt = r.height
-              }
-              if (r.hashVersion == 2 && !r.shredded && r.ciphertext.isNotEmpty() && r.ciphertext != "__shredded__") {
-                val tsMs = ChainEngine.parseIsoMillis(r.createdAt)
-                if (tsMs == null || tsMs < 0L || !Regex("^[0-9a-fA-F]{64}$").matches(r.hash)) {
-                  if (localBrokenAt == null) localBrokenAt = r.height
-                } else {
-                  val expectedSeed = CryptoEngine.canonicalBlockSeedV2(
-                    prevHash = r.prevHash,
-                    height = r.height,
-                    alias = r.alias,
-                    kind = r.kind,
-                    ciphertext = r.ciphertext,
-                    iv = r.iv,
-                    createdAtMs = tsMs,
-                    nonce = r.nonce,
-                  )
-                  if (CryptoEngine.sha256Hex(expectedSeed) != r.hash.lowercase(Locale.US) && localBrokenAt == null) {
-                    localBrokenAt = r.height
-                  }
+            if (r.height != expectedNextHeight && localBrokenAt == null) {
+              localBrokenAt = r.height
+            }
+            if (expectedPrevHash != null && r.prevHash != expectedPrevHash && localBrokenAt == null) {
+              localBrokenAt = r.height
+            }
+            if (r.hashVersion == 2 && !r.shredded && r.ciphertext.isNotEmpty() && r.ciphertext != "__shredded__") {
+              val tsMs = ChainEngine.parseIsoMillis(r.createdAt)
+              if (tsMs == null || tsMs < 0L || !Regex("^[0-9a-fA-F]{64}$").matches(r.hash)) {
+                if (localBrokenAt == null) localBrokenAt = r.height
+              } else {
+                val expectedSeed = CryptoEngine.canonicalBlockSeedV2(
+                  prevHash = r.prevHash,
+                  height = r.height,
+                  alias = r.alias,
+                  kind = r.kind,
+                  ciphertext = r.ciphertext,
+                  iv = r.iv,
+                  createdAtMs = tsMs,
+                  nonce = r.nonce,
+                )
+                if (CryptoEngine.sha256Hex(expectedSeed) != r.hash.lowercase(Locale.US) && localBrokenAt == null) {
+                  localBrokenAt = r.height
                 }
               }
-              if (r.hash.isNotEmpty()) expectedPrevHash = r.hash
-              expectedNextHeight = r.height + 1L
             }
-            if (!b.sigValid) forgedSigCount += 1
-            seenIds.add(b.id)
-            lastHeight = maxOf(lastHeight, b.height)
-            decodedHistory.add(b)
+            if (r.hash.isNotEmpty()) expectedPrevHash = r.hash
+            expectedNextHeight = r.height + 1L
+            seenIds.add(r.id)
+            lastHeight = maxOf(lastHeight, r.height)
+            if (b != null) {
+              if (!b.sigValid) forgedSigCount += 1
+              decodedHistory.add(b)
+              val dagId = b.blockId
+              if (b.sigValid && !b.replayAttack && dagId != null) {
+                dagLedger.addBlock(
+                  DagNode(
+                    blockId = dagId,
+                    parentHashes = b.parentHashes,
+                    ts = ChainEngine.parseIsoMillis(b.createdAt) ?: nowMs,
+                    clientPow = b.clientPow.orEmpty(),
+                    expiresAtMs = b.expiresAtMs,
+                    sigValid = true,
+                    replayAttack = false,
+                  ),
+                  nowMs = nowMs,
+                  ciphertext = r.ciphertext,
+                  iv = r.iv,
+                )
+              }
+            }
           }
           graceKey = decoded.graceKey
           priorEpochKeys.clear()
           priorEpochKeys.putAll(decoded.priorEpochKeys)
           if (decoded.ratcheted) {
-            session = active.copy(bundle = decoded.bundle)
+            session = curActive.copy(bundle = decoded.bundle)
+            curActive.bundle.wipe()
             sentSinceRekey = 0
           }
           val s = session ?: return
@@ -1616,6 +1805,44 @@ class MainViewModel internal constructor(
           }
         }
       }
+      "/invite" -> {
+        val inv = _uiState.value.shareRoomSecret
+        if (!inv.isNullOrEmpty()) {
+          _uiState.update { it.copy(notice = NoticeBanner("Invite: $inv")) }
+        } else {
+          _uiState.update { it.copy(notice = NoticeBanner("Room #${_uiState.value.roomLabel} · fp ${active.bundle.fingerprint.take(12)}…")) }
+        }
+      }
+      "/revoke" -> {
+        val selfFp = active.identity.pubFp.lowercase(Locale.US)
+        val otherPeers = _uiState.value.folded.peers.values
+          .filter { it.pubFp.lowercase(Locale.US) != selfFp }
+          .sortedBy { it.pubFp }
+        val selector = rest.trim()
+        if (selector.isEmpty()) {
+          _uiState.update { it.copy(notice = NoticeBanner("usage: /revoke <#N|@alias|pubFp>", true)) }
+          return
+        }
+        val matched = when {
+          Regex("^#?\\d+$").matches(selector) -> {
+            val idx = selector.removePrefix("#").toIntOrNull()?.minus(1) ?: -1
+            if (idx in otherPeers.indices) otherPeers[idx] else null
+          }
+          Regex("^[0-9a-fA-F]{64}$").matches(selector) -> {
+            otherPeers.firstOrNull { it.pubFp.equals(selector, ignoreCase = true) }
+          }
+          else -> {
+            val name = selector.removePrefix("@").lowercase(Locale.US)
+            val ms = otherPeers.filter { it.alias.lowercase(Locale.US) == name }
+            if (ms.size == 1) ms[0] else null
+          }
+        }
+        if (matched == null) {
+          _uiState.update { it.copy(notice = NoticeBanner("Peer not found — run /verifypeer to list", true)) }
+          return
+        }
+        revokePeerAndRekey(matched.pubFp, matched.alias)
+      }
       "/rekey" -> {
         val arg = rest.trim().lowercase(Locale.US)
         if (arg.startsWith("auto")) {
@@ -1628,102 +1855,172 @@ class MainViewModel internal constructor(
           } else {
             val n = sub.toIntOrNull()
             if (n == null || n !in 1..1000) {
-              _uiState.update { it.copy(notice = NoticeBanner("usage: /rekey [auto <1..1000|off>]", true)) }
+              _uiState.update { it.copy(notice = NoticeBanner("usage: /rekey [pcs|psk|auto <1..1000|off>]", true)) }
             } else {
               _uiState.update { it.copy(autoRekeyEvery = n, notice = NoticeBanner("Auto-rekey → every $n messages")) }
             }
           }
+        } else if (arg == "psk") {
+          triggerRekey("manual", forceMode = "psk")
         } else {
-          triggerRekey()
+          triggerRekey("manual", forceMode = "pcs")
         }
       }
       "/help" -> {
         _uiState.update {
-          it.copy(notice = NoticeBanner("Commands: /pay /split /wallet /verifytx /ttl /drop /rekey /tor /verify /lock /nuke"))
+          it.copy(notice = NoticeBanner("Commands: /pay /split /wallet /verifytx /ttl /drop /rekey /revoke /invite /tor /verify /lock /nuke"))
         }
       }
     }
   }
 
-  fun sendEnvelope(kind: String, text: String, meta: JsonObject? = null, ttl: Int? = null) {
-    val active = session ?: return
-    if (_uiState.value.sending) return
-    _uiState.update { it.copy(sending = true) }
+  fun revokePeerAndRekey(pubFp: String, aliasName: String = "peer") {
+    val norm = pubFp.trim().lowercase(Locale.US)
+    if (!Regex("^[0-9a-f]{64}$").matches(norm)) return
+    verifiedPeers.remove(norm)
+    val s = session
+    if (s != null) {
+      val folded = ChainEngine.foldBlocks(
+        decodedHistory,
+        s.identity.pubFp,
+        s.alias,
+        localVerifications = localVerifications,
+        showInvalid = _uiState.value.transportSettings.showInvalid,
+        verifiedPeers = verifiedPeers,
+      )
+      _uiState.update {
+        it.copy(
+          folded = folded,
+          notice = NoticeBanner("⚠ Revoked @$aliasName — rotating epoch key via PCS…"),
+        )
+      }
+    }
+    triggerRekey("revoke", forceMode = "pcs")
+  }
 
+  private fun reorderHistoryByDag() {
+    val orderedIds = dagLedger.getOrderedState().ordered.map { it.blockId }
+    if (orderedIds.isEmpty() || decodedHistory.size <= 1) return
+    val rank = HashMap<String, Int>(orderedIds.size)
+    orderedIds.forEachIndexed { idx, id -> rank[id] = idx }
+    decodedHistory.sortWith(
+      compareBy<DecodedBlock>(
+        { b -> if (b.blockId != null && rank.containsKey(b.blockId)) 0 else 1 },
+        { b -> b.blockId?.let { rank[it] } ?: 0 },
+        { it.height },
+      ),
+    )
+  }
+
+  private suspend fun commitEnvelopeSuspend(
+    kind: String,
+    text: String,
+    meta: JsonObject? = null,
+    ttl: Int? = null,
+  ): Boolean {
+    val active = session ?: return false
     val defaultTtl = _uiState.value.defaultTtlSeconds
     val effectiveTtl = ttl ?: if (kind !in PERSISTENT_KINDS) defaultTtl else null
 
+    return try {
+      val sealed = withContext(Dispatchers.Default) {
+        val clientSeq = CryptoEngine.randomHex(12)
+        val ts = System.currentTimeMillis()
+        val expiresAtMs = if (effectiveTtl != null && effectiveTtl > 0) ts + effectiveTtl.toLong() * 1000L else null
+        val parentHashes = dagLedger.getParentHashes(4)
+        val canonical = CryptoEngine.canonicalEnvelopeV4(
+          version = 4,
+          kind = kind,
+          alias = active.alias,
+          pubFp = active.identity.pubFp,
+          clientSeq = clientSeq,
+          t = text,
+          meta = meta,
+          ttl = effectiveTtl,
+          expiresAtMs = expiresAtMs,
+          epoch = active.bundle.epoch,
+          parentHashes = parentHashes,
+          ts = ts,
+          encPub = active.identity.encPub,
+          roomFp = active.bundle.fingerprint,
+        )
+        val sig = CryptoEngine.signEnvelope(active.identity.privateKey, canonical)
+        val pow = CryptoEngine.mineClientCommitment(clientSeq, 2)
+        val env = PayloadV4(
+          v = 4,
+          kind = kind,
+          t = text,
+          alias = active.alias,
+          pub = active.identity.pub,
+          pubFp = active.identity.pubFp,
+          encPub = active.identity.encPub,
+          sig = sig,
+          clientSeq = clientSeq,
+          clientNonce = pow.nonce,
+          clientPow = pow.hash,
+          ts = ts,
+          parentHashes = parentHashes,
+          ttl = effectiveTtl,
+          expiresAtMs = expiresAtMs,
+          epoch = active.bundle.epoch,
+          meta = meta,
+        )
+        val envObj = json.parseToJsonElement(json.encodeToString(env)).jsonObject
+        val blockId = CryptoEngine.computeBlockIdV4(envObj)
+        val fullObj = JsonObject(envObj + ("blockId" to JsonPrimitive(blockId)))
+        val envJson = json.encodeToString(JsonObject.serializer(), fullObj)
+        CryptoEngine.sealRaw(
+          keyBytes = active.bundle.aesKeyBytes,
+          jsonString = envJson,
+          aad = CryptoEngine.epochAad(active.bundle),
+        )
+      }
+
+      if (active.transport.isNostrMesh) {
+        active.transport.nostrMesh!!.publishSealedBlock(
+          ciphertext = sealed.ciphertext,
+          iv = sealed.iv,
+          tagKeyBytes = active.bundle.tagKeyBytes,
+        )
+      } else {
+        active.transport.commitBlock(
+          codeHash = active.bundle.fingerprint,
+          blindedAlias = CryptoEngine.ephemeralBlockAlias(),
+          ciphertext = sealed.ciphertext,
+          iv = sealed.iv,
+          ttlSeconds = effectiveTtl,
+        )
+      }
+      pullOnce()
+      true
+    } catch (e: Exception) {
+      if (kind != "dag_sync") {
+        _uiState.update { it.copy(notice = NoticeBanner("Rejected: ${e.message ?: "error"}", true)) }
+      }
+      false
+    }
+  }
+
+  fun sendEnvelope(kind: String, text: String, meta: JsonObject? = null, ttl: Int? = null) {
+    if (session == null || _uiState.value.sending) return
+    _uiState.update { it.copy(sending = true) }
+
     viewModelScope.launch {
       try {
-        val sealed = withContext(Dispatchers.Default) {
-          val clientSeq = CryptoEngine.randomHex(12)
-          val canonical = CryptoEngine.canonicalEnvelopeV3(
-            version = 3,
-            kind = kind,
-            alias = active.alias,
-            pubFp = active.identity.pubFp,
-            clientSeq = clientSeq,
-            t = text,
-            meta = meta,
-            ttl = effectiveTtl,
-            epoch = active.bundle.epoch,
-            roomFp = active.bundle.fingerprint,
-          )
-          val sig = CryptoEngine.signEnvelope(active.identity.privateKey, canonical)
-          val pow = CryptoEngine.mineClientCommitment(clientSeq, 2)
-          val env = PayloadV2(
-            v = 3,
-            kind = kind,
-            t = text,
-            alias = active.alias,
-            pub = active.identity.pub,
-            pubFp = active.identity.pubFp,
-            sig = sig,
-            clientSeq = clientSeq,
-            clientNonce = pow.nonce,
-            clientPow = pow.hash,
-            ttl = effectiveTtl,
-            epoch = if (active.bundle.epoch > 0) active.bundle.epoch else null,
-            ts = System.currentTimeMillis(),
-            meta = meta,
-          )
-          val envJson = json.encodeToString(env)
-          CryptoEngine.sealRaw(
-            keyBytes = active.bundle.aesKeyBytes,
-            jsonString = envJson,
-            aad = CryptoEngine.epochAad(active.bundle),
-          )
-        }
-
-        if (active.transport.isNostrMesh) {
-          active.transport.nostrMesh!!.publishSealedBlock(
-            ciphertext = sealed.ciphertext,
-            iv = sealed.iv,
-            tagKeyBytes = active.bundle.tagKeyBytes,
-          )
-        } else {
-          active.transport.commitBlock(
-            codeHash = active.bundle.fingerprint,
-            blindedAlias = CryptoEngine.ephemeralBlockAlias(),
-            ciphertext = sealed.ciphertext,
-            iv = sealed.iv,
-            ttlSeconds = effectiveTtl,
-          )
-        }
-        pullOnce()
+        val ok = commitEnvelopeSuspend(kind, text, meta, ttl)
         _uiState.update { it.copy(sending = false) }
-        if (kind == "rekey") {
-          sentSinceRekey = 0
-        } else {
-          sentSinceRekey += 1
-          val rekeyThreshold = _uiState.value.autoRekeyEvery
-          if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
-            sentSinceRekey = 0
-            triggerRekey("auto")
+        if (ok) {
+          if (kind == "rekey" || kind == "dag_sync") {
+            if (kind == "rekey") sentSinceRekey = 0
+          } else {
+            sentSinceRekey += 1
+            val rekeyThreshold = _uiState.value.autoRekeyEvery
+            if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
+              sentSinceRekey = 0
+              triggerRekey("auto")
+            }
           }
         }
-      } catch (e: Exception) {
-        _uiState.update { it.copy(notice = NoticeBanner("Rejected: ${e.message ?: "error"}", true)) }
       } finally {
         _uiState.update { it.copy(sending = false) }
       }
@@ -1747,7 +2044,7 @@ class MainViewModel internal constructor(
     }
   }
 
-  fun triggerRekey(reason: String = "manual") {
+  fun triggerRekey(reason: String = "manual", forceMode: String = "auto") {
     if (session == null || rekeyInFlight) return
     rekeyInFlight = true
     viewModelScope.launch {
@@ -1755,16 +2052,93 @@ class MainViewModel internal constructor(
         pullOnce()
         val active = session ?: return@launch
         val nextEpoch = active.bundle.epoch + 1
-        val seed = CryptoEngine.randomHex(16)
-        sendEnvelope(
-          kind = "rekey",
-          text = "epoch key rotation (legacy PSK) → e$nextEpoch",
-          meta = buildJsonObject {
-            put("nextEpoch", JsonPrimitive(nextEpoch))
-            put("seed", JsonPrimitive(seed))
-            put("reason", JsonPrimitive(reason))
-          },
-        )
+        val selfFp = active.identity.pubFp.lowercase(Locale.US)
+        val otherVerified = verifiedPeers.filter { it != selfFp }
+        val usePcs = forceMode == "pcs" ||
+          (forceMode == "auto" && (reason == "manual" || reason == "revoke" || otherVerified.isNotEmpty()))
+
+        if (!usePcs) {
+          val seed = CryptoEngine.randomHex(16)
+          commitEnvelopeSuspend(
+            kind = "rekey",
+            text = "epoch key rotation (legacy PSK) → e$nextEpoch",
+            meta = buildJsonObject {
+              put("nextEpoch", JsonPrimitive(nextEpoch))
+              put("seed", JsonPrimitive(seed))
+              put("reason", JsonPrimitive(reason))
+            },
+          )
+          return@launch
+        }
+
+        val seedBytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        try {
+          val encPubs = _uiState.value.folded.encPubs
+          val wrapTargets = LinkedHashSet<String>().apply {
+            add(selfFp)
+            addAll(otherVerified)
+          }
+          val wrapsObj = withContext(Dispatchers.Default) {
+            buildJsonObject {
+              for (fp in wrapTargets) {
+                val encPub = if (fp == selfFp) active.identity.encPub else encPubs[fp]
+                if (encPub.isNullOrEmpty()) continue
+                val wrap = CryptoEngine.eciesWrapSeed(
+                  seedBytes = seedBytes,
+                  recipientEncPubB64 = encPub,
+                  senderPubFp = selfFp,
+                  recipientPubFp = fp,
+                  nextEpoch = nextEpoch,
+                  roomFp = active.bundle.fingerprint,
+                )
+                put(
+                  fp,
+                  buildJsonObject {
+                    put("epk", JsonPrimitive(wrap.epk))
+                    put("iv", JsonPrimitive(wrap.iv))
+                    put("ct", JsonPrimitive(wrap.ct))
+                  },
+                )
+              }
+            }
+          }
+          val sentOk = commitEnvelopeSuspend(
+            kind = "rekey",
+            text = "epoch key rotation (PCS) → e$nextEpoch",
+            meta = buildJsonObject {
+              put("mode", JsonPrimitive("pcs"))
+              put("nextEpoch", JsonPrimitive(nextEpoch))
+              put("wraps", wrapsObj)
+              put("reason", JsonPrimitive(reason))
+            },
+          )
+          val cur = session
+          if (sentOk && cur != null && cur.bundle.epoch == nextEpoch - 1) {
+            val prevGrace = GraceKey(
+              aesKeyBytes = cur.bundle.aesKeyBytes.copyOf(),
+              aad = CryptoEngine.epochAad(cur.bundle),
+              epoch = cur.bundle.epoch,
+            )
+            graceKey = prevGrace
+            priorEpochKeys[cur.bundle.epoch] = prevGrace
+            while (priorEpochKeys.size > 3) {
+              val oldestKey = priorEpochKeys.keys.firstOrNull() ?: break
+              priorEpochKeys.remove(oldestKey)?.wipe()
+            }
+            val nextBundle = CryptoEngine.ratchetBundlePcs(cur.bundle, nextEpoch, seedBytes)
+            session = cur.copy(bundle = nextBundle)
+            cur.bundle.wipe()
+            sentSinceRekey = 0
+            _uiState.update {
+              it.copy(
+                epoch = nextBundle.epoch,
+                notice = NoticeBanner("↻ Epoch key rotated (e${nextBundle.epoch}, PCS · ${wrapsObj.size} peer(s))"),
+              )
+            }
+          }
+        } finally {
+          java.util.Arrays.fill(seedBytes, 0)
+        }
       } finally {
         rekeyInFlight = false
       }
@@ -1776,12 +2150,19 @@ class MainViewModel internal constructor(
     viewModelScope.launch {
       try {
         pullOnce()
+        val dagState = dagLedger.getOrderedState()
+        val tipCount = dagState.tips.size
+        val missingSuffix = if (dagState.missingParents.isNotEmpty()) {
+          " · ${dagState.missingParents.size} missing parent(s)"
+        } else {
+          ""
+        }
         if (active.transport.isNostrMesh) {
           val relayCount = active.transport.nostrMesh?.relays?.size ?: 0
           val banner = if (forgedSigCount > 0) {
             NoticeBanner("⚠ $forgedSigCount block(s) failed ECDSA verification", true)
           } else {
-            NoticeBanner("✓ Mesh intact · ${decodedHistory.size} block(s) AES-GCM + ECDSA verified ($relayCount relays)")
+            NoticeBanner("✓ Mesh intact · ${decodedHistory.size} block(s) · $tipCount DAG tip(s)$missingSuffix ($relayCount relays)")
           }
           _uiState.update { it.copy(notice = banner) }
           return@launch
@@ -1790,7 +2171,7 @@ class MainViewModel internal constructor(
         val banner = when {
           localBrokenAt != null -> NoticeBanner("⚠ Local prev_hash mismatch at block #$localBrokenAt", true)
           forgedSigCount > 0 -> NoticeBanner("⚠ $forgedSigCount block(s) failed ECDSA verification", true)
-          res.valid -> NoticeBanner("✓ Chain intact · ${res.blocks} block(s) server + local ECDSA verified")
+          res.valid -> NoticeBanner("✓ Chain intact · ${res.blocks} block(s) · $tipCount DAG tip(s)$missingSuffix verified")
           else -> NoticeBanner("⚠ Broken chain at block #${res.brokenAt}", true)
         }
         _uiState.update { it.copy(notice = banner) }
@@ -2084,6 +2465,7 @@ class MainViewModel internal constructor(
     ttlJob?.cancel()
     session?.transport?.close()
     session?.bundle?.wipe()
+    session?.identity?.wipe()
     graceKey?.wipe()
     graceKey = null
     priorEpochKeys.values.forEach { it.wipe() }
@@ -2091,10 +2473,15 @@ class MainViewModel internal constructor(
     seenSenderSeq.clear()
     verifiedPeers.clear()
     localVerifications.clear()
+    dagLedger.wipe()
+    requestedDagParents.clear()
+    respondedDagRequests.clear()
     session = null
+    nwcConfig?.wipe()
     nwcConfig = null
     decodedHistory.clear()
     seenIds.clear()
+    failedDecryptEpoch.clear()
     lastHeight = 0L
     nostrSinceSec = 0L
     nostrHeightCounter = 0L

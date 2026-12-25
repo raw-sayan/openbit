@@ -603,6 +603,7 @@ export function createTerminalLedgerState() {
   return {
     aliasOwner: new Map(),
     peers: new Map(),
+    encPubs: new Map(),
     verifiedPeers: new Set(),
     wallets: new Map(),
     payBlocks: new Map(),
@@ -650,6 +651,17 @@ export function verifyPeerFingerprint(state, pubFp) {
     pubFp: norm,
     safetyNumber: computePeerSafetyNumber(norm),
   };
+}
+
+export function revokePeerFingerprint(state, pubFp) {
+  const norm = String(pubFp ?? "")
+    .trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(norm)) {
+    return { ok: false, error: "Invalid 256-bit peer fingerprint (expected 64 hex chars)" };
+  }
+  const existed = state?.verifiedPeers?.delete(norm) ?? false;
+  return { ok: true, pubFp: norm, existed };
 }
 
 export function getBlockTargetKeyStatus(state, block, myPubFp = "") {
@@ -913,11 +925,16 @@ export function applyBlockToLedgerState(state, block) {
     };
   }
   if (block.height > 0 && block.pubFp && !block.shredded) {
+    const normFp = block.pubFp.toLowerCase();
     state.peers.set(block.pubFp, {
       alias: block.alias,
       pubFp: block.pubFp,
       at: block.createdAt,
     });
+    if (typeof block.encPub === "string" && block.encPub.length > 0) {
+      if (!state.encPubs) state.encPubs = new Map();
+      state.encPubs.set(normFp, block.encPub);
+    }
     const aliasKey = block.alias.toLowerCase();
     const prevOwner = state.aliasOwner.get(aliasKey);
     if (!prevOwner) {

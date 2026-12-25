@@ -20,12 +20,15 @@ import QRCode from "qrcode";
 import { createBlindRelay } from "../relay/server.mjs";
 import {
   MAX_TTL_SEC,
-  canonicalEnvelopeV3,
+  canonicalEnvelopeV4,
+  computeBlockIdV4,
   computeGateCredentials,
   computeGateId,
   createIdentity,
   decryptLocalSecret,
   deriveRoomBundle,
+  eciesUnwrapSeed,
+  eciesWrapSeed,
   encryptLocalSecret,
   ephemeralBlockAlias,
   epochAad,
@@ -36,6 +39,7 @@ import {
   minePow,
   open,
   ratchetBundle,
+  ratchetBundlePcs,
   resolveTarget,
   sanitizeTerminalText,
   seal,
@@ -44,7 +48,10 @@ import {
   validateRoomPasscode,
   verifyBlockHashV2,
   verifyPayloadEnvelope,
+  wipeBundle,
+  wipeIdentity,
 } from "./crypto.mjs";
+import { createDagLedger, sortDagNodes } from "./dag.mjs";
 import {
   clearNwcVault,
   getNwcBalance,
@@ -55,6 +62,7 @@ import {
   payNwcInvoice,
   saveNwcVault,
   validateWalletPassphrase,
+  wipeNwcConfig,
 } from "./nwc.mjs";
 import { loadNostrRelayPool } from "./nostr-transport.mjs";
 import {
@@ -94,6 +102,7 @@ import {
   recordLocalSettlementVerification,
   resolvePeerByAlias,
   resolveTargetAddressForBlock,
+  revokePeerFingerprint,
   satsToBtc,
   shortBtcAddress,
   validateBtcAddress,
@@ -116,6 +125,7 @@ const PERSISTENT_KINDS = new Set([
   "vote",
   "rsvp",
   "ack",
+  "dag_sync",
 ]);
 
 function wipeTerminalScreenAndScrollback() {
@@ -328,6 +338,11 @@ async function askSecret(promptText) {
       }
       process.stdin.pause();
     };
+    const finishChars = () => {
+      const val = chars.join("");
+      chars.fill("");
+      return val;
+    };
 
     let escState = 0;
     const onData = (buf) => {
@@ -348,10 +363,11 @@ async function askSecret(promptText) {
         if (ch === "\r" || ch === "\n") {
           cleanup();
           process.stdout.write("\n");
-          resolve(chars.join(""));
+          resolve(finishChars());
           return;
         }
         if (ch === "\u0003") {
+          chars.fill("");
           cleanup();
           process.stdout.write("\n");
           process.exit(130);
@@ -359,7 +375,7 @@ async function askSecret(promptText) {
         if (ch === "\u0004") {
           cleanup();
           process.stdout.write("\n");
-          resolve(chars.length > 0 ? chars.join("") : null);
+          resolve(chars.length > 0 ? finishChars() : null);
           return;
         }
         if (ch === "\u007f" || ch === "\b") {
@@ -389,8 +405,9 @@ async function seedDecoyRoom(transport, decoyBundle) {
   ];
   for (const text of samples) {
     const clientSeq = toHex(webcrypto.getRandomValues(new Uint8Array(12)));
-    const canonical = canonicalEnvelopeV3({
-      version: 3,
+    const ts = Date.now();
+    const canonical = canonicalEnvelopeV4({
+      version: 4,
       kind: "msg",
       alias: decoyAlias,
       pubFp: decoyId.pubFp,
@@ -398,7 +415,11 @@ async function seedDecoyRoom(transport, decoyBundle) {
       t: text,
       meta: null,
       ttl: null,
+      expiresAtMs: null,
       epoch: decoyBundle.epoch,
+      parentHashes: [],
+      ts,
+      encPub: decoyId.encPub,
       roomFp: decoyBundle.fingerprint,
     });
     const [sig, pow] = await Promise.all([
@@ -406,16 +427,23 @@ async function seedDecoyRoom(transport, decoyBundle) {
       minePow(clientSeq),
     ]);
     const env = {
-      v: 3,
+      v: 4,
       kind: "msg",
       t: text,
       alias: decoyAlias,
       pub: decoyId.pub,
       pubFp: decoyId.pubFp,
+      encPub: decoyId.encPub,
       sig,
       clientSeq,
       clientNonce: pow.nonce,
       clientPow: pow.hash,
+      ts,
+      parentHashes: [],
+      ttl: null,
+      expiresAtMs: null,
+      epoch: decoyBundle.epoch,
+      meta: null,
     };
     const sealed = await seal(decoyBundle.aesKey, env, epochAad(decoyBundle));
     await transport.rpc("commit_block", {
@@ -483,6 +511,8 @@ async function startTerminalChat(
   {
     pin = "",
     decoyPin = "",
+    kdfSalt = "",
+    inviteUri = "",
     duress = false,
     durableId = false,
     minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
@@ -725,7 +755,7 @@ async function startTerminalChat(
     }
     const spin = startSpinner(`Connecting to Nostr mesh (${transport.mesh.relays.length} relays)…`);
     const [derivedBundle, idKeys] = await Promise.all([
-      deriveRoomBundle(phrase, { pin: activePin, version: "v4" }),
+      deriveRoomBundle(phrase, { pin: activePin, version: "v4", saltHex: kdfSalt }),
       durableId ? loadOrCreateDurableIdentity() : createIdentity(),
     ]);
     spin.stop();
@@ -888,7 +918,10 @@ async function startTerminalChat(
           }
 
           const spin = startSpinner(`Creating room #${localRoomLabel}…`);
-          const creds = await computeGateCredentials(phrase, activePin, { version: "v4" });
+          const creds = await computeGateCredentials(phrase, activePin, {
+            version: "v4",
+            kdfSalt,
+          });
           const decoyCreds = activeDecoyPin
             ? await computeGateCredentials(phrase, activeDecoyPin, {
                 version: "v4",
@@ -1040,13 +1073,20 @@ async function startTerminalChat(
   let pullPromise = null;
   let pullQueued = false;
   const seenIds = new Set();
+  const failedDecryptEpoch = new Map();
   const seenSenderSeq = new Set();
+  const dagLedger = createDagLedger();
+  const requestedDagParents = new Map();
+  const respondedDagRequests = new Set();
   const ledgerState = createTerminalLedgerState();
   ledgerState.peers.set(identity.pubFp, {
     alias,
     pubFp: identity.pubFp,
     at: new Date().toISOString(),
   });
+  if (identity.encPub) {
+    ledgerState.encPubs.set(identity.pubFp.toLowerCase(), identity.encPub);
+  }
   ledgerState.verifiedPeers.add(identity.pubFp.toLowerCase());
   if (identity.durable) {
     for (const savedFp of loadDurableVerifiedPeers()) {
@@ -1158,7 +1198,11 @@ async function startTerminalChat(
     });
   }
 
-  async function processDecodedRow(row, payload, { openedWithPriorEpoch = false } = {}) {
+  async function processDecodedRow(
+    row,
+    payload,
+    { openedWithPriorEpoch = false, sealedBox = null } = {},
+  ) {
     const rowHeight = Number(row.height);
     const time = new Date(row.created_at).toLocaleTimeString([], {
       hour: "2-digit",
@@ -1188,12 +1232,40 @@ async function startTerminalChat(
     const sigValid = sigCheck.valid === true;
     if (!sigValid) forgedSigCount += 1;
     const authoritativePubFp = sigCheck.derivedPubFp ?? null;
+    const blockId =
+      sigCheck.blockId ??
+      (/^[0-9a-f]{64}$/i.test(String(row.id ?? "")) ? row.id.toLowerCase() : null);
     const sender = sanitizeTerminalText(payload.alias ?? row.alias ?? "anon", { maxLen: 32 });
     const kind = sanitizeTerminalText(payload.kind ?? row.kind ?? "msg", { maxLen: 16 });
     const cleanText = sanitizeTerminalText(payload.t ?? "", {
       maxLen: 4000,
       allowNewlines: kind === "code",
     });
+
+    const ttlSec =
+      typeof payload.ttl === "number" && payload.ttl > 0
+        ? payload.ttl
+        : typeof payload.meta?.ttl === "number" && payload.meta.ttl > 0
+          ? payload.meta.ttl
+          : 0;
+    const rowTsMs =
+      typeof payload.ts === "number" && Number.isSafeInteger(payload.ts)
+        ? payload.ts
+        : Date.parse(row.created_at);
+    const expiresAtMs =
+      typeof payload.expiresAtMs === "number" && Number.isSafeInteger(payload.expiresAtMs)
+        ? payload.expiresAtMs
+        : ttlSec > 0 && Number.isFinite(rowTsMs)
+          ? rowTsMs + ttlSec * 1000
+          : null;
+
+    if (blockId && dagLedger.isBurnedOrExpired(blockId, expiresAtMs, Date.now())) {
+      seenIds.add(row.id);
+      lastHeight = Math.max(lastHeight, rowHeight);
+      payload.t = "";
+      payload.meta = null;
+      return { hiddenInvalid: 0, epochAdvanced: false, burnedRejected: true };
+    }
 
     let replayAttack = false;
     if (
@@ -1213,6 +1285,26 @@ async function startTerminalChat(
     seenIds.add(row.id);
     lastHeight = Math.max(lastHeight, rowHeight);
 
+    if (sigValid && !replayAttack && blockId) {
+      dagLedger.addBlock(
+        {
+          blockId,
+          parentHashes: Array.isArray(payload.parentHashes) ? payload.parentHashes : [],
+          ts: Number.isFinite(rowTsMs) ? rowTsMs : Date.now(),
+          clientPow: payload.clientPow ?? "",
+          expiresAtMs,
+          sigValid: true,
+          replayAttack: false,
+        },
+        {
+          nowMs: Date.now(),
+          sealed:
+            sealedBox ??
+            (row.ciphertext && row.iv ? { ciphertext: row.ciphertext, iv: row.iv } : null),
+        },
+      );
+    }
+
     const currentAad = epochAad(bundle);
     if (
       !openedWithPriorEpoch &&
@@ -1221,31 +1313,124 @@ async function startTerminalChat(
       sigValid &&
       (payload.epoch ?? 0) === bundle.epoch &&
       typeof payload.meta?.nextEpoch === "number" &&
-      typeof payload.meta?.seed === "string" &&
-      payload.meta.seed.length >= 8 &&
-      payload.meta.seed.length <= 128 &&
       Number.isInteger(payload.meta.nextEpoch) &&
       payload.meta.nextEpoch > bundle.epoch &&
       payload.meta.nextEpoch <= bundle.epoch + 16
     ) {
-      priorEpochKeys.set(bundle.epoch, { aesKey: bundle.aesKey, aad: currentAad });
-      if (priorEpochKeys.size > 3) {
-        const oldestEpoch = priorEpochKeys.keys().next().value;
-        if (oldestEpoch !== undefined) priorEpochKeys.delete(oldestEpoch);
+      const nextEpoch = payload.meta.nextEpoch;
+      if (
+        payload.meta?.mode === "pcs" &&
+        payload.meta?.wraps &&
+        typeof payload.meta.wraps === "object"
+      ) {
+        const myWrap = payload.meta.wraps[identity.pubFp.toLowerCase()];
+        if (!myWrap) {
+          logLine(
+            `${C.dim}[${time}]${C.reset} ${C.alert}⚠ Excluded from PCS epoch e${nextEpoch} — this device key is not in verified wraps.${C.reset}`,
+          );
+          return { hiddenInvalid: 0, epochAdvanced: false };
+        }
+        const seedBytes = await eciesUnwrapSeed(myWrap, identity.encPriv, {
+          senderPubFp: authoritativePubFp,
+          recipientPubFp: identity.pubFp,
+          nextEpoch,
+          roomFp: bundle.fingerprint,
+        });
+        if (!seedBytes) {
+          logLine(
+            `${C.dim}[${time}]${C.reset} ${C.alert}⚠ Failed to unwrap PCS epoch e${nextEpoch} key.${C.reset}`,
+          );
+          return { hiddenInvalid: 0, epochAdvanced: false };
+        }
+        try {
+          priorEpochKeys.set(bundle.epoch, {
+            aesKey: bundle.aesKey,
+            aesKeyBytes: bundle.aesKeyBytes ? new Uint8Array(bundle.aesKeyBytes) : null,
+            aad: currentAad,
+          });
+          if (priorEpochKeys.size > 3) {
+            const oldestEpoch = priorEpochKeys.keys().next().value;
+            if (oldestEpoch !== undefined) {
+              priorEpochKeys.get(oldestEpoch)?.aesKeyBytes?.fill(0);
+              priorEpochKeys.delete(oldestEpoch);
+            }
+          }
+          const prevBundle = bundle;
+          bundle = await ratchetBundlePcs(bundle, nextEpoch, seedBytes);
+          wipeBundle(prevBundle);
+          sentSinceRekey = 0;
+          const peerCount = Object.keys(payload.meta.wraps).length;
+          logLine(
+            `${C.dim}[${time}]${C.reset} ${C.green}↻ Epoch key rotated (e${bundle.epoch}, PCS · ${peerCount} peer(s))${C.reset}`,
+          );
+          return { hiddenInvalid: 0, epochAdvanced: true };
+        } finally {
+          seedBytes.fill(0);
+        }
       }
-      bundle = await ratchetBundle(bundle, payload.meta.nextEpoch, payload.meta.seed);
-      sentSinceRekey = 0;
-      logLine(
-        `${C.dim}[${time}]${C.reset} ${C.green}↻ Epoch key rotated (e${bundle.epoch}, legacy PSK)${C.reset}`,
-      );
-      return { hiddenInvalid: 0, epochAdvanced: true };
+
+      if (
+        typeof payload.meta?.seed === "string" &&
+        payload.meta.seed.length >= 8 &&
+        payload.meta.seed.length <= 128
+      ) {
+        priorEpochKeys.set(bundle.epoch, {
+          aesKey: bundle.aesKey,
+          aesKeyBytes: bundle.aesKeyBytes ? new Uint8Array(bundle.aesKeyBytes) : null,
+          aad: currentAad,
+        });
+        if (priorEpochKeys.size > 3) {
+          const oldestEpoch = priorEpochKeys.keys().next().value;
+          if (oldestEpoch !== undefined) {
+            priorEpochKeys.get(oldestEpoch)?.aesKeyBytes?.fill(0);
+            priorEpochKeys.delete(oldestEpoch);
+          }
+        }
+        const prevBundle = bundle;
+        bundle = await ratchetBundle(bundle, nextEpoch, payload.meta.seed);
+        wipeBundle(prevBundle);
+        sentSinceRekey = 0;
+        logLine(
+          `${C.dim}[${time}]${C.reset} ${C.green}↻ Epoch key rotated (e${bundle.epoch}, legacy PSK)${C.reset}`,
+        );
+        return { hiddenInvalid: 0, epochAdvanced: true };
+      }
+    }
+
+    if (
+      isNostrMesh &&
+      sigValid &&
+      !replayAttack &&
+      kind === "dag_sync" &&
+      authoritativePubFp !== identity.pubFp &&
+      Array.isArray(payload.meta?.want) &&
+      blockId &&
+      !respondedDagRequests.has(blockId)
+    ) {
+      respondedDagRequests.add(blockId);
+      const wants = payload.meta.want.slice(0, 4);
+      for (const wantHash of wants) {
+        const cached = dagLedger.getSealedForGossip(wantHash, Date.now());
+        if (cached) {
+          void transport
+            .publishSealedBlock({
+              ciphertext: cached.ciphertext,
+              iv: cached.iv,
+              tagKey: bundle.tagKey,
+            })
+            .catch(() => {});
+        }
+      }
+      return { hiddenInvalid: 0, epochAdvanced: false };
     }
 
     const decodedBlock = {
       id: row.id,
+      blockId: blockId ?? undefined,
       height: rowHeight,
       alias: sender,
       pubFp: authoritativePubFp ?? undefined,
+      encPub: sigCheck.encPub ?? payload.encPub ?? undefined,
       kind,
       text: cleanText,
       meta: payload.meta,
@@ -1262,7 +1447,7 @@ async function startTerminalChat(
       }
     }
 
-    if (["react", "vote", "rsvp", "ack", "rekey"].includes(kind)) {
+    if (["react", "vote", "rsvp", "ack", "rekey", "dag_sync"].includes(kind)) {
       if ((!sigValid || replayAttack) && showInvalid) {
         logLine(
           `${C.dim}[${time}] #${rowHeight}${C.reset} ${C.alert}${sender}${C.reset} ${C.alert}${replayAttack ? "[replayed seq]" : "[forged sig]"}${C.reset} ${C.cyan}[${kind}]${C.reset}: ⚠ blocked`,
@@ -1431,14 +1616,10 @@ async function startTerminalChat(
       return { hiddenInvalid: 0, epochAdvanced: false };
     }
 
-    const ttlSec =
-      typeof payload.ttl === "number" && payload.ttl > 0
-        ? payload.ttl
-        : typeof payload.meta?.ttl === "number" && payload.meta.ttl > 0
-          ? payload.meta.ttl
-          : 0;
-    const expiresAtMs = ttlSec > 0 ? Date.parse(row.created_at) + ttlSec * 1000 : null;
     if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+      if (blockId) dagLedger.isBurnedOrExpired(blockId, expiresAtMs, Date.now());
+      payload.t = "";
+      payload.meta = null;
       logLine(`${C.dim}[${time}] #${rowHeight} burned locally (TTL expired)${C.reset}`);
       return { hiddenInvalid: 0, epochAdvanced: false };
     }
@@ -1453,7 +1634,9 @@ async function startTerminalChat(
       const delay = Math.max(250, expiresAtMs - Date.now());
       const h = rowHeight;
       setTimeout(() => {
+        dagLedger.purgeExpired(Date.now());
         payload.t = "";
+        payload.meta = null;
         if (!rlClosed) logLine(`${C.amber}🔥 block #${h} burned from terminal memory${C.reset}`);
       }, delay).unref();
     }
@@ -1461,6 +1644,7 @@ async function startTerminalChat(
   }
 
   async function pullOnce() {
+    dagLedger.purgeExpired(Date.now());
     if (isNostrMesh) {
       const meshRes = await transport.fetchSealedBlocks({
         tagKey: bundle.tagKey,
@@ -1469,7 +1653,9 @@ async function startTerminalChat(
       if (meshRes.healthyRelays > 0) {
         nostrSinceSec = Math.max(0, Math.floor(Date.now() / 1000) - 900);
       }
-      const pending = meshRes.blocks.filter((b) => !seenIds.has(b.innerHash));
+      const pending = meshRes.blocks.filter(
+        (b) => !seenIds.has(b.innerHash) && failedDecryptEpoch.get(b.innerHash) !== bundle.epoch,
+      );
       if (pending.length === 0) return;
 
       let batchHiddenInvalid = 0;
@@ -1491,23 +1677,35 @@ async function startTerminalChat(
             }
           }
           if (payload) {
+            failedDecryptEpoch.delete(b.innerHash);
             const innerTs =
               typeof payload.ts === "number" && Number.isFinite(payload.ts)
                 ? payload.ts
                 : b.createdAtSec * 1000;
-            openedEntries.push({ b, payload, openedWithPriorEpoch, innerTs });
+            const computedId =
+              payload.v === 4 && typeof payload.pubFp === "string"
+                ? computeBlockIdV4(payload)
+                : b.innerHash;
+            openedEntries.push({
+              b,
+              payload,
+              openedWithPriorEpoch,
+              innerTs,
+              blockId: computedId,
+              parentHashes: Array.isArray(payload.parentHashes) ? payload.parentHashes : [],
+              clientPow: payload.clientPow ?? "",
+              ts: innerTs,
+            });
           } else {
             stillLocked.push(b);
           }
         }
 
-        openedEntries.sort((x, y) => {
-          if (x.innerTs !== y.innerTs) return x.innerTs - y.innerTs;
-          return x.b.innerHash.localeCompare(y.b.innerHash);
-        });
+        const dagSorted = sortDagNodes(openedEntries, dagLedger.burnedHashes);
+        const sortedItems = dagSorted.ordered;
 
         let advancedThisPass = false;
-        for (const item of openedEntries) {
+        for (const item of sortedItems) {
           let h = nostrAssignedHeights.get(item.b.innerHash);
           if (!h) {
             h = ++nostrHeightCounter;
@@ -1526,6 +1724,7 @@ async function startTerminalChat(
           };
           const res = await processDecodedRow(row, item.payload, {
             openedWithPriorEpoch: item.openedWithPriorEpoch,
+            sealedBox: { ciphertext: item.b.ciphertext, iv: item.b.iv },
           });
           batchHiddenInvalid += res.hiddenInvalid;
           if (res.epochAdvanced) advancedThisPass = true;
@@ -1534,9 +1733,25 @@ async function startTerminalChat(
         remaining = stillLocked;
         if (!advancedThisPass) break;
       }
+      for (const b of remaining) {
+        failedDecryptEpoch.set(b.innerHash, bundle.epoch);
+      }
 
       if (!showInvalid && batchHiddenInvalid > 0) {
         logLine(`${C.dim}[${batchHiddenInvalid} unauthenticated blocks hidden]${C.reset}`);
+      }
+      const { missingParents } = dagLedger.getOrderedState();
+      const nowReqMs = Date.now();
+      const needParents = missingParents.filter((h) => {
+        const prevReq = requestedDagParents.get(h) ?? 0;
+        return nowReqMs - prevReq > 60_000;
+      });
+      if (needParents.length > 0 && bundle) {
+        const batchWant = needParents.slice(0, 4);
+        batchWant.forEach((h) => requestedDagParents.set(h, nowReqMs));
+        void sendEnvelope("dag_sync", "dag backfill request", { want: batchWant }, 30).catch(
+          () => {},
+        );
       }
       return;
     }
@@ -1620,6 +1835,81 @@ async function startTerminalChat(
     return pullPromise;
   }
 
+  async function performRekey({ mode = "auto", reason = "manual" } = {}) {
+    if (!bundle) return { ok: false, error: "Session locked" };
+    const nextEpoch = bundle.epoch + 1;
+    const selfFp = identity.pubFp.toLowerCase();
+    const otherVerified = Array.from(ledgerState.verifiedPeers).filter((fp) => fp !== selfFp);
+    const usePcs =
+      mode === "pcs" ||
+      (mode === "auto" && (reason === "manual" || reason === "revoke" || otherVerified.length > 0));
+
+    if (!usePcs) {
+      const seed = toHex(webcrypto.getRandomValues(new Uint8Array(16)));
+      return sendEnvelope("rekey", `epoch key rotation (legacy PSK) → e${nextEpoch}`, {
+        nextEpoch,
+        seed,
+        reason,
+      });
+    }
+
+    const seedBytes = webcrypto.getRandomValues(new Uint8Array(32));
+    try {
+      const wraps = {};
+      const wrapTargets = new Set([selfFp, ...otherVerified]);
+      const missingEncPub = [];
+      for (const fp of wrapTargets) {
+        const encPub = fp === selfFp ? identity.encPub : ledgerState.encPubs?.get(fp);
+        if (!encPub) {
+          missingEncPub.push(fp.slice(0, 8));
+          continue;
+        }
+        wraps[fp] = await eciesWrapSeed(seedBytes, encPub, {
+          senderPubFp: selfFp,
+          recipientPubFp: fp,
+          nextEpoch,
+          roomFp: bundle.fingerprint,
+        });
+      }
+      if (missingEncPub.length > 0 && !inModal) {
+        logLine(
+          `${C.amber}⚠ Skipped ${missingEncPub.length} verified peer(s) without X25519 key (${missingEncPub.join(", ")})${C.reset}`,
+        );
+      }
+      const res = await sendEnvelope("rekey", `epoch key rotation (PCS) → e${nextEpoch}`, {
+        mode: "pcs",
+        nextEpoch,
+        wraps,
+        reason,
+      });
+      if (res.ok && bundle && bundle.epoch === nextEpoch - 1) {
+        priorEpochKeys.set(bundle.epoch, {
+          aesKey: bundle.aesKey,
+          aesKeyBytes: bundle.aesKeyBytes ? new Uint8Array(bundle.aesKeyBytes) : null,
+          aad: epochAad(bundle),
+        });
+        if (priorEpochKeys.size > 3) {
+          const oldestEpoch = priorEpochKeys.keys().next().value;
+          if (oldestEpoch !== undefined) {
+            priorEpochKeys.get(oldestEpoch)?.aesKeyBytes?.fill(0);
+            priorEpochKeys.delete(oldestEpoch);
+          }
+        }
+        const prevBundle = bundle;
+        bundle = await ratchetBundlePcs(bundle, nextEpoch, seedBytes);
+        wipeBundle(prevBundle);
+        sentSinceRekey = 0;
+        const peerCount = Object.keys(wraps).length;
+        logLine(
+          `${C.green}↻ Epoch key rotated (e${bundle.epoch}, PCS · ${peerCount} peer(s))${C.reset}`,
+        );
+      }
+      return res;
+    } finally {
+      seedBytes.fill(0);
+    }
+  }
+
   async function sendEnvelope(kind, t, meta, ttl) {
     try {
       if (!bundle) return { ok: false, error: "Session locked" };
@@ -1629,9 +1919,12 @@ async function startTerminalChat(
           : !PERSISTENT_KINDS.has(kind) && defaultTtlSec
             ? defaultTtlSec
             : undefined;
+      const ts = Date.now();
+      const expiresAtMs = effectiveTtl ? ts + effectiveTtl * 1000 : null;
+      const parentHashes = dagLedger.getParentHashes(4);
       const clientSeq = toHex(webcrypto.getRandomValues(new Uint8Array(12)));
-      const canonical = canonicalEnvelopeV3({
-        version: 3,
+      const canonical = canonicalEnvelopeV4({
+        version: 4,
         kind,
         alias,
         pubFp: identity.pubFp,
@@ -1639,7 +1932,11 @@ async function startTerminalChat(
         t,
         meta: meta ?? null,
         ttl: effectiveTtl ?? null,
+        expiresAtMs,
         epoch: bundle.epoch,
+        parentHashes,
+        ts,
+        encPub: identity.encPub,
         roomFp: bundle.fingerprint,
       });
       const [sig, pow] = await Promise.all([
@@ -1647,21 +1944,26 @@ async function startTerminalChat(
         minePow(clientSeq),
       ]);
       const env = {
-        v: 3,
+        v: 4,
         kind,
         t,
         alias,
         pub: identity.pub,
         pubFp: identity.pubFp,
+        encPub: identity.encPub,
         sig,
         clientSeq,
         clientNonce: pow.nonce,
         clientPow: pow.hash,
-        ts: Date.now(),
-        ...(bundle.epoch > 0 ? { epoch: bundle.epoch } : {}),
-        ...(effectiveTtl ? { ttl: effectiveTtl } : {}),
-        ...(meta ? { meta } : {}),
+        ts,
+        parentHashes,
+        ttl: effectiveTtl ?? null,
+        expiresAtMs,
+        epoch: bundle.epoch,
+        meta: meta ?? null,
       };
+      const blockId = computeBlockIdV4(env);
+      env.blockId = blockId;
       const sealed = await seal(bundle.aesKey, env, epochAad(bundle));
       let committedHeight = null;
       if (isNostrMesh) {
@@ -1703,8 +2005,8 @@ async function startTerminalChat(
         await pull();
         committedHeight = Number(commitRows?.[0]?.height ?? 0) || null;
       }
-      if (kind === "rekey") {
-        sentSinceRekey = 0;
+      if (kind === "rekey" || kind === "dag_sync") {
+        if (kind === "rekey") sentSinceRekey = 0;
       } else {
         sentSinceRekey += 1;
         if (
@@ -1716,19 +2018,13 @@ async function startTerminalChat(
           rekeyInFlight = true;
           sentSinceRekey = 0;
           try {
-            const nextEpoch = bundle.epoch + 1;
-            const seed = toHex(webcrypto.getRandomValues(new Uint8Array(16)));
-            await sendEnvelope("rekey", `auto epoch key rotation (legacy PSK) → e${nextEpoch}`, {
-              nextEpoch,
-              seed,
-              reason: "auto",
-            });
+            await performRekey({ mode: "auto", reason: "auto" });
           } finally {
             rekeyInFlight = false;
           }
         }
       }
-      return { ok: true, height: committedHeight };
+      return { ok: true, height: committedHeight, blockId };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!inModal) logLine(`${C.alert}rejected: ${msg}${C.reset}`);
@@ -2537,12 +2833,22 @@ async function startTerminalChat(
     } catch {
       /* ignore */
     }
+    wipeBundle(bundle);
+    wipeIdentity(identity);
+    wipeNwcConfig(nwcConfig);
     bundle = null;
+    for (const entry of priorEpochKeys.values()) {
+      entry?.aesKeyBytes?.fill(0);
+    }
     priorEpochKeys.clear();
+    dagLedger.wipe();
     nwcConfig = null;
     seenIds.clear();
+    failedDecryptEpoch.clear();
     seenSenderSeq.clear();
     ledgerState.peers.clear();
+    ledgerState.encPubs?.clear();
+    ledgerState.verifiedPeers?.clear();
     ledgerState.wallets.clear();
     ledgerState.payBlocks.clear();
     ledgerState.payOrder.length = 0;
@@ -2675,15 +2981,30 @@ ${C.green}${C.bold}Bitcoin & Payments (BTC-only):${C.reset}
 ${C.green}${C.bold}Chat & Security:${C.reset}
   ${C.bold}/ttl${C.reset} [5s..24h|off]           View or set default message auto-burn (default 300s)
   ${C.bold}/drop${C.reset} [30s|5m|1h] <msg>      Send a self-destructing message (default 30s)
-  ${C.bold}/rekey${C.reset} [auto <N|off>]        Ratchet room key now, or set auto-rekey (default 20 msgs)
+  ${C.bold}/rekey${C.reset} [pcs|psk|auto <N|off>] PCS key rotation (verified peers only) or auto-rekey
+  ${C.bold}/revoke${C.reset} <#N|@alias|pubFp>    Revoke peer trust & rotate epoch key via PCS
+  ${C.bold}/invite${C.reset}                      Show self-certifying room invite & QR
   ${C.bold}/poll${C.reset} <q> | <a1> | <a2>      Start a room poll
   ${C.bold}/vibe${C.reset} <status>               Set your status
   ${C.bold}/nick${C.reset} <name>                 Change your display name
   ${C.bold}/who${C.reset}                         List active peers & signed wallets
   ${C.bold}/verifypeer${C.reset} [#N|@alias]      Verify peer key safety number out-of-band
-  ${C.bold}/verify${C.reset}                      Check message chain integrity
+  ${C.bold}/verify${C.reset}                      Check Merkle-DAG & ECDSA chain integrity
   ${C.bold}/tor${C.reset} [on|off|status|reset] Check Tor status or toggle the Tor kill switch
   ${C.bold}/clear${C.reset}  ${C.bold}/lock${C.reset}  ${C.bold}/nuke${C.reset}  ${C.bold}/quit${C.reset}  Wipe scrollback / lock / nuke vault / exit`);
+      return;
+    }
+    if (text === "/invite") {
+      if (inviteUri) {
+        logLine(
+          `${C.green}Self-certifying room invite (v4-invite):${C.reset}\n  ${C.bold}${inviteUri}${C.reset}`,
+        );
+        logLine(`\n${renderAnsiQr(inviteUri)}\n`);
+      } else {
+        logLine(
+          `${C.dim}Room #${localRoomLabel} · fp ${bundle.fingerprint.slice(0, 16)}… (passcode-protected or custom secret)${C.reset}`,
+        );
+      }
       return;
     }
     if (text === "/tor" || text.startsWith("/tor ")) {
@@ -3445,6 +3766,46 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
       }
       return;
     }
+    if (text === "/revoke" || text.startsWith("/revoke ")) {
+      const selector = text.slice(7).trim();
+      const otherPeers = Array.from(ledgerState.peers.values())
+        .filter((p) => p.pubFp !== identity.pubFp)
+        .sort((a, b) => a.pubFp.localeCompare(b.pubFp));
+      if (!selector) {
+        logLine(`${C.dim}usage: /revoke <#N|@alias|64-hex-pubFp>${C.reset}`);
+        return;
+      }
+      let targetPeer = null;
+      if (/^#?\d+$/.test(selector)) {
+        const idx = Number(selector.replace(/^#/, "")) - 1;
+        if (idx >= 0 && idx < otherPeers.length) targetPeer = otherPeers[idx];
+      } else if (/^[0-9a-f]{64}$/i.test(selector)) {
+        targetPeer = { alias: "peer", pubFp: selector.toLowerCase() };
+      } else {
+        const name = selector.replace(/^@/, "").toLowerCase();
+        const matches = otherPeers.filter((p) => p.alias.toLowerCase() === name);
+        if (matches.length > 1) {
+          logLine(
+            `${C.alert}✗ Multiple keys use @${sanitizeTerminalText(name)} — revoke by #N or full 64-hex pubFp.${C.reset}`,
+          );
+          return;
+        }
+        targetPeer = matches[0] ?? null;
+      }
+      if (!targetPeer) {
+        logLine(`${C.alert}✗ Peer not found. Run /verifypeer to list peer #s.${C.reset}`);
+        return;
+      }
+      revokePeerFingerprint(ledgerState, targetPeer.pubFp);
+      if (identity.durable) {
+        saveDurableVerifiedPeers(ledgerState.verifiedPeers);
+      }
+      logLine(
+        `${C.amber}⚠ Revoked @${sanitizeTerminalText(targetPeer.alias)} (#${targetPeer.pubFp.slice(0, 8)}) — rotating epoch key via PCS…${C.reset}`,
+      );
+      await performRekey({ mode: "pcs", reason: "revoke" });
+      return;
+    }
     if (text === "/rekey" || text.startsWith("/rekey ")) {
       const rest = text.slice(6).trim();
       if (rest.toLowerCase().startsWith("auto")) {
@@ -3464,24 +3825,28 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
         }
         const n = Number(arg);
         if (!Number.isInteger(n) || n < 1 || n > 1000) {
-          logLine(`${C.alert}usage: /rekey [auto <1..1000|off>]${C.reset}`);
+          logLine(`${C.alert}usage: /rekey [pcs|psk|auto <1..1000|off>]${C.reset}`);
           return;
         }
         autoRekeyEveryVal = n;
         logLine(`${C.green}✓ Auto-rekey interval set → every ${n} message(s)${C.reset}`);
         return;
       }
-      const nextEpoch = bundle.epoch + 1;
-      const seed = toHex(webcrypto.getRandomValues(new Uint8Array(16)));
-      await sendEnvelope("rekey", `epoch key rotation (legacy PSK) → e${nextEpoch}`, {
-        nextEpoch,
-        seed,
-        reason: "manual",
-      });
+      const modeArg = rest.toLowerCase();
+      if (modeArg === "psk") {
+        await performRekey({ mode: "psk", reason: "manual" });
+      } else {
+        await performRekey({ mode: "pcs", reason: "manual" });
+      }
       return;
     }
     if (text === "/verify") {
       await pullOnce();
+      const dagState = dagLedger.getOrderedState();
+      const missingSuffix =
+        dagState.missingParents.length > 0
+          ? ` · ${dagState.missingParents.length} missing parent(s)`
+          : "";
       if (isNostrMesh) {
         if (forgedSigCount > 0) {
           logLine(
@@ -3489,7 +3854,7 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
           );
         } else {
           logLine(
-            `${C.green}✓ mesh verified · ${localVerifiedCount} block(s) AES-GCM + ECDSA checked across ${transport.mesh.relays.length} Nostr relays${C.reset}`,
+            `${C.green}✓ mesh verified · ${localVerifiedCount} block(s) AES-GCM + ECDSA checked · ${dagState.tips.length} DAG tip(s)${missingSuffix} across ${transport.mesh.relays.length} Nostr relays${C.reset}`,
           );
         }
         return;
@@ -3504,7 +3869,7 @@ ${C.green}${C.bold}Chat & Security:${C.reset}
         );
       } else if (res?.valid) {
         logLine(
-          `${C.green}✓ chain intact · ${res.blocks} block(s) server-verified · ${localVerifiedCount} local prev_hash + ECDSA checked${C.reset}`,
+          `${C.green}✓ chain intact · ${res.blocks} block(s) server-verified · ${localVerifiedCount} local prev_hash + ECDSA checked (${dagState.tips.length} DAG tip(s)${missingSuffix})${C.reset}`,
         );
       } else {
         logLine(`${C.alert}⚠ broken at block ${res?.broken_at}${C.reset}`);
@@ -3762,8 +4127,17 @@ function printTargetBanner(target) {
     console.log(
       `${C.green}Random room secret (256-bit)${C.reset} → ${C.bold}${target.phrase}${C.reset}`,
     );
+    if (target.inviteUri) {
+      console.log(
+        `${C.green}Invite (v4-invite)${C.reset} → ${C.bold}${target.inviteUri}${C.reset}`,
+      );
+    }
     console.log(
-      `${C.dim}Share this room secret locally/out-of-band with peers so they can join this room.${C.reset}`,
+      `${C.dim}Share this invite/room secret locally/out-of-band with peers so they can join this room.${C.reset}`,
+    );
+  } else if (target.isV4Invite) {
+    console.log(
+      `${C.green}Self-certifying v4-invite${C.reset} → ${C.bold}#${target.label}${C.reset}`,
     );
   }
 }
@@ -3789,7 +4163,11 @@ async function interactiveWizard() {
   const salt = process.env.OPENBIT_VOICE_SALT ?? process.env.BITCHAIN_VOICE_SALT ?? "";
   const target = await resolveTarget(raw, salt);
   printTargetBanner(target);
-  await startTerminalChat(target.phrase, { label: target.label });
+  await startTerminalChat(target.phrase, {
+    label: target.label,
+    kdfSalt: target.kdfSalt ?? "",
+    inviteUri: target.inviteUri ?? "",
+  });
 }
 
 async function main() {
@@ -3942,6 +4320,8 @@ ${C.bold}Quick start:${C.reset}
   await startTerminalChat(target.phrase, {
     pin,
     decoyPin,
+    kdfSalt: target.kdfSalt ?? "",
+    inviteUri: target.inviteUri ?? "",
     duress,
     durableId,
     minConfirmations,

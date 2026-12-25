@@ -16,17 +16,25 @@ import {
   DIAL_WORDS,
   MAX_TTL_SEC,
   canonicalEnvelopeV3,
+  canonicalEnvelopeV4,
+  canonicalPayloadV4,
+  computeBlockIdV4,
   computeGateCredentials,
   computeGateId,
   createIdentity,
+  createV4Invite,
   decryptLocalSecret,
   deriveArgon2id,
   deriveRoomBundle,
   dialCodeToPhrase,
+  eciesUnwrapSeed,
+  eciesWrapSeed,
+  encodeV4Invite,
   encryptLocalSecret,
   ephemeralBlockAlias,
   epochAad,
   exportDurableIdentity,
+  fromHex,
   generateHighEntropyRoomSecret,
   importDurableIdentity,
   makeAlias,
@@ -34,18 +42,24 @@ import {
   minePow,
   open,
   padPlaintext,
+  parseV4Invite,
   randomPhrase,
   ratchetBundle,
+  ratchetBundlePcs,
   resolveTarget,
   sanitizeTerminalText,
   seal,
   signEnvelope,
+  toHex,
   unb64,
   verifyBlockHashV2,
   verifyEnvelope,
   verifyGatePow,
   verifyPayloadEnvelope,
+  wipeBundle,
+  wipeIdentity,
 } from "../bin/crypto.mjs";
+import { createDagLedger, sortDagNodes } from "../bin/dag.mjs";
 import {
   clearNwcVault,
   decryptNip04,
@@ -65,6 +79,7 @@ import {
   verifyNostrEvent,
   verifyNwcPreimageHash,
   verifySchnorr,
+  wipeNwcConfig,
 } from "../bin/nwc.mjs";
 import {
   SETTLEMENT_STATES,
@@ -4883,5 +4898,745 @@ test("Phase 1 Nostr Mesh regressions: --direct strips default .onion, explicit .
     mesh?.close();
     for (const s of sockets) s.terminate();
     await new Promise((resolve) => wss.close(() => resolve()));
+  }
+});
+
+test("Phase 2: shared protocol-v4 vectors (v4-invite, PayloadV4, PCS ECIES wrap/ratchet, DAG sort)", async () => {
+  const vectors = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), "tests/vectors/protocol-v4.json"), "utf8"),
+  );
+
+  // 1. v4-invite vector
+  const invVec = vectors.v4Invite;
+  assert.equal(encodeV4Invite(invVec.secretHex, invVec.saltHex), invVec.inviteUri);
+  const parsedInv = parseV4Invite(invVec.inviteUri);
+  assert.equal(parsedInv?.secretHex, invVec.secretHex);
+  assert.equal(parsedInv?.saltHex, invVec.saltHex);
+
+  // 2. PayloadV4 canonicalization, blockId & signature verification
+  const p4Vec = vectors.payloadV4;
+  assert.equal(canonicalPayloadV4(p4Vec.payloadObj), p4Vec.canonicalPayloadV4);
+  assert.equal(computeBlockIdV4(p4Vec.payloadObj), p4Vec.blockId);
+  const v4Check = await verifyPayloadEnvelope(p4Vec.payloadObj, { roomFp: p4Vec.roomFp });
+  assert.equal(v4Check.valid, true);
+  assert.equal(v4Check.version, 4);
+  assert.equal(v4Check.blockId, p4Vec.blockId);
+
+  // 3. PCS ECIES wrap/unwrap & ratchetBundlePcs
+  const pcsVec = vectors.pcsRekey;
+  const wrapOut = await eciesWrapSeed(fromHex(pcsVec.epochSeedHex), pcsVec.recipientEncPub, {
+    senderPubFp: pcsVec.senderPubFp,
+    recipientPubFp: pcsVec.recipientPubFp,
+    nextEpoch: pcsVec.nextEpoch,
+    roomFp: pcsVec.roomFp,
+    ephPrivOverride: fromHex(pcsVec.ephPrivHex),
+    ivOverride: fromHex(pcsVec.ivHex),
+  });
+  assert.deepEqual(wrapOut, pcsVec.wrap);
+  const unwrapped = await eciesUnwrapSeed(wrapOut, fromHex(pcsVec.recipientEncPrivHex), {
+    senderPubFp: pcsVec.senderPubFp,
+    recipientPubFp: pcsVec.recipientPubFp,
+    nextEpoch: pcsVec.nextEpoch,
+    roomFp: pcsVec.roomFp,
+  });
+  assert.ok(unwrapped);
+  assert.equal(toHex(unwrapped), pcsVec.epochSeedHex);
+
+  const baseBundle = await deriveRoomBundle(vectors.v4Kdf.phrase, {
+    pin: vectors.v4Kdf.passcode,
+    version: "v4",
+    saltHex: vectors.v4Kdf.kdfSalt,
+  });
+  const e1 = await ratchetBundlePcs(baseBundle, 1, fromHex(pcsVec.epochSeedHex));
+  assert.equal(toHex(e1.aesKeyBytes), pcsVec.pcsE1AesHex);
+  assert.equal(toHex(e1.ratchetKeyBytes), pcsVec.pcsE1RatchetHex);
+
+  // 4. DAG topological sort + PoW tie-breaker
+  const dagVec = vectors.dagSort;
+  const sorted = sortDagNodes(dagVec.inputNodes);
+  assert.deepEqual(
+    sorted.ordered.map((n) => n.blockId),
+    dagVec.expectedOrder,
+  );
+  assert.deepEqual(sorted.tips, dagVec.expectedTips);
+});
+
+test("Phase 2: self-certifying v4-invite validation, PayloadV4 negative checks, and zeroizable buffers", async () => {
+  const inv = createV4Invite();
+  assert.match(inv.inviteUri, /^openbit:\/\/[A-Za-z0-9_-]{71}$/);
+  const decoded = parseV4Invite(inv.inviteUri);
+  assert.ok(decoded);
+  assert.equal(decoded.secretHex, inv.secretHex);
+  assert.equal(decoded.saltHex, inv.saltHex);
+
+  // Tampering any character in invite URI must fail checksum
+  const lastChar = inv.inviteUri.slice(-1);
+  const flipped = inv.inviteUri.slice(0, -1) + (lastChar === "A" ? "B" : "A");
+  assert.equal(parseV4Invite(flipped), null);
+  await assert.rejects(() => resolveTarget(flipped), /Invalid or corrupted/i);
+
+  const resolvedInv = await resolveTarget(inv.inviteUri);
+  assert.equal(resolvedInv.phrase, inv.secretHex);
+  assert.equal(resolvedInv.kdfSalt, inv.saltHex);
+  assert.equal(resolvedInv.isV4Invite, true);
+
+  // PayloadV4 rejects forged blockId, invalid/duplicate/self parentHashes, and mismatched expiresAtMs
+  const id = await createIdentity();
+  const roomFp = "c".repeat(64);
+  const ts = 1_767_225_600_000;
+  const meta = { ttl: 30 };
+  const canonical = canonicalEnvelopeV4({
+    version: 4,
+    kind: "drop",
+    alias: "alice",
+    pubFp: id.pubFp,
+    clientSeq: "seq_p4_neg",
+    t: "secret",
+    meta,
+    ttl: 30,
+    expiresAtMs: ts + 30_000,
+    epoch: 0,
+    parentHashes: [],
+    ts,
+    encPub: id.encPub,
+    roomFp,
+  });
+  const sig = await signEnvelope(id.signKey, canonical);
+  const validP4 = {
+    v: 4,
+    kind: "drop",
+    t: "secret",
+    alias: "alice",
+    pub: id.pub,
+    pubFp: id.pubFp,
+    encPub: id.encPub,
+    sig,
+    clientSeq: "seq_p4_neg",
+    clientNonce: 1,
+    clientPow: "00" + "a".repeat(62),
+    ts,
+    parentHashes: [],
+    ttl: 30,
+    expiresAtMs: ts + 30_000,
+    epoch: 0,
+    meta,
+  };
+  validP4.blockId = computeBlockIdV4(validP4);
+  assert.equal((await verifyPayloadEnvelope(validP4, { roomFp })).valid, true);
+  assert.equal(
+    (await verifyPayloadEnvelope({ ...validP4, blockId: "f".repeat(64) }, { roomFp })).valid,
+    false,
+  );
+  assert.equal(
+    (await verifyPayloadEnvelope({ ...validP4, parentHashes: [validP4.blockId] }, { roomFp }))
+      .valid,
+    false,
+  );
+  assert.equal(
+    (await verifyPayloadEnvelope({ ...validP4, expiresAtMs: ts + 999_000 }, { roomFp })).valid,
+    false,
+  );
+  assert.equal(
+    (
+      await verifyPayloadEnvelope(
+        { ...validP4, parentHashes: Array(5).fill("a".repeat(64)) },
+        { roomFp },
+      )
+    ).valid,
+    false,
+  );
+
+  // Zeroizable byte buffers wipe raw key material on /lock and /nuke
+  const bundle = await deriveRoomBundle(inv.secretHex, { version: "v4", saltHex: inv.saltHex });
+  assert.ok(bundle.aesKeyBytes.some((b) => b !== 0));
+  assert.ok(bundle.tagKeyBytes.some((b) => b !== 0));
+  assert.ok(bundle.ratchetKeyBytes.some((b) => b !== 0));
+  assert.ok(id.encPriv.some((b) => b !== 0));
+  const nwcCfg = parseNwcUri(
+    `nostr+walletconnect://${"dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659"}?relay=wss%3A%2F%2Frelay.getalby.com%2Fv1&secret=${"0000000000000000000000000000000000000000000000000000000000000003"}`,
+  );
+  assert.ok(nwcCfg.secretBytes.some((b) => b !== 0));
+  wipeBundle(bundle);
+  wipeIdentity(id);
+  wipeNwcConfig(nwcCfg);
+  assert.ok(bundle.aesKeyBytes.every((b) => b === 0));
+  assert.ok(bundle.tagKeyBytes.every((b) => b === 0));
+  assert.ok(bundle.ratchetKeyBytes.every((b) => b === 0));
+  assert.ok(id.encPriv.every((b) => b === 0));
+  assert.ok(nwcCfg.secretBytes.every((b) => b === 0));
+});
+
+test("Phase 2: offline partition & DAG fork merge + anti-/drop-resurrection across Nostr relays", async () => {
+  const cluster = await startLocalNostrRelayCluster(2);
+  const inv = createV4Invite();
+  const bundle = await deriveRoomBundle(inv.secretHex, { version: "v4", saltHex: inv.saltHex });
+  const aliceId = await createIdentity();
+  const bobId = await createIdentity();
+  const baseTs = 1_767_225_600_000;
+
+  async function buildSignedV4({ id, alias, kind, text, parents, ts, powHash, ttl = null }) {
+    const expiresAtMs = ttl ? ts + ttl * 1000 : null;
+    const meta = ttl ? { ttl } : null;
+    const clientSeq = toHex(randomBytes(12));
+    const canonical = canonicalEnvelopeV4({
+      version: 4,
+      kind,
+      alias,
+      pubFp: id.pubFp,
+      clientSeq,
+      t: text,
+      meta,
+      ttl,
+      expiresAtMs,
+      epoch: bundle.epoch,
+      parentHashes: parents,
+      ts,
+      encPub: id.encPub,
+      roomFp: bundle.fingerprint,
+    });
+    const sig = await signEnvelope(id.signKey, canonical);
+    const env = {
+      v: 4,
+      kind,
+      t: text,
+      alias,
+      pub: id.pub,
+      pubFp: id.pubFp,
+      encPub: id.encPub,
+      sig,
+      clientSeq,
+      clientNonce: 1,
+      clientPow: powHash,
+      ts,
+      parentHashes: parents,
+      ttl,
+      expiresAtMs,
+      epoch: bundle.epoch,
+      meta,
+    };
+    env.blockId = computeBlockIdV4(env);
+    return env;
+  }
+
+  let aliceMesh = null;
+  let bobMesh = null;
+  try {
+    aliceMesh = createNostrMeshTransport({
+      relays: [cluster[0].url],
+      minAcks: 1,
+      fanout: 1,
+      powBits: 0,
+    });
+    bobMesh = createNostrMeshTransport({
+      relays: [cluster[1].url],
+      minAcks: 1,
+      fanout: 1,
+      powBits: 0,
+    });
+
+    const gEnv = await buildSignedV4({
+      id: aliceId,
+      alias: "alice",
+      kind: "msg",
+      text: "genesis",
+      parents: [],
+      ts: baseTs,
+      powHash: "00" + "f".repeat(62),
+    });
+    const gSealed = await seal(bundle.aesKey, gEnv, epochAad(bundle));
+    await aliceMesh.publishSealedBlock({
+      ciphertext: gSealed.ciphertext,
+      iv: gSealed.iv,
+      tagKey: bundle.tagKey,
+      nowMs: baseTs,
+    });
+    await bobMesh.publishSealedBlock({
+      ciphertext: gSealed.ciphertext,
+      iv: gSealed.iv,
+      tagKey: bundle.tagKey,
+      nowMs: baseTs,
+    });
+
+    const a1 = await buildSignedV4({
+      id: aliceId,
+      alias: "alice",
+      kind: "msg",
+      text: "alice-fork-1",
+      parents: [gEnv.blockId],
+      ts: baseTs + 1000,
+      powHash: "00ff" + "a".repeat(60),
+    });
+    const a2 = await buildSignedV4({
+      id: aliceId,
+      alias: "alice",
+      kind: "msg",
+      text: "alice-fork-2",
+      parents: [a1.blockId],
+      ts: baseTs + 2000,
+      powHash: "00" + "f".repeat(62),
+    });
+    const b1 = await buildSignedV4({
+      id: bobId,
+      alias: "bob",
+      kind: "msg",
+      text: "bob-fork-1",
+      parents: [gEnv.blockId],
+      ts: baseTs + 1000,
+      powHash: "000f" + "a".repeat(60),
+    });
+    const expiredDrop = await buildSignedV4({
+      id: bobId,
+      alias: "bob",
+      kind: "drop",
+      text: "burned-secret-must-not-resurrect",
+      parents: [b1.blockId],
+      ts: baseTs + 1500,
+      powHash: "00" + "f".repeat(62),
+      ttl: 5,
+    });
+
+    for (const [mesh, env] of [
+      [aliceMesh, a1],
+      [aliceMesh, a2],
+      [bobMesh, b1],
+      [bobMesh, expiredDrop],
+    ]) {
+      const s = await seal(bundle.aesKey, env, epochAad(bundle));
+      await mesh.publishSealedBlock({
+        ciphertext: s.ciphertext,
+        iv: s.iv,
+        tagKey: bundle.tagKey,
+        nowMs: baseTs + 100_000,
+      });
+    }
+
+    aliceMesh.close();
+    bobMesh.close();
+    aliceMesh = createNostrMeshTransport({
+      relays: cluster.map((r) => r.url),
+      minAcks: 1,
+      fanout: 2,
+      powBits: 0,
+    });
+    bobMesh = createNostrMeshTransport({
+      relays: cluster.map((r) => r.url).reverse(),
+      minAcks: 1,
+      fanout: 2,
+      powBits: 0,
+    });
+
+    const mergeNow = baseTs + 10_000;
+    const loadPeerDag = async (mesh) => {
+      const fetched = await mesh.fetchSealedBlocks({ tagKey: bundle.tagKey, nowMs: mergeNow });
+      const dag = createDagLedger();
+      for (const blk of fetched.blocks) {
+        const p = await open(bundle.aesKey, blk.ciphertext, blk.iv, epochAad(bundle));
+        const chk = await verifyPayloadEnvelope(p, { roomFp: bundle.fingerprint });
+        assert.equal(chk.valid, true);
+        dag.addBlock(
+          {
+            blockId: chk.blockId,
+            parentHashes: chk.parentHashes,
+            ts: chk.ts,
+            clientPow: p.clientPow,
+            expiresAtMs: chk.expiresAtMs,
+            sigValid: true,
+            replayAttack: false,
+          },
+          { nowMs: mergeNow, sealed: { ciphertext: blk.ciphertext, iv: blk.iv } },
+        );
+      }
+      return dag;
+    };
+
+    const aliceDag = await loadPeerDag(aliceMesh);
+    const bobDag = await loadPeerDag(bobMesh);
+
+    const aState = aliceDag.getOrderedState();
+    const bState = bobDag.getOrderedState();
+    assert.deepEqual(
+      aState.ordered.map((n) => n.blockId),
+      [gEnv.blockId, b1.blockId, a1.blockId, a2.blockId],
+    );
+    assert.deepEqual(
+      aState.ordered.map((n) => n.blockId),
+      bState.ordered.map((n) => n.blockId),
+    );
+    assert.deepEqual(aState.tips, bState.tips);
+    assert.deepEqual(aliceDag.getParentHashes(4), [a2.blockId, b1.blockId].sort());
+
+    assert.equal(aliceDag.nodes.has(expiredDrop.blockId), false);
+    assert.equal(aliceDag.burnedHashes.has(expiredDrop.blockId), true);
+    assert.equal(aliceDag.getSealedForGossip(expiredDrop.blockId, mergeNow), null);
+  } finally {
+    aliceMesh?.close();
+    bobMesh?.close();
+    await Promise.all(cluster.map((r) => r.close()));
+  }
+});
+
+test("Phase 2: PCS /rekey & /revoke permanently lock out unverified/revoked peers end-to-end", async () => {
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const cluster = await startLocalNostrRelayCluster(2);
+  const relayCsv = cluster.map((r) => r.url).join(",");
+  const inv = createV4Invite();
+
+  try {
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const envNostr = {
+        ...cliEnv,
+        OPENBIT_NOSTR_RELAYS: relayCsv,
+        OPENBIT_NOSTR_POW_BITS: "2",
+        OPENBIT_NOSTR_JITTER_SEC: "0",
+        OPENBIT_NOSTR_MIN_ACKS: "1",
+      };
+
+      const spawnInteractive = (args) => {
+        const child = spawn(process.execPath, [cliPath, ...args], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: envNostr,
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+        child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+        const waitFor = (re, timeoutMs = 12_000) =>
+          new Promise((resolve, reject) => {
+            if (re.test(stdout)) return resolve();
+            const timer = setTimeout(() => {
+              cleanup();
+              reject(
+                new Error(`Timeout waiting for ${re} in stdout:\n${stdout}\nstderr:\n${stderr}`),
+              );
+            }, timeoutMs);
+            const onData = () => {
+              if (re.test(stdout)) {
+                cleanup();
+                resolve();
+              }
+            };
+            const cleanup = () => {
+              clearTimeout(timer);
+              child.stdout.off("data", onData);
+            };
+            child.stdout.on("data", onData);
+          });
+        const finish = (timeoutMs = 10_000) =>
+          new Promise((resolve) => {
+            const t = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+            child.on("exit", (code) => {
+              clearTimeout(t);
+              resolve({ status: code, stdout, stderr });
+            });
+            child.stdin.end("/quit\n");
+          });
+        return { child, waitFor, finish };
+      };
+
+      const alice = spawnInteractive([inv.inviteUri, "--nick", "alice"]);
+      const bob = spawnInteractive([inv.inviteUri, "--nick", "bob"]);
+      const mallory = spawnInteractive([inv.inviteUri, "--nick", "mallory"]);
+
+      await Promise.all([
+        alice.waitFor(/openbit/),
+        bob.waitFor(/openbit/),
+        mallory.waitFor(/openbit/),
+      ]);
+
+      bob.child.stdin.write("hello-from-bob-e0\n");
+      mallory.child.stdin.write("hello-from-mallory-e0\n");
+      await alice.waitFor(/hello-from-bob-e0/);
+      await alice.waitFor(/hello-from-mallory-e0/);
+
+      alice.child.stdin.write("/verifypeer @bob confirm\n");
+      await alice.waitFor(/Verified @bob/);
+      alice.child.stdin.write("/rekey pcs\n");
+      await alice.waitFor(/Epoch key rotated \(e1, PCS/);
+      await bob.waitFor(/Epoch key rotated \(e1, PCS/);
+      await mallory.waitFor(/Excluded from PCS epoch e1/);
+
+      alice.child.stdin.write("secret-e1-for-bob-only\n");
+      await bob.waitFor(/secret-e1-for-bob-only/);
+
+      alice.child.stdin.write("/revoke @bob\n");
+      await alice.waitFor(/Epoch key rotated \(e2, PCS/);
+      await bob.waitFor(/Excluded from PCS epoch e2/);
+      alice.child.stdin.write("secret-e2-alice-only\n");
+      await new Promise((r) => setTimeout(r, 1800));
+
+      const [aliceRes, bobRes, malloryRes] = await Promise.all([
+        alice.finish(),
+        bob.finish(),
+        mallory.finish(),
+      ]);
+      assert.equal(aliceRes.status, 0);
+      assert.equal(bobRes.status, 0);
+      assert.equal(malloryRes.status, 0);
+
+      assert.doesNotMatch(malloryRes.stdout, /secret-e1-for-bob-only/);
+      assert.doesNotMatch(malloryRes.stdout, /secret-e2-alice-only/);
+      assert.match(bobRes.stdout, /secret-e1-for-bob-only/);
+      assert.doesNotMatch(bobRes.stdout, /secret-e2-alice-only/);
+    });
+  } finally {
+    await Promise.all(cluster.map((r) => r.close()));
+  }
+});
+
+test("Phase 2 regressions: wipeBundle after ratchet preserves tagKeyBytes, relay v4-invite keeps kdfSalt, and dag_sync backfills missing parent", async () => {
+  // 1. wipeBundle(prevBundle) after ratchetBundle & ratchetBundlePcs must NOT zero tagKeyBytes of the new bundle
+  const inv = createV4Invite();
+  const base = await deriveRoomBundle(inv.secretHex, { version: "v4", saltHex: inv.saltHex });
+  const expectedTagHex = toHex(base.tagKeyBytes);
+  const e1Psk = await ratchetBundle(base, 1, "psk-seed-12345678");
+  wipeBundle(base);
+  assert.equal(toHex(e1Psk.tagKeyBytes), expectedTagHex);
+  const e2Pcs = await ratchetBundlePcs(e1Psk, 2, randomBytes(32));
+  wipeBundle(e1Psk);
+  assert.equal(toHex(e2Pcs.tagKeyBytes), expectedTagHex);
+  assert.ok(e2Pcs.aesKeyBytes.some((b) => b !== 0));
+  wipeBundle(e2Pcs);
+
+  // 2. CLI v4-invite over --relay preserves kdfSalt on gate claim so peer can join via invite URI
+  const cliPath = path.resolve(process.cwd(), "bin/openbit.mjs");
+  const relayDir = fs.mkdtempSync(path.join(os.tmpdir(), "openbit-v4-relay-"));
+  const relayFile = path.join(relayDir, "relay.json");
+  const relay = createBlindRelay({ dataFile: relayFile });
+  const server = http.createServer((req, res) => void relay.handleHttp(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const relayUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await withIsolatedCliEnv(async (cliEnv) => {
+      const runCli = (args, stdinText) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [cliPath, ...args], {
+            stdio: ["pipe", "pipe", "pipe"],
+            env: { ...cliEnv, OPENBIT_RELAY: relayUrl },
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+          child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+          child.on("error", reject);
+          const timer = setTimeout(() => child.kill("SIGTERM"), 15_000);
+          child.on("exit", (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+          child.stdin.end(stdinText);
+        });
+
+      const creator = await runCli(
+        ["--relay", relayUrl, "--pin", "PASS-9999", "--nick", "alice"],
+        "relay-v4-msg\n/quit\n",
+      );
+      assert.equal(creator.status, 0, `Creator stderr: ${creator.stderr}`);
+      const cleanOut = sanitizeTerminalText(creator.stdout, { allowNewlines: true });
+      const m = cleanOut.match(/(openbit:\/\/[A-Za-z0-9_-]{71})/);
+      assert.ok(m, `Expected v4-invite URI in output:\n${cleanOut}`);
+      const parsedInv = parseV4Invite(m[1]);
+      assert.ok(parsedInv);
+
+      const snap = JSON.parse(fs.readFileSync(relayFile, "utf8"));
+      const gateSalts = snap.gates.map((g) => g.kdfSalt);
+      assert.ok(
+        gateSalts.includes(parsedInv.saltHex),
+        "Relay gate kdfSalt must match v4-invite salt",
+      );
+
+      const peer = await runCli(
+        [parsedInv.inviteUri, "--relay", relayUrl, "--pin", "PASS-9999", "--nick", "bob"],
+        "/verify\n/quit\n",
+      );
+      assert.equal(peer.status, 0, `Peer stderr: ${peer.stderr}`);
+      assert.match(peer.stdout, /relay-v4-msg/);
+      assert.match(peer.stdout, /chain intact/);
+    });
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve()));
+    fs.rmSync(relayDir, { recursive: true, force: true });
+  }
+
+  // 3. dag_sync gossip backfill across Nostr relays delivers missing parent without resurrecting expired drop
+  const cluster = await startLocalNostrRelayCluster(2);
+  const bBundle = await deriveRoomBundle(inv.secretHex, { version: "v4", saltHex: inv.saltHex });
+  const aliceId = await createIdentity();
+  const baseTs = 1_767_225_600_000;
+  let m0 = null;
+  let m1 = null;
+  try {
+    m0 = createNostrMeshTransport({
+      relays: [cluster[0].url],
+      minAcks: 1,
+      fanout: 1,
+      powBits: 0,
+    });
+    m1 = createNostrMeshTransport({
+      relays: [cluster[1].url],
+      minAcks: 1,
+      fanout: 1,
+      powBits: 0,
+    });
+    const makeEnv = async (kind, text, parents, ts, ttl = null) => {
+      const seq = toHex(randomBytes(12));
+      const exp = ttl ? ts + ttl * 1000 : null;
+      const meta = ttl ? { ttl } : null;
+      const can = canonicalEnvelopeV4({
+        version: 4,
+        kind,
+        alias: "alice",
+        pubFp: aliceId.pubFp,
+        clientSeq: seq,
+        t: text,
+        meta,
+        ttl,
+        expiresAtMs: exp,
+        epoch: 0,
+        parentHashes: parents,
+        ts,
+        encPub: aliceId.encPub,
+        roomFp: bBundle.fingerprint,
+      });
+      const sig = await signEnvelope(aliceId.signKey, can);
+      const env = {
+        v: 4,
+        kind,
+        t: text,
+        alias: "alice",
+        pub: aliceId.pub,
+        pubFp: aliceId.pubFp,
+        encPub: aliceId.encPub,
+        sig,
+        clientSeq: seq,
+        clientNonce: 1,
+        clientPow: "00" + "f".repeat(62),
+        ts,
+        parentHashes: parents,
+        ttl,
+        expiresAtMs: exp,
+        epoch: 0,
+        meta,
+      };
+      env.blockId = computeBlockIdV4(env);
+      return env;
+    };
+
+    const g = await makeEnv("msg", "root-msg", [], baseTs);
+    const child = await makeEnv("msg", "child-msg", [g.blockId], baseTs + 1000);
+    const gSealed = await seal(bBundle.aesKey, g, epochAad(bBundle));
+    const cSealed = await seal(bBundle.aesKey, child, epochAad(bBundle));
+    // Relay 0 has g; Relay 1 only has child
+    await m0.publishSealedBlock({
+      ciphertext: gSealed.ciphertext,
+      iv: gSealed.iv,
+      tagKey: bBundle.tagKey,
+      nowMs: baseTs,
+    });
+    await m1.publishSealedBlock({
+      ciphertext: cSealed.ciphertext,
+      iv: cSealed.iv,
+      tagKey: bBundle.tagKey,
+      nowMs: baseTs + 1000,
+    });
+
+    const aliceDag = createDagLedger();
+    aliceDag.addBlock(
+      {
+        blockId: g.blockId,
+        parentHashes: [],
+        ts: baseTs,
+        clientPow: g.clientPow,
+        expiresAtMs: null,
+        sigValid: true,
+        replayAttack: false,
+      },
+      { nowMs: baseTs, sealed: gSealed },
+    );
+    const dropEnv = await makeEnv("drop", "ephemeral-secret", [g.blockId], baseTs + 500, 1);
+    const dropSealed = await seal(bBundle.aesKey, dropEnv, epochAad(bBundle));
+    aliceDag.addBlock(
+      {
+        blockId: dropEnv.blockId,
+        parentHashes: [g.blockId],
+        ts: baseTs + 500,
+        clientPow: dropEnv.clientPow,
+        expiresAtMs: dropEnv.expiresAtMs,
+        sigValid: true,
+        replayAttack: false,
+      },
+      { nowMs: baseTs + 500, sealed: dropSealed },
+    );
+
+    const bobFetched1 = await m1.fetchSealedBlocks({
+      tagKey: bBundle.tagKey,
+      nowMs: baseTs + 2000,
+    });
+    assert.equal(bobFetched1.blocks.length, 1);
+    const bobDag = createDagLedger();
+    for (const blk of bobFetched1.blocks) {
+      const p = await open(bBundle.aesKey, blk.ciphertext, blk.iv, epochAad(bBundle));
+      const chk = await verifyPayloadEnvelope(p, { roomFp: bBundle.fingerprint });
+      bobDag.addBlock(
+        {
+          blockId: chk.blockId,
+          parentHashes: chk.parentHashes,
+          ts: chk.ts,
+          clientPow: p.clientPow,
+          expiresAtMs: chk.expiresAtMs,
+          sigValid: true,
+          replayAttack: false,
+        },
+        { nowMs: baseTs + 2000, sealed: { ciphertext: blk.ciphertext, iv: blk.iv } },
+      );
+    }
+    const missingBefore = bobDag.getOrderedState().missingParents;
+    assert.deepEqual(missingBefore, [g.blockId]);
+
+    // Expired /drop must NEVER be returned by getSealedForGossip
+    assert.equal(aliceDag.getSealedForGossip(dropEnv.blockId, baseTs + 3000), null);
+
+    // Alice responds to want=[g.blockId] by gossiping sealed g to Relay 1
+    for (const wantId of missingBefore) {
+      const gossip = aliceDag.getSealedForGossip(wantId, baseTs + 3000);
+      assert.ok(gossip);
+      await m1.publishSealedBlock({
+        ciphertext: gossip.ciphertext,
+        iv: gossip.iv,
+        tagKey: bBundle.tagKey,
+        nowMs: baseTs + 3000,
+      });
+    }
+    const bobFetched2 = await m1.fetchSealedBlocks({
+      tagKey: bBundle.tagKey,
+      nowMs: baseTs + 3000,
+    });
+    for (const blk of bobFetched2.blocks) {
+      const p = await open(bBundle.aesKey, blk.ciphertext, blk.iv, epochAad(bBundle));
+      const chk = await verifyPayloadEnvelope(p, { roomFp: bBundle.fingerprint });
+      bobDag.addBlock(
+        {
+          blockId: chk.blockId,
+          parentHashes: chk.parentHashes,
+          ts: chk.ts,
+          clientPow: p.clientPow,
+          expiresAtMs: chk.expiresAtMs,
+          sigValid: true,
+          replayAttack: false,
+        },
+        { nowMs: baseTs + 3000, sealed: { ciphertext: blk.ciphertext, iv: blk.iv } },
+      );
+    }
+    const afterState = bobDag.getOrderedState();
+    assert.deepEqual(afterState.missingParents, []);
+    assert.deepEqual(
+      afterState.ordered.map((n) => n.blockId),
+      [g.blockId, child.blockId],
+    );
+  } finally {
+    m0?.close();
+    m1?.close();
+    wipeBundle(bBundle);
+    wipeIdentity(aliceId);
+    await Promise.all(cluster.map((r) => r.close()));
   }
 });

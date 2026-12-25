@@ -42,6 +42,7 @@ import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Arrays
 import java.util.Base64
 import java.util.Locale
 import javax.crypto.Cipher
@@ -62,7 +63,12 @@ data class NwcConfig(
   val secret: String,
   val clientPubkey: String,
   val lud16: String? = null,
-)
+  val secretBytes: ByteArray = ByteArray(0),
+) {
+  fun wipe() {
+    Arrays.fill(secretBytes, 0)
+  }
+}
 
 data class NwcInfo(
   val capabilities: List<String> = emptyList(),
@@ -349,6 +355,7 @@ object NwcClient {
     }
     require(HEX64_RE.matches(secret)) { "Invalid NWC secret — expected 64-character hex" }
     val clientPubkey = getPublicKeyHex(secret)
+    val secretBytes = CryptoEngine.fromHex(secret)
     return NwcConfig(
       uri = trimmed,
       walletPubkey = walletPubkey,
@@ -357,6 +364,7 @@ object NwcClient {
       secret = secret,
       clientPubkey = clientPubkey,
       lud16 = lud16,
+      secretBytes = secretBytes,
     )
   }
 

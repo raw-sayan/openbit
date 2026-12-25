@@ -518,6 +518,78 @@ class CryptoParityTest {
         nostrVec["sampleIv"]!!.jsonPrimitive.content,
       ),
     )
+
+    // 6. Phase 2 v4-invite, PayloadV4, PCS ECIES wrap/ratchet, and DAG topological sort
+    val invVec = doc["v4Invite"]!!.jsonObject
+    val invSecret = invVec["secretHex"]!!.jsonPrimitive.content
+    val invSalt = invVec["saltHex"]!!.jsonPrimitive.content
+    val invUri = invVec["inviteUri"]!!.jsonPrimitive.content
+    assertEquals(invUri, CryptoEngine.encodeV4Invite(invSecret, invSalt))
+    val parsedInv = CryptoEngine.parseV4Invite(invUri)
+    assertNotNull(parsedInv)
+    assertEquals(invSecret, parsedInv!!.secretHex)
+    assertEquals(invSalt, parsedInv.saltHex)
+
+    val p4Vec = doc["payloadV4"]!!.jsonObject
+    val p4Obj = p4Vec["payloadObj"]!!.jsonObject
+    val p4RoomFp = p4Vec["roomFp"]!!.jsonPrimitive.content
+    assertEquals(p4Vec["canonicalPayloadV4"]!!.jsonPrimitive.content, CryptoEngine.canonicalPayloadV4(p4Obj))
+    assertEquals(p4Vec["blockId"]!!.jsonPrimitive.content, CryptoEngine.computeBlockIdV4(p4Obj))
+    val v4Res = CryptoEngine.verifyPayloadEnvelope(p4Obj, p4RoomFp)
+    assertTrue(v4Res.valid)
+    assertEquals(4, v4Res.version)
+    assertEquals(p4Vec["blockId"]!!.jsonPrimitive.content, v4Res.blockId)
+
+    val pcsVec = doc["pcsRekey"]!!.jsonObject
+    val wrapOut = CryptoEngine.eciesWrapSeed(
+      seedBytes = CryptoEngine.fromHex(pcsVec["epochSeedHex"]!!.jsonPrimitive.content),
+      recipientEncPubB64 = pcsVec["recipientEncPub"]!!.jsonPrimitive.content,
+      senderPubFp = pcsVec["senderPubFp"]!!.jsonPrimitive.content,
+      recipientPubFp = pcsVec["recipientPubFp"]!!.jsonPrimitive.content,
+      nextEpoch = pcsVec["nextEpoch"]!!.jsonPrimitive.int,
+      roomFp = pcsVec["roomFp"]!!.jsonPrimitive.content,
+      ephPrivOverride = CryptoEngine.fromHex(pcsVec["ephPrivHex"]!!.jsonPrimitive.content),
+      ivOverride = CryptoEngine.fromHex(pcsVec["ivHex"]!!.jsonPrimitive.content),
+    )
+    val expectedWrap = pcsVec["wrap"]!!.jsonObject
+    assertEquals(expectedWrap["epk"]!!.jsonPrimitive.content, wrapOut.epk)
+    assertEquals(expectedWrap["iv"]!!.jsonPrimitive.content, wrapOut.iv)
+    assertEquals(expectedWrap["ct"]!!.jsonPrimitive.content, wrapOut.ct)
+
+    val unwrappedSeed = CryptoEngine.eciesUnwrapSeed(
+      wrap = wrapOut,
+      recipientEncPrivBytes = CryptoEngine.fromHex(pcsVec["recipientEncPrivHex"]!!.jsonPrimitive.content),
+      senderPubFp = pcsVec["senderPubFp"]!!.jsonPrimitive.content,
+      recipientPubFp = pcsVec["recipientPubFp"]!!.jsonPrimitive.content,
+      nextEpoch = pcsVec["nextEpoch"]!!.jsonPrimitive.int,
+      roomFp = pcsVec["roomFp"]!!.jsonPrimitive.content,
+    )
+    assertNotNull(unwrappedSeed)
+    assertEquals(pcsVec["epochSeedHex"]!!.jsonPrimitive.content, CryptoEngine.toHex(unwrappedSeed!!))
+
+    val pcsE1 = CryptoEngine.ratchetBundlePcs(creds.bundle, 1, unwrappedSeed)
+    assertEquals(pcsVec["pcsE1AesHex"]!!.jsonPrimitive.content, CryptoEngine.toHex(pcsE1.aesKeyBytes))
+    assertEquals(pcsVec["pcsE1RatchetHex"]!!.jsonPrimitive.content, CryptoEngine.toHex(pcsE1.ratchetKeyBytes))
+
+    val dagVec = doc["dagSort"]!!.jsonObject
+    val inputDagNodes = dagVec["inputNodes"]!!.jsonArray.map { el ->
+      val o = el.jsonObject
+      io.openbit.state.DagNode(
+        blockId = o["blockId"]!!.jsonPrimitive.content,
+        parentHashes = o["parentHashes"]!!.jsonArray.map { it.jsonPrimitive.content },
+        ts = o["ts"]!!.jsonPrimitive.long,
+        clientPow = o["clientPow"]!!.jsonPrimitive.content,
+      )
+    }
+    val dagSorted = io.openbit.state.DagLedger.sortDagNodes(inputDagNodes)
+    assertEquals(
+      dagVec["expectedOrder"]!!.jsonArray.map { it.jsonPrimitive.content },
+      dagSorted.ordered.map { it.blockId },
+    )
+    assertEquals(
+      dagVec["expectedTips"]!!.jsonArray.map { it.jsonPrimitive.content },
+      dagSorted.tips,
+    )
   }
 
   @Test

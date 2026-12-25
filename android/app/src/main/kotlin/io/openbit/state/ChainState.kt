@@ -6,6 +6,8 @@ import io.openbit.btc.LightningResult
 import io.openbit.btc.MAX_BTC_SATS
 import io.openbit.btc.SettlementState
 import io.openbit.crypto.CryptoEngine
+import io.openbit.crypto.EciesWrap
+import io.openbit.crypto.IdentityKeys
 import io.openbit.crypto.RoomBundle
 import io.openbit.net.RawBlock
 import kotlinx.serialization.Serializable
@@ -43,6 +45,28 @@ data class PayloadV2(
   val meta: JsonObject? = null,
 )
 
+@Serializable
+data class PayloadV4(
+  val v: Int = 4,
+  val kind: String,
+  val t: String,
+  val alias: String,
+  val pub: String,
+  val pubFp: String,
+  val encPub: String? = null,
+  val sig: String,
+  val clientSeq: String,
+  val clientNonce: Int,
+  val clientPow: String,
+  val ts: Long,
+  val parentHashes: List<String> = emptyList(),
+  val ttl: Int? = null,
+  val expiresAtMs: Long? = null,
+  val epoch: Int = 0,
+  val meta: JsonObject? = null,
+  val blockId: String? = null,
+)
+
 data class DecodedBlock(
   val id: String,
   val height: Long,
@@ -69,6 +93,10 @@ data class DecodedBlock(
   val sigValid: Boolean = false,
   val replayAttack: Boolean = false,
   val aliasConflict: Boolean = false,
+  val blockId: String? = null,
+  val parentHashes: List<String> = emptyList(),
+  val encPub: String? = null,
+  val expiresAtMs: Long? = null,
 )
 
 data class PeerInfo(
@@ -125,6 +153,7 @@ data class FoldedChainState(
   val burnedHeights: Set<Long>,
   val conflictHeights: Set<Long>,
   val hiddenInvalidCount: Int = 0,
+  val encPubs: Map<String, String> = emptyMap(),
 )
 
 data class DecodeBatchResult(
@@ -150,13 +179,229 @@ data class TargetKeyStatus(
   val safetyNumber: String? = null,
 )
 
+data class DagNode(
+  val blockId: String,
+  val parentHashes: List<String> = emptyList(),
+  val ts: Long = 0L,
+  val clientPow: String = "",
+  val expiresAtMs: Long? = null,
+  val sigValid: Boolean = true,
+  val replayAttack: Boolean = false,
+)
+
+data class DagSortResult(
+  val ordered: List<DagNode>,
+  val tips: List<String>,
+  val missingParents: List<String>,
+)
+
+class DagLedger {
+  private val HEX64_RE = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
+  private val nodes = LinkedHashMap<String, DagNode>()
+  val burnedHashes = LinkedHashMap<String, Long>()
+  private val sealedCache = LinkedHashMap<String, Triple<String, String, Long?>>()
+
+  companion object {
+    private val HEX64 = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
+
+    fun countHexLeadingZeroBits(hex: String?): Int {
+      val s = hex.orEmpty()
+      var bits = 0
+      for (ch in s) {
+        val nib = ch.digitToIntOrNull(16) ?: break
+        if (nib == 0) {
+          bits += 4
+        } else {
+          bits += Integer.numberOfLeadingZeros(nib) - 28
+          break
+        }
+      }
+      return bits
+    }
+
+    fun compareDagNodes(a: DagNode, b: DagNode): Int {
+      if (a.ts != b.ts) return a.ts.compareTo(b.ts)
+      val aWork = countHexLeadingZeroBits(a.clientPow)
+      val bWork = countHexLeadingZeroBits(b.clientPow)
+      if (aWork != bWork) return bWork.compareTo(aWork)
+      return a.blockId.compareTo(b.blockId)
+    }
+
+    fun sortDagNodes(
+      nodesList: List<DagNode>,
+      burnedSet: Set<String> = emptySet(),
+    ): DagSortResult {
+      val nodeMap = LinkedHashMap<String, DagNode>()
+      for (n in nodesList) {
+        val id = n.blockId.lowercase(Locale.US)
+        if (!HEX64.matches(id)) continue
+        if (!nodeMap.containsKey(id)) {
+          nodeMap[id] = n.copy(blockId = id)
+        }
+      }
+
+      val children = LinkedHashMap<String, MutableList<String>>()
+      val inDegree = LinkedHashMap<String, Int>()
+      val missingSet = LinkedHashSet<String>()
+      for (id in nodeMap.keys) {
+        children[id] = ArrayList()
+        inDegree[id] = 0
+      }
+
+      for ((id, node) in nodeMap) {
+        val seenParents = HashSet<String>()
+        for (rawP in node.parentHashes) {
+          val p = rawP.lowercase(Locale.US)
+          if (!HEX64.matches(p) || p == id || !seenParents.add(p)) continue
+          if (nodeMap.containsKey(p)) {
+            children[p]!!.add(id)
+            inDegree[id] = (inDegree[id] ?: 0) + 1
+          } else if (!burnedSet.contains(p)) {
+            missingSet.add(p)
+          }
+        }
+      }
+
+      val ready = ArrayList<DagNode>()
+      for ((id, deg) in inDegree) {
+        if (deg == 0) ready.add(nodeMap[id]!!)
+      }
+      ready.sortWith { a, b -> compareDagNodes(a, b) }
+
+      val ordered = ArrayList<DagNode>(nodeMap.size)
+      while (ready.isNotEmpty()) {
+        val cur = ready.removeAt(0)
+        ordered.add(cur)
+        for (childId in children[cur.blockId].orEmpty()) {
+          val nextDeg = (inDegree[childId] ?: 1) - 1
+          inDegree[childId] = nextDeg
+          if (nextDeg == 0) {
+            val childNode = nodeMap[childId]!!
+            var lo = 0
+            var hi = ready.size
+            while (lo < hi) {
+              val mid = (lo + hi) ushr 1
+              if (compareDagNodes(ready[mid], childNode) <= 0) lo = mid + 1 else hi = mid
+            }
+            ready.add(lo, childNode)
+          }
+        }
+      }
+
+      val orderedSet = ordered.mapTo(HashSet()) { it.blockId }
+      val tips = ordered
+        .filter { n -> children[n.blockId].orEmpty().all { it !in orderedSet } }
+        .sortedWith { a, b -> compareDagNodes(b, a) }
+        .map { it.blockId }
+
+      return DagSortResult(
+        ordered = ordered,
+        tips = tips,
+        missingParents = missingSet.sorted(),
+      )
+    }
+  }
+
+  fun isBurnedOrExpired(
+    blockId: String,
+    expiresAtMs: Long? = null,
+    nowMs: Long = System.currentTimeMillis(),
+  ): Boolean {
+    val id = blockId.lowercase(Locale.US)
+    if (!HEX64_RE.matches(id)) return false
+    if (burnedHashes.containsKey(id)) return true
+    if (expiresAtMs != null && nowMs >= expiresAtMs) {
+      burnedHashes[id] = expiresAtMs
+      sealedCache.remove(id)
+      nodes.remove(id)
+      return true
+    }
+    return false
+  }
+
+  fun addBlock(
+    node: DagNode,
+    nowMs: Long = System.currentTimeMillis(),
+    ciphertext: String? = null,
+    iv: String? = null,
+  ): Boolean {
+    val id = node.blockId.lowercase(Locale.US)
+    if (!HEX64_RE.matches(id)) return false
+    if (!node.sigValid || node.replayAttack) return false
+    if (isBurnedOrExpired(id, node.expiresAtMs, nowMs)) return false
+    if (nodes.containsKey(id)) return false
+    if (node.parentHashes.any { it.equals(id, ignoreCase = true) }) return false
+    nodes[id] = node.copy(blockId = id)
+    if (!ciphertext.isNullOrEmpty() && !iv.isNullOrEmpty()) {
+      sealedCache[id] = Triple(ciphertext, iv, node.expiresAtMs)
+    }
+    return true
+  }
+
+  fun purgeExpired(nowMs: Long = System.currentTimeMillis()): List<String> {
+    val purged = ArrayList<String>()
+    val iter = nodes.entries.iterator()
+    while (iter.hasNext()) {
+      val (id, node) = iter.next()
+      val exp = node.expiresAtMs
+      if (exp != null && nowMs >= exp) {
+        burnedHashes[id] = exp
+        iter.remove()
+        sealedCache.remove(id)
+        purged.add(id)
+      }
+    }
+    val scIter = sealedCache.entries.iterator()
+    while (scIter.hasNext()) {
+      val (id, entry) = scIter.next()
+      val exp = entry.third
+      if (exp != null && nowMs >= exp) {
+        burnedHashes[id] = exp
+        scIter.remove()
+      }
+    }
+    return purged
+  }
+
+  fun getOrderedState(): DagSortResult =
+    sortDagNodes(nodes.values.toList(), burnedHashes.keys)
+
+  fun getParentHashes(maxParents: Int = 4): List<String> =
+    getOrderedState().tips.take(maxParents).sorted()
+
+  fun getSealedForGossip(
+    blockId: String,
+    nowMs: Long = System.currentTimeMillis(),
+  ): Pair<String, String>? {
+    val id = blockId.lowercase(Locale.US)
+    if (burnedHashes.containsKey(id)) return null
+    val entry = sealedCache[id] ?: return null
+    val exp = entry.third
+    if (exp != null && nowMs >= exp) {
+      burnedHashes[id] = exp
+      sealedCache.remove(id)
+      nodes.remove(id)
+      return null
+    }
+    return entry.first to entry.second
+  }
+
+  fun nodeCount(): Int = nodes.size
+
+  fun wipe() {
+    nodes.clear()
+    burnedHashes.clear()
+    sealedCache.clear()
+  }
+}
+
 object ChainEngine {
   private val json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
   }
 
-  private val HIDDEN_CONTROL_KINDS = setOf("react", "vote", "rsvp", "settle", "ack", "rekey")
+  private val HIDDEN_CONTROL_KINDS = setOf("react", "vote", "rsvp", "settle", "ack", "rekey", "dag_sync")
 
   fun decodeRawBlocksWithRatchet(
     rows: List<RawBlock>,
@@ -168,6 +413,8 @@ object ChainEngine {
     priorEpochKeys: Map<Int, GraceKey> = emptyMap(),
     seenSenderSeq: MutableSet<String>? = null,
     allowLegacyV2: Boolean = false,
+    myIdentity: IdentityKeys? = null,
+    burnedHashes: MutableMap<String, Long>? = null,
   ): DecodeBatchResult {
     val ordered = rows.sortedBy { it.height }
     var activeBundle = bundle
@@ -261,19 +508,20 @@ object ChainEngine {
         continue
       }
 
-      val v = parsedObj["v"]?.jsonPrimitive?.intOrNull
-      if (v == 2 || v == 3) {
-        val kind = parsedObj["kind"]?.jsonPrimitive?.contentOrNull ?: row.kind
-        val text = parsedObj["t"]?.jsonPrimitive?.contentOrNull ?: ""
-        val alias = parsedObj["alias"]?.jsonPrimitive?.contentOrNull ?: row.alias
-        val pub = parsedObj["pub"]?.jsonPrimitive?.contentOrNull
-        val sig = parsedObj["sig"]?.jsonPrimitive?.contentOrNull
-        val clientSeq = parsedObj["clientSeq"]?.jsonPrimitive?.contentOrNull
-        val clientNonce = parsedObj["clientNonce"]?.jsonPrimitive?.intOrNull
-        val clientPow = parsedObj["clientPow"]?.jsonPrimitive?.contentOrNull
-        val ttl = parsedObj["ttl"]?.jsonPrimitive?.intOrNull
-        val payloadEpoch = parsedObj["epoch"]?.jsonPrimitive?.intOrNull
-        val innerTsMs = parsedObj["ts"]?.jsonPrimitive?.longOrNull
+      val vPrim = parsedObj["v"] as? JsonPrimitive
+      val v = if (vPrim != null && !vPrim.isString) vPrim.intOrNull else null
+      if (v == 2 || v == 3 || v == 4) {
+        val kind = (parsedObj["kind"] as? JsonPrimitive)?.contentOrNull ?: row.kind
+        val text = (parsedObj["t"] as? JsonPrimitive)?.contentOrNull ?: ""
+        val alias = (parsedObj["alias"] as? JsonPrimitive)?.contentOrNull ?: row.alias
+        val pub = (parsedObj["pub"] as? JsonPrimitive)?.contentOrNull
+        val sig = (parsedObj["sig"] as? JsonPrimitive)?.contentOrNull
+        val clientSeq = (parsedObj["clientSeq"] as? JsonPrimitive)?.contentOrNull
+        val clientNonce = (parsedObj["clientNonce"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+        val clientPow = (parsedObj["clientPow"] as? JsonPrimitive)?.contentOrNull
+        val ttl = (parsedObj["ttl"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+        val payloadEpoch = (parsedObj["epoch"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+        val innerTsMs = (parsedObj["ts"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
         val effectiveCreatedAt = if (innerTsMs != null && innerTsMs > 0L) {
           Instant.ofEpochMilli(innerTsMs).toString()
         } else {
@@ -289,6 +537,22 @@ object ChainEngine {
           roomKdfVersion = activeBundle.kdfVersion,
         )
         val derivedFp = sigCheck.derivedPubFp
+        val blockId = sigCheck.blockId
+          ?: if (Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE).matches(row.id)) row.id.lowercase(Locale.US) else null
+        val expiresAtMs = sigCheck.expiresAtMs
+          ?: if (ttl != null && ttl > 0 && innerTsMs != null && innerTsMs > 0L) {
+            innerTsMs + ttl.toLong() * 1000L
+          } else {
+            null
+          }
+
+        if (blockId != null && burnedHashes != null) {
+          if (burnedHashes.containsKey(blockId) || (expiresAtMs != null && nowMs >= expiresAtMs)) {
+            burnedHashes[blockId] = expiresAtMs ?: nowMs
+            continue
+          }
+        }
+
         var replayAttack = false
         if (sigCheck.valid && derivedFp != null && !clientSeq.isNullOrEmpty()) {
           val seqKey = "$derivedFp:$clientSeq"
@@ -322,11 +586,14 @@ object ChainEngine {
             clientPow = clientPow,
             sigValid = sigValid,
             replayAttack = replayAttack,
+            blockId = blockId,
+            parentHashes = sigCheck.parentHashes,
+            encPub = sigCheck.encPub,
+            expiresAtMs = expiresAtMs,
           ),
         )
 
-        val nextEpoch = meta?.get("nextEpoch")?.jsonPrimitive?.intOrNull
-        val seed = meta?.get("seed")?.jsonPrimitive?.contentOrNull
+        val nextEpoch = (meta?.get("nextEpoch") as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
         if (
           !openedWithGrace &&
           !replayAttack &&
@@ -334,28 +601,69 @@ object ChainEngine {
           sigValid &&
           (payloadEpoch ?: 0) == activeBundle.epoch &&
           nextEpoch != null &&
-          seed != null &&
-          seed.length in 8..128 &&
           nextEpoch > activeBundle.epoch &&
           nextEpoch <= activeBundle.epoch + 16
         ) {
-          val prevGrace = GraceKey(
-            aesKeyBytes = activeBundle.aesKeyBytes.copyOf(),
-            aad = currentAad,
-            epoch = activeBundle.epoch,
-          )
-          activeGrace = prevGrace
-          epochMap[activeBundle.epoch] = prevGrace
-          while (epochMap.size > 3) {
-            val oldestKey = epochMap.keys.firstOrNull() ?: break
-            epochMap.remove(oldestKey)?.wipe()
+          val rekeyMode = (meta.get("mode") as? JsonPrimitive)?.contentOrNull
+          val wrapsObj = meta.get("wraps") as? JsonObject
+          if (rekeyMode == "pcs" && wrapsObj != null && myIdentity != null && derivedFp != null) {
+            val myWrapObj = wrapsObj[myIdentity.pubFp.lowercase(Locale.US)] as? JsonObject
+            if (myWrapObj != null) {
+              val epk = (myWrapObj["epk"] as? JsonPrimitive)?.contentOrNull
+              val ivW = (myWrapObj["iv"] as? JsonPrimitive)?.contentOrNull
+              val ctW = (myWrapObj["ct"] as? JsonPrimitive)?.contentOrNull
+              if (!epk.isNullOrEmpty() && !ivW.isNullOrEmpty() && !ctW.isNullOrEmpty()) {
+                val seedBytes = CryptoEngine.eciesUnwrapSeed(
+                  EciesWrap(epk = epk, iv = ivW, ct = ctW),
+                  myIdentity.encPrivBytes,
+                  senderPubFp = derivedFp,
+                  recipientPubFp = myIdentity.pubFp,
+                  nextEpoch = nextEpoch,
+                  roomFp = activeBundle.fingerprint,
+                )
+                if (seedBytes != null) {
+                  try {
+                    val prevGrace = GraceKey(
+                      aesKeyBytes = activeBundle.aesKeyBytes.copyOf(),
+                      aad = currentAad,
+                      epoch = activeBundle.epoch,
+                    )
+                    activeGrace = prevGrace
+                    epochMap[activeBundle.epoch] = prevGrace
+                    while (epochMap.size > 3) {
+                      val oldestKey = epochMap.keys.firstOrNull() ?: break
+                      epochMap.remove(oldestKey)?.wipe()
+                    }
+                    activeBundle = CryptoEngine.ratchetBundlePcs(activeBundle, nextEpoch, seedBytes)
+                    ratcheted = true
+                  } finally {
+                    Arrays.fill(seedBytes, 0)
+                  }
+                }
+              }
+            }
+          } else {
+            val seed = (meta.get("seed") as? JsonPrimitive)?.contentOrNull
+            if (seed != null && seed.length in 8..128) {
+              val prevGrace = GraceKey(
+                aesKeyBytes = activeBundle.aesKeyBytes.copyOf(),
+                aad = currentAad,
+                epoch = activeBundle.epoch,
+              )
+              activeGrace = prevGrace
+              epochMap[activeBundle.epoch] = prevGrace
+              while (epochMap.size > 3) {
+                val oldestKey = epochMap.keys.firstOrNull() ?: break
+                epochMap.remove(oldestKey)?.wipe()
+              }
+              activeBundle = CryptoEngine.ratchetBundle(activeBundle, nextEpoch, seed)
+              ratcheted = true
+            }
           }
-          activeBundle = CryptoEngine.ratchetBundle(activeBundle, nextEpoch, seed)
-          ratcheted = true
         }
       } else {
         // Legacy v1 payload: explicitly unauthenticated (sigValid = false)
-        val text = parsedObj["t"]?.jsonPrimitive?.contentOrNull ?: ""
+        val text = (parsedObj["t"] as? JsonPrimitive)?.contentOrNull ?: ""
         val meta = parsedObj["meta"] as? JsonObject
         out.add(
           DecodedBlock(
@@ -401,6 +709,7 @@ object ChainEngine {
     verifiedPeers: Set<String> = emptySet(),
   ): FoldedChainState {
     val peers = LinkedHashMap<String, PeerInfo>()
+    val encPubs = LinkedHashMap<String, String>()
     if (myPubFp != null && myAlias != null) {
       peers[myPubFp] = PeerInfo(myAlias, myPubFp, "")
     }
@@ -430,6 +739,9 @@ object ChainEngine {
 
       if (!b.sealed && b.height > 0 && !b.pubFp.isNullOrEmpty()) {
         peers[b.pubFp] = PeerInfo(b.alias, b.pubFp, b.createdAt)
+        if (!b.encPub.isNullOrEmpty()) {
+          encPubs[b.pubFp.lowercase(Locale.US)] = b.encPub
+        }
         val aliasKey = b.alias.lowercase(Locale.US)
         val prevOwner = aliasOwner[aliasKey]
         if (prevOwner == null) {
@@ -441,7 +753,9 @@ object ChainEngine {
 
       if (b.shredded && b.height > 0) burnedHeights.add(b.height)
       val ttlSec = b.ttl ?: b.meta?.get("ttl")?.jsonPrimitive?.intOrNull
-      if (ttlSec != null && ttlSec > 0 && b.height > 0) {
+      if (b.expiresAtMs != null && nowMs >= b.expiresAtMs && b.height > 0) {
+        burnedHeights.add(b.height)
+      } else if (ttlSec != null && ttlSec > 0 && b.height > 0) {
         val created = parseIsoMillis(b.createdAt)
         if (created != null && nowMs >= created + ttlSec * 1000L) {
           burnedHeights.add(b.height)
@@ -575,6 +889,7 @@ object ChainEngine {
       burnedHeights = burnedHeights,
       conflictHeights = conflictHeights,
       hiddenInvalidCount = hiddenInvalidCount,
+      encPubs = encPubs,
     )
   }
 

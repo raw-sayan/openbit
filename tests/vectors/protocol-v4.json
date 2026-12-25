@@ -98,5 +98,110 @@
     "sampleCiphertext": "Y3Q=",
     "sampleIv": "aXY=",
     "innerPayloadHash": "53c970a6d57c569af1654b865b635943f0854af25cc6151be3cd357be0394dad"
+  },
+  "v4Invite": {
+    "secretHex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "saltHex": "00112233445566778899aabbccddeeff",
+    "inviteUri": "openbit://BAEjRWeJq83vASNFZ4mrze8BI0VniavN7wEjRWeJq83vABEiM0RVZneImaq7zN3u_7uE7jk"
+  },
+  "payloadV4": {
+    "payloadObj": {
+      "v": 4,
+      "kind": "drop",
+      "t": "burn secret",
+      "alias": "kazo42",
+      "pub": "BHyJBz6LW91a1F7Ln8fc6TXHpThgyKX0CC9Lz+usviaUSxvzfGI1IcUGD4Srvq5i8y4xryxwGCgp6R049yxUXXo=",
+      "pubFp": "df2bb4239d354d48e6197b4f0407575e3663649237f225a86f30caf136a721b5",
+      "encPub": "eaYx7t4b+cmPEgMs3q3Q56B5OY/HhriMyEbsia+FpRo=",
+      "sig": "4Hl5bgEP6lxbjh4F1f/eJkl2SwJwQeDcjul6kz0wtGd5B/lqLkIybY+aPs3pSmsGQMdSIHHJTOQUkIak7RZl5g==",
+      "clientSeq": "seqv4_vec_01",
+      "clientNonce": 7,
+      "clientPow": "000faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ts": 1767225600000,
+      "parentHashes": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "ttl": 300,
+      "expiresAtMs": 1767225900000,
+      "epoch": 1,
+      "meta": {
+        "z": 1,
+        "a": {
+          "c": 3,
+          "b": 2
+        }
+      }
+    },
+    "roomFp": "f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed",
+    "canonicalEnvelopeV4": "[4,\"drop\",\"kazo42\",\"df2bb4239d354d48e6197b4f0407575e3663649237f225a86f30caf136a721b5\",\"seqv4_vec_01\",\"burn secret\",{\"a\":{\"b\":2,\"c\":3},\"z\":1},300,1767225900000,1,[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],1767225600000,\"eaYx7t4b+cmPEgMs3q3Q56B5OY/HhriMyEbsia+FpRo=\",\"f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed\"]",
+    "canonicalPayloadV4": "{\"alias\":\"kazo42\",\"clientNonce\":7,\"clientPow\":\"000faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"clientSeq\":\"seqv4_vec_01\",\"encPub\":\"eaYx7t4b+cmPEgMs3q3Q56B5OY/HhriMyEbsia+FpRo=\",\"epoch\":1,\"expiresAtMs\":1767225900000,\"kind\":\"drop\",\"meta\":{\"a\":{\"b\":2,\"c\":3},\"z\":1},\"parentHashes\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],\"pub\":\"BHyJBz6LW91a1F7Ln8fc6TXHpThgyKX0CC9Lz+usviaUSxvzfGI1IcUGD4Srvq5i8y4xryxwGCgp6R049yxUXXo=\",\"pubFp\":\"df2bb4239d354d48e6197b4f0407575e3663649237f225a86f30caf136a721b5\",\"sig\":\"4Hl5bgEP6lxbjh4F1f/eJkl2SwJwQeDcjul6kz0wtGd5B/lqLkIybY+aPs3pSmsGQMdSIHHJTOQUkIak7RZl5g==\",\"t\":\"burn secret\",\"ts\":1767225600000,\"ttl\":300,\"v\":4}",
+    "blockId": "7223bf0e04f51057b0440c9377c7a505d98223c8c4928cd8ec0f21c33af2fde1"
+  },
+  "pcsRekey": {
+    "senderPubFp": "1111111111111111111111111111111111111111111111111111111111111111",
+    "recipientPubFp": "df2bb4239d354d48e6197b4f0407575e3663649237f225a86f30caf136a721b5",
+    "recipientEncPub": "eaYx7t4b+cmPEgMs3q3Q56B5OY/HhriMyEbsia+FpRo=",
+    "recipientEncPrivHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "ephPrivHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "ivHex": "101112131415161718191a1b",
+    "nextEpoch": 2,
+    "roomFp": "f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed",
+    "epochSeedHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "wrap": {
+      "epk": "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=",
+      "iv": "EBESExQVFhcYGRob",
+      "ct": "6tft0nx2+hSjUabgxeOkjCqz4wmlCiqoXPfQjYm3fjBFNor6s+vQp1CZ4P+kOMLh"
+    },
+    "pcsE1AesHex": "96041c59bee25d5e61f5a5ebcca68da5867f2b363c169a041d2f1e09168988c6",
+    "pcsE1RatchetHex": "019a60cd818e36e2623336b97756d5116ea8d4502aab6b4379796ce9b47eae8e"
+  },
+  "dagSort": {
+    "inputNodes": [
+      {
+        "blockId": "5555555555555555555555555555555555555555555555555555555555555555",
+        "parentHashes": [
+          "2222222222222222222222222222222222222222222222222222222222222222",
+          "4444444444444444444444444444444444444444444444444444444444444444"
+        ],
+        "ts": 4000,
+        "clientPow": "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      {
+        "blockId": "3333333333333333333333333333333333333333333333333333333333333333",
+        "parentHashes": ["1111111111111111111111111111111111111111111111111111111111111111"],
+        "ts": 2000,
+        "clientPow": "00ffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "blockId": "2222222222222222222222222222222222222222222222222222222222222222",
+        "parentHashes": ["1111111111111111111111111111111111111111111111111111111111111111"],
+        "ts": 3000,
+        "clientPow": "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      {
+        "blockId": "4444444444444444444444444444444444444444444444444444444444444444",
+        "parentHashes": ["1111111111111111111111111111111111111111111111111111111111111111"],
+        "ts": 2000,
+        "clientPow": "000faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "blockId": "1111111111111111111111111111111111111111111111111111111111111111",
+        "parentHashes": [],
+        "ts": 1000,
+        "clientPow": "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      }
+    ],
+    "expectedOrder": [
+      "1111111111111111111111111111111111111111111111111111111111111111",
+      "4444444444444444444444444444444444444444444444444444444444444444",
+      "3333333333333333333333333333333333333333333333333333333333333333",
+      "2222222222222222222222222222222222222222222222222222222222222222",
+      "5555555555555555555555555555555555555555555555555555555555555555"
+    ],
+    "expectedTips": [
+      "5555555555555555555555555555555555555555555555555555555555555555",
+      "3333333333333333333333333333333333333333333333333333333333333333"
+    ]
   }
 }
