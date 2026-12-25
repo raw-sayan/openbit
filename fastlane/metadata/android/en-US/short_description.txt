@@ -1,0 +1,1 @@
+End-to-end encrypted group chat and Bitcoin/Lightning settlement over Tor

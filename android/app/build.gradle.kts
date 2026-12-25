@@ -7,6 +7,7 @@ plugins {
 android {
   namespace = "io.openbit"
   compileSdk = 35
+  buildToolsVersion = "36.0.0"
   defaultConfig {
     applicationId = "io.openbit"
     minSdk = 26
@@ -18,9 +19,17 @@ android {
     }
   }
 
+  dependenciesInfo {
+    includeInApk = false
+    includeInBundle = false
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = false
+      vcsInfo {
+        include = false
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
@@ -36,6 +45,9 @@ android {
   }
 
   packaging {
+    jniLibs {
+      keepDebugSymbols += "**/*.so"
+    }
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
       excludes += "/META-INF/versions/9/OSGI-INF/MANIFEST.MF"

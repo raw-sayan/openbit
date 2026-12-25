@@ -1,0 +1,10 @@
+OpenBit is an MIT-licensed, end-to-end encrypted group chat and Bitcoin/Lightning settlement client that runs over Tor without requiring a central server.
+
+Key features:
+- Zero-server default transport: Multi-relay Nostr mesh over built-in Tor (tor-android), using ephemeral per-message outer keys, +/-300s timestamp jitter, and daily rotated room tags.
+- Cryptographic rooms & Merkle-DAG sync: Self-certifying openbit:// invites, Argon2id + HKDF-SHA256 key derivation, AES-256-GCM fixed-bucket padded payloads, per-session ECDSA P-256 message signatures, Merkle-DAG (PayloadV4) merging, per-peer X25519 ECIES /rekey, and TTL /drop anti-resurrection.
+- Censorship resistance & offline mesh: Optional obfs4/Snowflake Tor bridges, optional Tor v3 .onion rendezvous, and opt-in offline Bluetooth Low Energy (BLE) multi-hop gossip mesh (zero Bluetooth permissions requested at default startup).
+- Optional custom backends: Supports self-hosted blind relays (relay/server.mjs) and optional Supabase backends.
+- Bitcoin-only settlement: Mainnet Bech32/Bech32m (bc1q/bc1p) addresses, BOLT-11 Lightning invoices, split bills, Nostr Wallet Connect (NWC) credentials stored in Android Keystore, and multi-mirror Esplora / Electrum / Bitcoin Core RPC verification over Tor.
+- Local privacy hardening: Screen capture protection (FLAG_SECURE), allowBackup disabled, background auto-lock, and instant /lock and /nuke key wipe.
+- Reproducible builds: Pinned toolchain versions and deterministic release APK packaging documented in docs/REPRODUCIBLE_BUILDS.md.

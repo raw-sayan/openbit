@@ -1,0 +1,4 @@
+- Decentralized multi-relay Nostr mesh transport over built-in Tor
+- Merkle-DAG (PayloadV4) merging, self-certifying invites, and per-peer ECIES /rekey
+- Opt-in offline BLE gossip mesh, Tor bridges/.onion rendezvous, and multi-node BTC checks
+- Pinned toolchain versions and deterministic reproducible release APK packaging

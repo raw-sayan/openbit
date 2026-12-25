@@ -69,7 +69,7 @@ openbit setup
 ### Verify APK Checksum
 
 ```sh
-sha256sum -c apk/SHA256SUMS.txt
+(cd apk && sha256sum -c SHA256SUMS.txt)
 ```
 
 ### App Screenshots
@@ -89,6 +89,8 @@ cd android
 ./gradlew testDebugUnitTest assembleDebug
 # Output: android/app/build/outputs/apk/debug/app-debug.apk
 ```
+
+For deterministic unsigned release builds, signature/ZIP-entry verification against `apk/openbit-stealth.apk`, multi-mirror sync (**GitHub + Codeberg + Radicle**), and **F-Droid / Obtainium** metadata (`fastlane/metadata/android/`), see [docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md).
 
 ---
 
