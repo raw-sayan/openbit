@@ -70,6 +70,8 @@ fun RoomsSheet(
   onJoinRoom: (roomInput: String, passcode: String, nick: String) -> Unit,
   onSetTorMode: (TorMode) -> Unit,
   onToggleBleMesh: (Boolean) -> Unit = {},
+  onOpenAppSettings: () -> Unit = {},
+  onOpenLocationSettings: () -> Unit = {},
   onToggleOnionRendezvous: (Boolean) -> Unit = {},
 ) {
   val context = LocalContext.current
@@ -358,12 +360,13 @@ fun RoomsSheet(
                 )
                 val bleDesc = when (val bs = state.bleStatus) {
                   is BleMeshStatus.Active -> "Active · ${bs.peerCount} peer(s) · ${bs.relayedCount} relayed (max 5 hops)"
-                  is BleMeshStatus.PermissionRequired -> "Bluetooth permission required when enabled"
+                  is BleMeshStatus.PermissionRequired ->
+                    "Needs '${io.openbit.net.BleMeshTransport.requiredPermissionLabel()}' permission"
                   is BleMeshStatus.Unavailable -> bs.reason
                   BleMeshStatus.Disabled -> if (state.transportSettings.bleMeshEnabled) {
-                    "Standby (starts inside room)"
+                    "Standby (Bluetooth ON · starts inside room)"
                   } else {
-                    "Off · zero extra permissions"
+                    "Off · asks permission & Bluetooth only when turned on"
                   }
                 }
                 Text(text = bleDesc, color = OpenBitColors.TextMuted, fontSize = 12.sp)
@@ -377,6 +380,12 @@ fun RoomsSheet(
                 ),
               )
             }
+
+            BleMeshFeedbackBanner(
+              state = state,
+              onOpenAppSettings = onOpenAppSettings,
+              onOpenLocationSettings = onOpenLocationSettings,
+            )
 
             // Optional Tor v3 .onion Peer Rendezvous
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -433,6 +442,55 @@ fun RoomsSheet(
               }
             }
           }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+internal fun BleMeshFeedbackBanner(
+  state: MainUiState,
+  onOpenAppSettings: () -> Unit,
+  onOpenLocationSettings: () -> Unit,
+) {
+  val fb = state.bleFeedback
+  if (fb == null && !state.bleNeedsAppSettings && !state.bleNeedsLocationSettings) return
+  val isErr = fb?.isError == true || state.bleNeedsAppSettings || state.bleNeedsLocationSettings
+  val accent = if (isErr) OpenBitColors.Amber else OpenBitColors.Green
+  Surface(
+    color = OpenBitColors.Surface,
+    shape = RoundedCornerShape(10.dp),
+    modifier = Modifier
+      .fillMaxWidth()
+      .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp)),
+  ) {
+    Column(
+      modifier = Modifier.padding(10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      if (fb != null) {
+        Text(
+          text = fb.text,
+          color = accent,
+          fontSize = 12.sp,
+          lineHeight = 16.sp,
+        )
+      }
+      if (state.bleNeedsAppSettings) {
+        OutlinedButton(
+          onClick = onOpenAppSettings,
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+          Text("Open App Settings", fontSize = 12.sp)
+        }
+      }
+      if (state.bleNeedsLocationSettings) {
+        OutlinedButton(
+          onClick = onOpenLocationSettings,
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+          Text("Turn On Location Services", fontSize = 12.sp)
         }
       }
     }

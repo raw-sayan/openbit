@@ -698,4 +698,78 @@ class Phase3MeshTorBitcoinTest {
       rpcSrv.close()
     }
   }
+
+  @Test
+  fun bleActivationPrerequisiteEvaluationNeverAllowsBypassWhenOffOrDenied() {
+    // 1. Missing Bluetooth hardware rejects activation cleanly
+    assertEquals(
+      io.openbit.net.BleActivationDecision.HardwareUnavailable("Bluetooth hardware is not available on this device"),
+      io.openbit.net.BleMeshTransport.evaluateActivation(
+        io.openbit.net.BleMeshPrerequisites(
+          hasHardwareAdapter = false,
+          hasRuntimePermissions = false,
+          bluetoothEnabled = false,
+          sdkInt = 34,
+          locationServiceEnabled = false,
+        ),
+      ),
+    )
+
+    // 2. Runtime permissions (Nearby devices on API 31+ / Location on API <= 30) requested BEFORE Bluetooth enable
+    assertEquals(
+      io.openbit.net.BleActivationDecision.RequestPermissions,
+      io.openbit.net.BleMeshTransport.evaluateActivation(
+        io.openbit.net.BleMeshPrerequisites(
+          hasHardwareAdapter = true,
+          hasRuntimePermissions = false,
+          bluetoothEnabled = false,
+          sdkInt = 34,
+          locationServiceEnabled = true,
+        ),
+      ),
+    )
+
+    // 3. Even if permissions are granted, Bluetooth OFF must request enabling Bluetooth (never activate silently)
+    assertEquals(
+      io.openbit.net.BleActivationDecision.RequestEnableBluetooth,
+      io.openbit.net.BleMeshTransport.evaluateActivation(
+        io.openbit.net.BleMeshPrerequisites(
+          hasHardwareAdapter = true,
+          hasRuntimePermissions = true,
+          bluetoothEnabled = false,
+          sdkInt = 34,
+          locationServiceEnabled = true,
+        ),
+      ),
+    )
+
+    // 4. Android 8-11 (SDK < 31) also requires phone Location Services turned on
+    val legacyLocationOff = io.openbit.net.BleMeshTransport.evaluateActivation(
+      io.openbit.net.BleMeshPrerequisites(
+        hasHardwareAdapter = true,
+        hasRuntimePermissions = true,
+        bluetoothEnabled = true,
+        sdkInt = 30,
+        locationServiceEnabled = false,
+      ),
+    )
+    assertTrue(legacyLocationOff is io.openbit.net.BleActivationDecision.LocationServiceRequired)
+
+    // 5. Android 12+ (SDK >= 31) does NOT require GPS Location Services when neverForLocation is declared
+    assertEquals(
+      io.openbit.net.BleActivationDecision.Ready,
+      io.openbit.net.BleMeshTransport.evaluateActivation(
+        io.openbit.net.BleMeshPrerequisites(
+          hasHardwareAdapter = true,
+          hasRuntimePermissions = true,
+          bluetoothEnabled = true,
+          sdkInt = 31,
+          locationServiceEnabled = false,
+        ),
+      ),
+    )
+
+    assertEquals("Location", io.openbit.net.BleMeshTransport.requiredPermissionLabel(30))
+    assertEquals("Nearby devices", io.openbit.net.BleMeshTransport.requiredPermissionLabel(31))
+  }
 }

@@ -130,6 +130,8 @@ fun ChatScreen(
   onVerifyPeer: (String) -> Unit = {},
   onSetTorMode: (TorMode) -> Unit = {},
   onToggleBleMesh: (Boolean) -> Unit = {},
+  onOpenAppSettings: () -> Unit = {},
+  onOpenLocationSettings: () -> Unit = {},
   onSaveBridgeAndBitcoin: (
     torBridgeMode: TorBridgeMode,
     torBridgeLines: List<String>,
@@ -748,6 +750,8 @@ fun ChatScreen(
       onJoinRoom = onJoinRoom,
       onSetTorMode = onSetTorMode,
       onToggleBleMesh = onToggleBleMesh,
+      onOpenAppSettings = onOpenAppSettings,
+      onOpenLocationSettings = onOpenLocationSettings,
       onToggleOnionRendezvous = onToggleOnionRendezvous,
     )
   }
@@ -759,6 +763,8 @@ fun ChatScreen(
       onDismiss = { showAboutSettings = false },
       onSaveTransport = onSaveTransport,
       onToggleBleMesh = onToggleBleMesh,
+      onOpenAppSettings = onOpenAppSettings,
+      onOpenLocationSettings = onOpenLocationSettings,
       onSaveBridgeAndBitcoin = onSaveBridgeAndBitcoin,
       onSetChatStyle = onSetChatStyle,
       onSetDefaultTtl = onSetDefaultTtl,

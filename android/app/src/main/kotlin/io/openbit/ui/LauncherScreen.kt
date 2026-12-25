@@ -67,6 +67,8 @@ fun LauncherScreen(
   ) -> Unit,
   onSetTorMode: (TorMode) -> Unit,
   onToggleBleMesh: (Boolean) -> Unit = {},
+  onOpenAppSettings: () -> Unit = {},
+  onOpenLocationSettings: () -> Unit = {},
   onSaveBridgeAndBitcoin: (
     torBridgeMode: TorBridgeMode,
     torBridgeLines: List<String>,
@@ -336,6 +338,8 @@ fun LauncherScreen(
       onJoinRoom = { input, pass, nick -> onJoinRoom(input, pass, nick.ifEmpty { nickInput }) },
       onSetTorMode = onSetTorMode,
       onToggleBleMesh = onToggleBleMesh,
+      onOpenAppSettings = onOpenAppSettings,
+      onOpenLocationSettings = onOpenLocationSettings,
       onToggleOnionRendezvous = onToggleOnionRendezvous,
     )
   }
@@ -347,6 +351,8 @@ fun LauncherScreen(
       onDismiss = { showAboutSettings = false },
       onSaveTransport = onSaveTransport,
       onToggleBleMesh = onToggleBleMesh,
+      onOpenAppSettings = onOpenAppSettings,
+      onOpenLocationSettings = onOpenLocationSettings,
       onSaveBridgeAndBitcoin = onSaveBridgeAndBitcoin,
       onSetChatStyle = onSetChatStyle,
       onSetDefaultTtl = onSetDefaultTtl,

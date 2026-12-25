@@ -15,6 +15,7 @@ import io.openbit.btc.WalletVault
 import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.IdentityKeys
 import io.openbit.crypto.RoomBundle
+import io.openbit.net.BleActivationDecision
 import io.openbit.net.BleAssembledBlock
 import io.openbit.net.BleMeshStatus
 import io.openbit.net.BleMeshTransport
@@ -168,6 +169,10 @@ data class MainUiState(
   val autoRekeyEvery: Int = 20,
   val bleStatus: BleMeshStatus = BleMeshStatus.Disabled,
   val blePermissionPromptNonce: Int = 0,
+  val bleEnablePromptNonce: Int = 0,
+  val bleFeedback: NoticeBanner? = null,
+  val bleNeedsAppSettings: Boolean = false,
+  val bleNeedsLocationSettings: Boolean = false,
   val onionRendezvousState: OnionRendezvousState = OnionRendezvousState.Idle,
 )
 
@@ -306,6 +311,7 @@ class MainViewModel internal constructor(
       }
       torRuntime.start()
     }
+    refreshBlePrerequisiteStatus()
   }
 
   private fun isLoopbackRelay(relayUrl: String): Boolean {
@@ -369,6 +375,7 @@ class MainViewModel internal constructor(
     ) {
       torRuntime.start()
     }
+    refreshBlePrerequisiteStatus()
     val bgAt = backgroundedAtMs ?: return
     backgroundedAtMs = null
     if (session != null && System.currentTimeMillis() - bgAt >= BACKGROUND_AUTO_LOCK_MS) {
@@ -451,60 +458,323 @@ class MainViewModel internal constructor(
       btcRpcUrl = settings.btcRpcUrl,
     )
 
+  private fun refreshBlePrerequisiteStatus() {
+    if (!_uiState.value.transportSettings.bleMeshEnabled) return
+    when (val decision = BleMeshTransport.evaluateActivation(BleMeshTransport.readPrerequisites(getApplication()))) {
+      is BleActivationDecision.HardwareUnavailable -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        bleMeshTransport.stop()
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleNeedsAppSettings = false,
+            bleNeedsLocationSettings = false,
+          )
+        }
+      }
+      BleActivationDecision.RequestPermissions -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        bleMeshTransport.stop()
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.PermissionRequired,
+            bleFeedback = NoticeBanner(
+              "Offline Bluetooth Mesh needs '${BleMeshTransport.requiredPermissionLabel()}' permission",
+              true,
+            ),
+            bleNeedsAppSettings = false,
+            bleNeedsLocationSettings = false,
+          )
+        }
+      }
+      BleActivationDecision.RequestEnableBluetooth -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        bleMeshTransport.stop()
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable("Bluetooth is turned off"),
+            bleFeedback = NoticeBanner("Turn on Bluetooth to activate Offline BLE Mesh", true),
+            bleNeedsAppSettings = false,
+            bleNeedsLocationSettings = false,
+          )
+        }
+      }
+      is BleActivationDecision.LocationServiceRequired -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        bleMeshTransport.stop()
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleFeedback = NoticeBanner(decision.reason, true),
+            bleNeedsAppSettings = false,
+            bleNeedsLocationSettings = true,
+          )
+        }
+      }
+      BleActivationDecision.Ready -> {
+        _uiState.update { st ->
+          st.copy(
+            bleFeedback = null,
+            bleNeedsAppSettings = false,
+            bleNeedsLocationSettings = false,
+          )
+        }
+        maybeStartBleMeshForActiveSession()
+      }
+    }
+  }
+
   private fun maybeStartBleMeshForActiveSession() {
     val active = session ?: return
     if (!_uiState.value.transportSettings.bleMeshEnabled) {
       bleMeshTransport.stop()
       return
     }
-    if (!BleMeshTransport.hasPermissions(getApplication())) {
-      _uiState.update { it.copy(bleStatus = BleMeshStatus.PermissionRequired) }
-      return
+    when (val decision = BleMeshTransport.evaluateActivation(BleMeshTransport.readPrerequisites(getApplication()))) {
+      BleActivationDecision.Ready -> {
+        bleMeshTransport.start(active.bundle.tagKeyBytes)
+      }
+      BleActivationDecision.RequestPermissions -> {
+        _uiState.update { it.copy(bleStatus = BleMeshStatus.PermissionRequired) }
+      }
+      BleActivationDecision.RequestEnableBluetooth -> {
+        bleMeshTransport.stop()
+        _uiState.update { it.copy(bleStatus = BleMeshStatus.Unavailable("Bluetooth is turned off")) }
+      }
+      is BleActivationDecision.LocationServiceRequired -> {
+        bleMeshTransport.stop()
+        _uiState.update { it.copy(bleStatus = BleMeshStatus.Unavailable(decision.reason)) }
+      }
+      is BleActivationDecision.HardwareUnavailable -> {
+        bleMeshTransport.stop()
+        _uiState.update { it.copy(bleStatus = BleMeshStatus.Unavailable(decision.reason)) }
+      }
     }
-    bleMeshTransport.start(active.bundle.tagKeyBytes)
+  }
+
+  private fun completeBleActivationWhenReady() {
+    prefs.edit().putBoolean("bleMeshEnabled", true).apply()
+    _uiState.update { st ->
+      st.copy(
+        transportSettings = st.transportSettings.copy(bleMeshEnabled = true),
+        bleFeedback = null,
+        bleNeedsAppSettings = false,
+        bleNeedsLocationSettings = false,
+      )
+    }
+    maybeStartBleMeshForActiveSession()
+    val msg = if (session != null) {
+      "✓ Offline Bluetooth Mesh active (max 5 hops)"
+    } else {
+      "✓ Offline Bluetooth Mesh ready (Bluetooth ON · starts inside room)"
+    }
+    _uiState.update {
+      it.copy(
+        bleFeedback = NoticeBanner(msg),
+        notice = NoticeBanner(msg),
+      )
+    }
   }
 
   fun setBleMeshEnabled(enabled: Boolean) {
-    prefs.edit().putBoolean("bleMeshEnabled", enabled).apply()
-    _uiState.update { st ->
-      st.copy(transportSettings = st.transportSettings.copy(bleMeshEnabled = enabled))
-    }
     if (!enabled) {
-      bleMeshTransport.stop()
-      return
-    }
-    if (!BleMeshTransport.hasPermissions(getApplication())) {
-      _uiState.update { st ->
-        st.copy(
-          bleStatus = BleMeshStatus.PermissionRequired,
-          blePermissionPromptNonce = st.blePermissionPromptNonce + 1,
-        )
-      }
-      return
-    }
-    maybeStartBleMeshForActiveSession()
-    _uiState.update {
-      it.copy(notice = NoticeBanner("✓ Offline Bluetooth Mesh enabled"))
-    }
-  }
-
-  fun onBlePermissionsResult(granted: Boolean) {
-    if (!granted) {
       prefs.edit().putBoolean("bleMeshEnabled", false).apply()
       bleMeshTransport.stop()
       _uiState.update { st ->
         st.copy(
           transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
           bleStatus = BleMeshStatus.Disabled,
-          notice = NoticeBanner("Bluetooth permission denied — Offline BLE Mesh kept off", true),
+          bleFeedback = null,
+          bleNeedsAppSettings = false,
+          bleNeedsLocationSettings = false,
         )
       }
       return
     }
-    if (_uiState.value.transportSettings.bleMeshEnabled) {
-      maybeStartBleMeshForActiveSession()
-      _uiState.update {
-        it.copy(notice = NoticeBanner("✓ Offline Bluetooth Mesh active (max 5 hops)"))
+    _uiState.update {
+      it.copy(
+        bleFeedback = null,
+        bleNeedsAppSettings = false,
+        bleNeedsLocationSettings = false,
+      )
+    }
+    when (val decision = BleMeshTransport.evaluateActivation(BleMeshTransport.readPrerequisites(getApplication()))) {
+      is BleActivationDecision.HardwareUnavailable -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        bleMeshTransport.stop()
+        val msg = NoticeBanner(decision.reason, true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleFeedback = msg,
+            notice = msg,
+          )
+        }
+      }
+      BleActivationDecision.RequestPermissions -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.PermissionRequired,
+            blePermissionPromptNonce = st.blePermissionPromptNonce + 1,
+          )
+        }
+      }
+      BleActivationDecision.RequestEnableBluetooth -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable("Turn on Bluetooth to activate Offline BLE Mesh"),
+            bleEnablePromptNonce = st.bleEnablePromptNonce + 1,
+          )
+        }
+      }
+      is BleActivationDecision.LocationServiceRequired -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        val msg = NoticeBanner(decision.reason, true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleFeedback = msg,
+            bleNeedsLocationSettings = true,
+            notice = msg,
+          )
+        }
+      }
+      BleActivationDecision.Ready -> completeBleActivationWhenReady()
+    }
+  }
+
+  fun onBlePermissionsResult(granted: Boolean, canAskAgain: Boolean = true) {
+    if (!granted) {
+      prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+      bleMeshTransport.stop()
+      val permLabel = BleMeshTransport.requiredPermissionLabel()
+      val msgText = if (!canAskAgain) {
+        "Allow '$permLabel' in App Settings to enable Offline BLE Mesh"
+      } else {
+        "$permLabel permission denied — Offline BLE Mesh stayed off"
+      }
+      val msg = NoticeBanner(msgText, true)
+      _uiState.update { st ->
+        st.copy(
+          transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+          bleStatus = BleMeshStatus.PermissionRequired,
+          bleFeedback = msg,
+          bleNeedsAppSettings = !canAskAgain,
+          bleNeedsLocationSettings = false,
+          notice = msg,
+        )
+      }
+      return
+    }
+    when (val decision = BleMeshTransport.evaluateActivation(BleMeshTransport.readPrerequisites(getApplication()))) {
+      BleActivationDecision.RequestEnableBluetooth -> {
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable("Turn on Bluetooth to activate Offline BLE Mesh"),
+            bleEnablePromptNonce = st.bleEnablePromptNonce + 1,
+          )
+        }
+      }
+      is BleActivationDecision.LocationServiceRequired -> {
+        val msg = NoticeBanner(decision.reason, true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleFeedback = msg,
+            bleNeedsLocationSettings = true,
+            notice = msg,
+          )
+        }
+      }
+      is BleActivationDecision.HardwareUnavailable -> {
+        val msg = NoticeBanner(decision.reason, true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleFeedback = msg,
+            notice = msg,
+          )
+        }
+      }
+      BleActivationDecision.RequestPermissions -> {
+        val msg = NoticeBanner("Bluetooth permission still required — Offline BLE Mesh stayed off", true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.PermissionRequired,
+            bleFeedback = msg,
+            bleNeedsAppSettings = !canAskAgain,
+            notice = msg,
+          )
+        }
+      }
+      BleActivationDecision.Ready -> completeBleActivationWhenReady()
+    }
+  }
+
+  fun onBleEnableResult() {
+    when (val decision = BleMeshTransport.evaluateActivation(BleMeshTransport.readPrerequisites(getApplication()))) {
+      BleActivationDecision.Ready -> completeBleActivationWhenReady()
+      BleActivationDecision.RequestEnableBluetooth -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        bleMeshTransport.stop()
+        val msg = NoticeBanner("Bluetooth is turned off — Offline BLE Mesh stayed off", true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable("Bluetooth is turned off"),
+            bleFeedback = msg,
+            notice = msg,
+          )
+        }
+      }
+      is BleActivationDecision.LocationServiceRequired -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        val msg = NoticeBanner(decision.reason, true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleFeedback = msg,
+            bleNeedsLocationSettings = true,
+            notice = msg,
+          )
+        }
+      }
+      BleActivationDecision.RequestPermissions -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.PermissionRequired,
+            blePermissionPromptNonce = st.blePermissionPromptNonce + 1,
+          )
+        }
+      }
+      is BleActivationDecision.HardwareUnavailable -> {
+        prefs.edit().putBoolean("bleMeshEnabled", false).apply()
+        val msg = NoticeBanner(decision.reason, true)
+        _uiState.update { st ->
+          st.copy(
+            transportSettings = st.transportSettings.copy(bleMeshEnabled = false),
+            bleStatus = BleMeshStatus.Unavailable(decision.reason),
+            bleFeedback = msg,
+            notice = msg,
+          )
+        }
       }
     }
   }

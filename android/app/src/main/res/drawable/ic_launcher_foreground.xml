@@ -4,8 +4,20 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Monochrome 3x3 dialpad + handset glyph (disguised Dialer icon) -->
+    <!-- OpenBit geometric vault-ring emblem (cipher ring + lock notch + Bitcoin-orange node) -->
     <path
-        android:fillColor="#E5E5E5"
-        android:pathData="M36,30a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M50,30a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M64,30a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M36,44a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M50,44a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M64,44a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M36,58a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M50,58a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M64,58a4,4 0 1,0 8,0a4,4 0 1,0 -8,0M50,72a4,4 0 1,0 8,0a4,4 0 1,0 -8,0" />
+        android:fillColor="#00000000"
+        android:pathData="M71.202,66.045 A21,21 0 1,1 71.202,41.955"
+        android:strokeWidth="6.4"
+        android:strokeColor="#1ED760"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M63.24,54 L74.16,54"
+        android:strokeWidth="5.8"
+        android:strokeColor="#1ED760"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#F7931A"
+        android:pathData="M54,45.5 A8.5,8.5 0 1,0 54,62.5 A8.5,8.5 0 1,0 54,45.5 Z" />
 </vector>

@@ -83,6 +83,8 @@ fun AboutSettingsSheet(
     nostrRelays: List<String>,
   ) -> Unit,
   onToggleBleMesh: (Boolean) -> Unit = {},
+  onOpenAppSettings: () -> Unit = {},
+  onOpenLocationSettings: () -> Unit = {},
   onSaveBridgeAndBitcoin: (
     torBridgeMode: TorBridgeMode,
     torBridgeLines: List<String>,
@@ -466,13 +468,23 @@ fun AboutSettingsSheet(
                 title = "Offline Bluetooth Mesh",
                 subtitle = when (val bs = state.bleStatus) {
                   is BleMeshStatus.Active -> "Active · ${bs.peerCount} peer(s) · ${bs.relayedCount} relayed"
-                  is BleMeshStatus.PermissionRequired -> "Needs Bluetooth permission when enabled"
+                  is BleMeshStatus.PermissionRequired ->
+                    "Needs '${io.openbit.net.BleMeshTransport.requiredPermissionLabel()}' permission"
                   is BleMeshStatus.Unavailable -> bs.reason
-                  BleMeshStatus.Disabled -> "Off · zero extra permissions at startup"
+                  BleMeshStatus.Disabled -> if (ts.bleMeshEnabled) {
+                    "Standby (Bluetooth ON · starts inside room)"
+                  } else {
+                    "Off · asks permission & Bluetooth only when turned on"
+                  }
                 },
                 checked = ts.bleMeshEnabled,
                 onCheckedChange = onToggleBleMesh,
                 activeColor = OpenBitColors.Cyan,
+              )
+              BleMeshFeedbackBanner(
+                state = state,
+                onOpenAppSettings = onOpenAppSettings,
+                onOpenLocationSettings = onOpenLocationSettings,
               )
             }
           }

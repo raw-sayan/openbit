@@ -23,11 +23,16 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.os.Build
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationManagerCompat
 import io.openbit.crypto.CryptoEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -558,11 +563,79 @@ sealed interface BleMeshStatus {
   data class Active(val peerCount: Int, val relayedCount: Int) : BleMeshStatus
 }
 
+data class BleMeshPrerequisites(
+  val hasHardwareAdapter: Boolean,
+  val hasRuntimePermissions: Boolean,
+  val bluetoothEnabled: Boolean,
+  val sdkInt: Int,
+  val locationServiceEnabled: Boolean,
+)
+
+sealed interface BleActivationDecision {
+  data class HardwareUnavailable(val reason: String) : BleActivationDecision
+  data object RequestPermissions : BleActivationDecision
+  data object RequestEnableBluetooth : BleActivationDecision
+  data class LocationServiceRequired(val reason: String) : BleActivationDecision
+  data object Ready : BleActivationDecision
+}
+
 class BleMeshTransport(
   context: Context,
   private val onBlockAssembled: (BleAssembledBlock) -> Unit,
 ) {
   companion object {
+    fun evaluateActivation(prereqs: BleMeshPrerequisites): BleActivationDecision {
+      if (!prereqs.hasHardwareAdapter) {
+        return BleActivationDecision.HardwareUnavailable("Bluetooth hardware is not available on this device")
+      }
+      if (!prereqs.hasRuntimePermissions) {
+        return BleActivationDecision.RequestPermissions
+      }
+      if (!prereqs.bluetoothEnabled) {
+        return BleActivationDecision.RequestEnableBluetooth
+      }
+      if (prereqs.sdkInt < Build.VERSION_CODES.S && !prereqs.locationServiceEnabled) {
+        return BleActivationDecision.LocationServiceRequired(
+          "Turn on phone Location Services (required by Android 8–11 for Bluetooth discovery)",
+        )
+      }
+      return BleActivationDecision.Ready
+    }
+
+    fun requiredPermissionLabel(sdkInt: Int = Build.VERSION.SDK_INT): String =
+      if (sdkInt >= Build.VERSION_CODES.S) {
+        "Nearby devices"
+      } else {
+        "Location"
+      }
+
+    fun readPrerequisites(context: Context): BleMeshPrerequisites {
+      val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+      val adapter = mgr?.adapter
+      val locationEnabled = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        try {
+          val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+          lm != null && LocationManagerCompat.isLocationEnabled(lm)
+        } catch (_: Exception) {
+          false
+        }
+      } else {
+        true
+      }
+      return BleMeshPrerequisites(
+        hasHardwareAdapter = adapter != null,
+        hasRuntimePermissions = hasPermissions(context),
+        bluetoothEnabled = adapter?.isEnabled == true,
+        sdkInt = Build.VERSION.SDK_INT,
+        locationServiceEnabled = locationEnabled,
+      )
+    }
+
+    fun isBluetoothEnabled(context: Context): Boolean {
+      val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+      return mgr?.adapter?.isEnabled == true
+    }
+
     fun requiredPermissions(): Array<String> =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         arrayOf(
@@ -623,6 +696,11 @@ class BleMeshTransport(
       _status.value = BleMeshStatus.Unavailable("Bluetooth is turned off or unsupported")
       return false
     }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && !readPrerequisites(appContext).locationServiceEnabled) {
+      _status.value = BleMeshStatus.Unavailable("Turn on Location Services (required by Android 8–11)")
+      return false
+    }
+    registerBluetoothStateReceiver()
     val existingTag = activeTagKeyBytes
     if (running.get() && existingTag != null && MessageDigest.isEqual(existingTag, tagKeyBytes)) {
       return true
@@ -1075,8 +1153,44 @@ class BleMeshTransport(
     }
   }
 
+  @Volatile private var btReceiverRegistered = false
+  private val bluetoothStateReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+      val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+      if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+        stop()
+        _status.value = BleMeshStatus.Unavailable("Bluetooth is turned off")
+      }
+    }
+  }
+
+  private fun registerBluetoothStateReceiver() {
+    if (btReceiverRegistered) return
+    try {
+      ContextCompat.registerReceiver(
+        appContext,
+        bluetoothStateReceiver,
+        IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+        ContextCompat.RECEIVER_EXPORTED,
+      )
+      btReceiverRegistered = true
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun unregisterBluetoothStateReceiver() {
+    if (!btReceiverRegistered) return
+    btReceiverRegistered = false
+    try {
+      appContext.unregisterReceiver(bluetoothStateReceiver)
+    } catch (_: Exception) {
+    }
+  }
+
   @SuppressLint("MissingPermission")
   fun stop() {
+    unregisterBluetoothStateReceiver()
     running.set(false)
     if (hasPermissions(appContext)) {
       try {
