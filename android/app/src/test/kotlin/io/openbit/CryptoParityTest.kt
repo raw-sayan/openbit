@@ -590,6 +590,50 @@ class CryptoParityTest {
       dagVec["expectedTips"]!!.jsonArray.map { it.jsonPrimitive.content },
       dagSorted.tips,
     )
+
+    // 7. Media chunk AES-256-GCM AAD & cipherSha256 parity
+    val mediaVec = doc["mediaChunk"]!!.jsonObject
+    val mediaFileKey = CryptoEngine.fromHex(mediaVec["fileKeyHex"]!!.jsonPrimitive.content)
+    val mediaPlain = Base64.getDecoder().decode(mediaVec["plainB64"]!!.jsonPrimitive.content)
+    val mediaEnc = CryptoEngine.encryptMediaChunk(
+      fileKeyBytes = mediaFileKey,
+      chunkBytes = mediaPlain,
+      roomFp = mediaVec["roomFp"]!!.jsonPrimitive.content,
+      mediaId = mediaVec["mediaId"]!!.jsonPrimitive.content,
+      chunkIndex = mediaVec["chunkIndex"]!!.jsonPrimitive.int,
+      totalChunks = mediaVec["totalChunks"]!!.jsonPrimitive.int,
+      ivOverride = CryptoEngine.fromHex(mediaVec["ivHex"]!!.jsonPrimitive.content),
+    )
+    assertEquals(mediaVec["iv"]!!.jsonPrimitive.content, mediaEnc.iv)
+    assertEquals(mediaVec["ct"]!!.jsonPrimitive.content, mediaEnc.ct)
+    assertEquals(mediaVec["cipherSha256"]!!.jsonPrimitive.content, mediaEnc.cipherSha256)
+
+    val mediaDec = CryptoEngine.decryptMediaChunk(
+      fileKeyBytes = mediaFileKey,
+      ctB64 = mediaEnc.ct,
+      ivB64 = mediaEnc.iv,
+      roomFp = mediaVec["roomFp"]!!.jsonPrimitive.content,
+      mediaId = mediaVec["mediaId"]!!.jsonPrimitive.content,
+      chunkIndex = mediaVec["chunkIndex"]!!.jsonPrimitive.int,
+      totalChunks = mediaVec["totalChunks"]!!.jsonPrimitive.int,
+      expectedCipherSha256 = mediaEnc.cipherSha256,
+    )
+    assertNotNull(mediaDec)
+    assertEquals(
+      mediaVec["plainSha256"]!!.jsonPrimitive.content,
+      CryptoEngine.sha256Hex(mediaDec!!),
+    )
+    assertNull(
+      CryptoEngine.decryptMediaChunk(
+        fileKeyBytes = mediaFileKey,
+        ctB64 = mediaEnc.ct,
+        ivB64 = mediaEnc.iv,
+        roomFp = "0".repeat(64),
+        mediaId = mediaVec["mediaId"]!!.jsonPrimitive.content,
+        chunkIndex = mediaVec["chunkIndex"]!!.jsonPrimitive.int,
+        totalChunks = mediaVec["totalChunks"]!!.jsonPrimitive.int,
+      ),
+    )
   }
 
   @Test

@@ -1,0 +1,432 @@
+package io.openbit.net
+
+import io.openbit.crypto.CryptoEngine
+import io.openbit.state.CallSignalEvent
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.nio.ByteBuffer
+import java.util.Arrays
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+enum class CallTransportMode(val wireValue: String, val label: String) {
+  TOR_ONION("tor_onion", "TOR .ONION"),
+  LAN_DIRECT("lan_direct", "LAN DIRECT");
+
+  companion object {
+    fun fromWire(raw: String?): CallTransportMode =
+      if (raw.equals("lan_direct", ignoreCase = true)) LAN_DIRECT else TOR_ONION
+  }
+}
+
+sealed interface CallUiState {
+  data object Idle : CallUiState
+
+  data class OutgoingRinging(
+    val callId: String,
+    val peerAlias: String,
+    val peerPubFp: String?,
+    val safetyNumber: String?,
+    val peerVerified: Boolean,
+    val mode: CallTransportMode,
+    val startedAtMs: Long,
+  ) : CallUiState
+
+  data class IncomingRinging(
+    val offer: CallSignalEvent,
+    val mode: CallTransportMode,
+    val peerVerified: Boolean,
+  ) : CallUiState
+
+  data class Connecting(
+    val callId: String,
+    val peerAlias: String,
+    val peerPubFp: String,
+    val safetyNumber: String,
+    val peerVerified: Boolean,
+    val mode: CallTransportMode,
+  ) : CallUiState
+
+  data class Active(
+    val callId: String,
+    val peerAlias: String,
+    val peerPubFp: String,
+    val safetyNumber: String,
+    val peerVerified: Boolean,
+    val mode: CallTransportMode,
+    val connectedAtMs: Long,
+    val muted: Boolean = false,
+    val speakerOn: Boolean = false,
+    val pttMode: Boolean = false,
+    val pttPressed: Boolean = false,
+    val peerTransmitting: Boolean = false,
+    val txFrames: Long = 0L,
+    val rxFrames: Long = 0L,
+  ) : CallUiState
+}
+
+object CallFrameType {
+  const val AUDIO: Byte = 0x01
+  const val PTT_START: Byte = 0x02
+  const val PTT_END: Byte = 0x03
+  const val KEEPALIVE: Byte = 0x04
+  const val HANGUP: Byte = 0x05
+}
+
+data class DecryptedCallFrame(
+  val frameType: Byte,
+  val seq: Long,
+  val payload: ByteArray,
+)
+
+class ReplayWindow(private val windowSize: Int = 64) {
+  private var highestSeq: Long = 0L
+  private var bitmap: Long = 0L
+
+  init {
+    require(windowSize in 1..64) { "Replay windowSize must be 1..64" }
+  }
+
+  @Synchronized
+  fun canAccept(seq: Long): Boolean {
+    if (seq <= 0L) return false
+    if (highestSeq == 0L) return true
+    if (seq > highestSeq) return true
+    val diff = highestSeq - seq
+    if (diff >= windowSize.toLong()) return false
+    return ((bitmap ushr diff.toInt()) and 1L) == 0L
+  }
+
+  @Synchronized
+  fun commit(seq: Long) {
+    if (seq <= 0L) return
+    if (highestSeq == 0L) {
+      highestSeq = seq
+      bitmap = 1L
+      return
+    }
+    if (seq > highestSeq) {
+      val shift = seq - highestSeq
+      bitmap = if (shift >= 64L) 1L else ((bitmap shl shift.toInt()) or 1L)
+      highestSeq = seq
+    } else {
+      val diff = (highestSeq - seq).toInt()
+      if (diff in 0 until windowSize) {
+        bitmap = bitmap or (1L shl diff)
+      }
+    }
+  }
+}
+
+class CallCryptoSession(
+  private val callIdBytes: ByteArray,
+  private val sendKeyBytes: ByteArray,
+  private val recvKeyBytes: ByteArray,
+) {
+  companion object {
+    private val CALL_SALT = "openbit:call:v1".toByteArray(Charsets.UTF_8)
+    private val IV_PREFIX = byteArrayOf('O'.code.toByte(), 'B'.code.toByte(), 'C'.code.toByte(), '1'.code.toByte())
+    const val MAX_WIRE_PACKET_BYTES = 16_384
+
+    fun establish(
+      myEphemeralPriv: ByteArray,
+      peerEphemeralPubB64: String,
+      roomFp: String,
+      callIdHex: String,
+      callerPubFp: String,
+      calleePubFp: String,
+      isCaller: Boolean,
+    ): CallCryptoSession {
+      val peerPub = CryptoEngine.unb64(peerEphemeralPubB64)
+      require(peerPub.size == 32) { "Invalid peer X25519 call public key" }
+      val callIdBytes = CryptoEngine.fromHex(callIdHex.lowercase(Locale.US))
+      require(callIdBytes.size == 16) { "callId must be 16 bytes (32 hex)" }
+      val shared = CryptoEngine.x25519SharedSecret(myEphemeralPriv, peerPub)
+      try {
+        val infoPrefix =
+          "openbit:call|${roomFp.lowercase(Locale.US)}|${callIdHex.lowercase(Locale.US)}|${callerPubFp.lowercase(Locale.US)}|${calleePubFp.lowercase(Locale.US)}"
+        val c2s = CryptoEngine.hkdfSha256(CALL_SALT, shared, "$infoPrefix|c2s".toByteArray(Charsets.UTF_8))
+        val s2c = CryptoEngine.hkdfSha256(CALL_SALT, shared, "$infoPrefix|s2c".toByteArray(Charsets.UTF_8))
+        return if (isCaller) {
+          CallCryptoSession(callIdBytes, sendKeyBytes = c2s, recvKeyBytes = s2c)
+        } else {
+          CallCryptoSession(callIdBytes, sendKeyBytes = s2c, recvKeyBytes = c2s)
+        }
+      } finally {
+        Arrays.fill(shared, 0)
+      }
+    }
+  }
+
+  private var sendSeq: Long = 0L
+  private val replayWindow = ReplayWindow(64)
+  @Volatile private var wiped = false
+
+  private fun buildIv(seq: Long): ByteArray =
+    ByteBuffer.allocate(12).apply {
+      put(IV_PREFIX)
+      putLong(seq)
+    }.array()
+
+  private fun buildAad(frameType: Byte, seq: Long): ByteArray =
+    ByteBuffer.allocate(25).apply {
+      put(frameType)
+      putLong(seq)
+      put(callIdBytes)
+    }.array()
+
+  @Synchronized
+  fun encryptFrame(frameType: Byte, payload: ByteArray): ByteArray {
+    check(!wiped) { "CallCryptoSession wiped" }
+    sendSeq += 1L
+    val seq = sendSeq
+    val iv = buildIv(seq)
+    val aad = buildAad(frameType, seq)
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(sendKeyBytes, "AES"), GCMParameterSpec(128, iv))
+    cipher.updateAAD(aad)
+    val ct = cipher.doFinal(payload)
+    return ByteBuffer.allocate(9 + ct.size).apply {
+      put(frameType)
+      putLong(seq)
+      put(ct)
+    }.array()
+  }
+
+  fun decryptFrame(wirePacket: ByteArray): DecryptedCallFrame? {
+    if (wiped) return null
+    if (wirePacket.size < 9 + 16 || wirePacket.size > MAX_WIRE_PACKET_BYTES) return null
+    val buf = ByteBuffer.wrap(wirePacket)
+    val frameType = buf.get()
+    val seq = buf.long
+    if (!replayWindow.canAccept(seq)) return null
+
+    val ct = ByteArray(wirePacket.size - 9)
+    buf.get(ct)
+    val iv = buildIv(seq)
+    val aad = buildAad(frameType, seq)
+    return try {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(recvKeyBytes, "AES"), GCMParameterSpec(128, iv))
+      cipher.updateAAD(aad)
+      val plain = cipher.doFinal(ct)
+      replayWindow.commit(seq)
+      DecryptedCallFrame(frameType = frameType, seq = seq, payload = plain)
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  @Synchronized
+  fun wipe() {
+    wiped = true
+    Arrays.fill(sendKeyBytes, 0)
+    Arrays.fill(recvKeyBytes, 0)
+    Arrays.fill(callIdBytes, 0)
+  }
+}
+
+/**
+ * Self-contained 4-bit IMA-ADPCM voice codec (4x bandwidth reduction vs 16-bit PCM).
+ * Each frame carries its own initial predictor + stepIndex so packet loss never desynchronizes.
+ */
+object ImaAdpcmCodec {
+  private val INDEX_TABLE = intArrayOf(
+    -1, -1, -1, -1, 2, 4, 6, 8,
+    -1, -1, -1, -1, 2, 4, 6, 8,
+  )
+
+  private val STEP_TABLE = intArrayOf(
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+    19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+    337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+    5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+    15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+  )
+
+  fun encode(pcm: ShortArray, sampleCount: Int = pcm.size): ByteArray {
+    if (sampleCount <= 0) return ByteArray(0)
+    var predictor = pcm[0].toInt()
+    var stepIndex = 0
+    val dataSamples = sampleCount - 1
+    val nibbleBytes = (dataSamples + 1) / 2
+    val out = ByteArray(4 + nibbleBytes)
+    out[0] = (predictor and 0xFF).toByte()
+    out[1] = ((predictor ushr 8) and 0xFF).toByte()
+    out[2] = stepIndex.toByte()
+    out[3] = ((sampleCount ushr 4) and 0xFF).toByte()
+    // Store exact sampleCount in lower nibble of byte 3 if needed via total length;
+    // since sampleCount is always even (e.g., 640), 4 + (sampleCount - 1 + 1)/2 encodes cleanly.
+    // Let's encode sampleCount directly in out[3] as flag (0 or 1 odd-sample tail):
+    out[3] = (dataSamples and 1).toByte()
+
+    var outIdx = 4
+    var lowNibble = true
+    var curByte = 0
+
+    for (i in 1 until sampleCount) {
+      val sample = pcm[i].toInt()
+      var diff = sample - predictor
+      var nibble = 0
+      if (diff < 0) {
+        nibble = 8
+        diff = -diff
+      }
+      var step = STEP_TABLE[stepIndex]
+      var vpDiff = step shr 3
+      if (diff >= step) {
+        nibble = nibble or 4
+        diff -= step
+        vpDiff += step
+      }
+      step = step shr 1
+      if (diff >= step) {
+        nibble = nibble or 2
+        diff -= step
+        vpDiff += step
+      }
+      step = step shr 1
+      if (diff >= step) {
+        nibble = nibble or 1
+        vpDiff += step
+      }
+      if ((nibble and 8) != 0) {
+        predictor -= vpDiff
+      } else {
+        predictor += vpDiff
+      }
+      predictor = predictor.coerceIn(-32768, 32767)
+      stepIndex = (stepIndex + INDEX_TABLE[nibble]).coerceIn(0, STEP_TABLE.lastIndex)
+
+      if (lowNibble) {
+        curByte = nibble and 0x0F
+        lowNibble = false
+      } else {
+        curByte = curByte or ((nibble and 0x0F) shl 4)
+        out[outIdx++] = curByte.toByte()
+        lowNibble = true
+      }
+    }
+    if (!lowNibble) {
+      out[outIdx] = curByte.toByte()
+    }
+    return out
+  }
+
+  fun decode(adpcm: ByteArray): ShortArray {
+    if (adpcm.size < 4) return ShortArray(0)
+    var predictor = ((adpcm[1].toInt() shl 8) or (adpcm[0].toInt() and 0xFF)).toShort().toInt()
+    var stepIndex = (adpcm[2].toInt() and 0xFF).coerceIn(0, STEP_TABLE.lastIndex)
+    val oddTail = (adpcm[3].toInt() and 1) == 1
+    val nibbleBytes = adpcm.size - 4
+    val dataSamples = if (nibbleBytes == 0) 0 else if (oddTail) nibbleBytes * 2 - 1 else nibbleBytes * 2
+    val out = ShortArray(1 + dataSamples)
+    out[0] = predictor.toShort()
+
+    var outIdx = 1
+    for (bIdx in 4 until adpcm.size) {
+      val b = adpcm[bIdx].toInt() and 0xFF
+      val nibbles = if (bIdx == adpcm.lastIndex && oddTail) intArrayOf(b and 0x0F) else intArrayOf(b and 0x0F, (b ushr 4) and 0x0F)
+      for (nibble in nibbles) {
+        var step = STEP_TABLE[stepIndex]
+        var vpDiff = step shr 3
+        if ((nibble and 4) != 0) vpDiff += step
+        step = step shr 1
+        if ((nibble and 2) != 0) vpDiff += step
+        step = step shr 1
+        if ((nibble and 1) != 0) vpDiff += step
+        if ((nibble and 8) != 0) {
+          predictor -= vpDiff
+        } else {
+          predictor += vpDiff
+        }
+        predictor = predictor.coerceIn(-32768, 32767)
+        stepIndex = (stepIndex + INDEX_TABLE[nibble]).coerceIn(0, STEP_TABLE.lastIndex)
+        out[outIdx++] = predictor.toShort()
+      }
+    }
+    return out
+  }
+}
+
+object CallNetworkUtils {
+  private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
+  fun isPrivateLanIpv4(host: String, allowLoopback: Boolean = false): Boolean {
+    val m = IPV4_RE.matchEntire(host.trim()) ?: return false
+    val octets = m.groupValues.drop(1).map { it.toIntOrNull() ?: return false }
+    if (octets.any { it !in 0..255 }) return false
+    val a = octets[0]
+    val b = octets[1]
+    if (a == 10) return true
+    if (a == 172 && b in 16..31) return true
+    if (a == 192 && b == 168) return true
+    if (a == 169 && b == 254) return true
+    if (allowLoopback && a == 127) return true
+    return false
+  }
+
+  fun detectLocalLanIpv4(): String? {
+    return try {
+      val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+      val candidates = ArrayList<Pair<Int, String>>()
+      for (iface in ifaces) {
+        if (!iface.isUp || iface.isLoopback) continue
+        val name = iface.name.orEmpty().lowercase(Locale.US)
+        val priority = when {
+          name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan") -> 0
+          name.startsWith("eth") || name.startsWith("en") -> 1
+          name.startsWith("tun") || name.startsWith("tap") || name.startsWith("ppp") ||
+            name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("clat") -> 3
+          else -> 2
+        }
+        val addrs = iface.inetAddresses
+        while (addrs.hasMoreElements()) {
+          val addr = addrs.nextElement()
+          if (addr is Inet4Address && !addr.isLoopbackAddress) {
+            val host = addr.hostAddress.orEmpty()
+            if (isPrivateLanIpv4(host)) {
+              candidates.add(priority to host)
+            }
+          }
+        }
+      }
+      candidates.minByOrNull { it.first }?.second
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  fun writeFramedPacket(out: OutputStream, packet: ByteArray) {
+    require(packet.size in 1..CallCryptoSession.MAX_WIRE_PACKET_BYTES) { "Call frame out of bounds" }
+    val lenBuf = ByteBuffer.allocate(4).putInt(packet.size).array()
+    out.write(lenBuf)
+    out.write(packet)
+    out.flush()
+  }
+
+  fun readFramedPacket(inp: InputStream): ByteArray? {
+    val dis = DataInputStream(inp)
+    val len = try {
+      dis.readInt()
+    } catch (_: EOFException) {
+      return null
+    }
+    if (len <= 0 || len > CallCryptoSession.MAX_WIRE_PACKET_BYTES) {
+      throw IllegalStateException("Invalid call packet length: $len")
+    }
+    val buf = ByteArray(len)
+    dis.readFully(buf)
+    return buf
+  }
+}

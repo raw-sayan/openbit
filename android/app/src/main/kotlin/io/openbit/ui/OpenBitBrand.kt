@@ -133,6 +133,7 @@ fun OpenBitLogoMark(
 fun TorStatusPill(
   torMode: TorMode,
   torState: TorState,
+  compact: Boolean = false,
   onClick: (() -> Unit)? = null,
 ) {
   val pillText = when (torMode) {
@@ -149,6 +150,31 @@ fun TorStatusPill(
     TorMode.DIRECT -> OpenBitColors.Amber
     TorMode.EXTERNAL_PROXY -> OpenBitColors.Green
     TorMode.BUILTIN -> if (torState is TorState.Error) OpenBitColors.Alert else OpenBitColors.Green
+  }
+  if (compact) {
+    Row(
+      verticalAlignment = Alignment.CenterVertically,
+      modifier = (if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+        .padding(vertical = 2.dp),
+    ) {
+      Box(
+        modifier = Modifier
+          .size(6.dp)
+          .clip(CircleShape)
+          .background(pillColor),
+      )
+      Spacer(modifier = Modifier.width(4.dp))
+      Text(
+        text = pillText,
+        color = pillColor,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        fontSize = 10.5.sp,
+        maxLines = 1,
+        softWrap = false,
+      )
+    }
+    return
   }
   Surface(
     color = pillColor.copy(alpha = 0.14f),

@@ -1,0 +1,294 @@
+package io.openbit.media
+
+import io.openbit.crypto.CryptoEngine
+import io.openbit.crypto.MediaChunkBox
+import io.openbit.state.MediaAssemblyEntry
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.Arrays
+import java.util.Locale
+
+data class PreparedMediaUpload(
+  val mediaId: String,
+  val fileKeyBytes: ByteArray,
+  val fileKeyB64: String,
+  val plainSha256: String,
+  val totalBytes: Int,
+  val chunks: List<MediaChunkBox>,
+) {
+  fun wipe() {
+    Arrays.fill(fileKeyBytes, 0)
+  }
+}
+
+object MediaUploadPolicy {
+  // Fits worst-case PayloadV4 media_chunk JSON inside the 4,096-byte padding bucket
+  // (5,484 Base64 ciphertext chars / 5,523 Nostr content chars).
+  const val COMPACT_MEDIA_CHUNK_BYTES = 2_048
+  const val MAX_COMPACT_MEDIA_BYTES = COMPACT_MEDIA_CHUNK_BYTES * CryptoEngine.MAX_MEDIA_CHUNKS
+  const val COMPACT_CHUNK_PACING_MS = 150L
+
+  private val SIZE_REJECTION_RE = Regex(
+    "too\\s+(big|large|long)|content.{0,20}\\b(long|large|size\\s+limit|length\\s+limit)\\b|event.{0,20}\\b(large|big|size\\s+limit|oversized?)\\b|\\b(?:event|content|msg|message|payload|frame)\\s+(?:size|len|length)\\b.{0,12}(?:>|limit|cap|maximum|exceed)|\\bmax(?:imum)?[_\\s-]*(?:message|msg|event|content|payload)?[_\\s-]*(?:size|len|length|bytes?)\\b|\\bpayload\\s+limit\\b|\\b(?:size|length|content|bytes?)\\b.{0,20}\\bexceed(?:s|ed)?\\b|\\bevent\\s+exceed(?:s|ed)?\\b|\\bexceed(?:s|ed)?\\s+(?:the\\s+)?(?:max|size|length|byte|\\d)|\\b(?:close|code|status)\\s+1009\\b|\\binvalid payload\\b",
+    RegexOption.IGNORE_CASE,
+  )
+  private val BARE_RELAY_CLOSE_RE = Regex(
+    "(?:Relay\\s+\\S+|WebSocket)\\s+closed\\b(?!\\s+subscription|\\s*\\()",
+  )
+  private val POLICY_REJECTION_RE = Regex(
+    "rejected event:|\\bclose\\s+(?:1003|1007|1008)\\b",
+    RegexOption.IGNORE_CASE,
+  )
+  private val RATE_LIMIT_RE = Regex(
+    "rate[\\s_-]*limit|too many (?:requests|events|messages)|slow down|throttl",
+    RegexOption.IGNORE_CASE,
+  )
+  private val TRANSIENT_RETRY_RE = Regex(
+    "timeout|timed out|eof|reset|broken pipe|connection abort|temporar|\\bclose\\s+(?:1001|1006|1011|1012|1013)\\b",
+    RegexOption.IGNORE_CASE,
+  )
+  private val PERMANENT_ABORT_RE = Regex(
+    "NostrMeshTransport closed|Session closed",
+    RegexOption.IGNORE_CASE,
+  )
+  private val QUORUM_ENTRY_SPLIT_RE = Regex(";\\s+(?=wss?://)", RegexOption.IGNORE_CASE)
+
+  fun isSizeRejection(error: String): Boolean = SIZE_REJECTION_RE.containsMatchIn(error)
+
+  fun shouldFallbackToCompact(error: String): Boolean {
+    if (PERMANENT_ABORT_RE.containsMatchIn(error)) return false
+    if (isSizeRejection(error)) return true
+    if (RATE_LIMIT_RE.containsMatchIn(error)) return false
+    if (error.startsWith("Nostr quorum failed") && error.contains("): ")) {
+      val entries = error.substringAfter("): ").split(QUORUM_ENTRY_SPLIT_RE)
+      val bareCloses = entries.count { BARE_RELAY_CLOSE_RE.containsMatchIn(it) }
+      val policyRejections = entries.count { POLICY_REJECTION_RE.containsMatchIn(it) }
+      return bareCloses > 0 && policyRejections <= bareCloses
+    }
+    return BARE_RELAY_CLOSE_RE.containsMatchIn(error)
+  }
+
+  fun shouldRetryTransient(error: String, allowCompactFallback: Boolean = false): Boolean {
+    if (PERMANENT_ABORT_RE.containsMatchIn(error)) return false
+    if (isSizeRejection(error)) return false
+    if (allowCompactFallback && shouldFallbackToCompact(error)) return false
+    if (RATE_LIMIT_RE.containsMatchIn(error) && !TRANSIENT_RETRY_RE.containsMatchIn(error)) return false
+    return TRANSIENT_RETRY_RE.containsMatchIn(error) || BARE_RELAY_CLOSE_RE.containsMatchIn(error)
+  }
+
+  fun formatChunkError(label: String, chunkNumber: Int, totalChunks: Int, error: String?): String {
+    val detail = error?.trim()?.takeIf { it.isNotEmpty() }
+    return if (detail != null) {
+      "$label upload interrupted at chunk $chunkNumber/$totalChunks: $detail"
+    } else {
+      "$label upload interrupted at chunk $chunkNumber/$totalChunks"
+    }
+  }
+
+  fun summarizeError(error: String, maxChars: Int = 200): String {
+    val clean = error.trim().replace(Regex("\\s+"), " ")
+    return if (clean.length <= maxChars) clean else clean.take(maxChars - 1) + "…"
+  }
+}
+
+object MediaAssembler {
+  fun prepareEncryptedChunks(
+    rawBytes: ByteArray,
+    roomFp: String,
+    maxBytes: Int,
+    chunkSize: Int = CryptoEngine.MEDIA_CHUNK_BYTES,
+  ): PreparedMediaUpload {
+    require(rawBytes.isNotEmpty() && rawBytes.size <= maxBytes) {
+      "Media payload (${rawBytes.size} B) exceeds max size ($maxBytes B)"
+    }
+    require(chunkSize in 1024..CryptoEngine.MAX_MEDIA_CHUNK_BYTES) {
+      "Invalid media chunk size ($chunkSize)"
+    }
+    val mediaId = CryptoEngine.randomHex(16)
+    val fileKeyBytes = CryptoEngine.fromHex(CryptoEngine.randomHex(32))
+    val totalChunks = (rawBytes.size + chunkSize - 1) / chunkSize
+    require(totalChunks in 1..CryptoEngine.MAX_MEDIA_CHUNKS) {
+      "Media requires too many chunks ($totalChunks)"
+    }
+    val chunks = ArrayList<MediaChunkBox>(totalChunks)
+    for (i in 0 until totalChunks) {
+      val from = i * chunkSize
+      val to = minOf(rawBytes.size, from + chunkSize)
+      val slice = rawBytes.copyOfRange(from, to)
+      chunks.add(
+        CryptoEngine.encryptMediaChunk(
+          fileKeyBytes = fileKeyBytes,
+          chunkBytes = slice,
+          roomFp = roomFp,
+          mediaId = mediaId,
+          chunkIndex = i,
+          totalChunks = totalChunks,
+        ),
+      )
+    }
+    return PreparedMediaUpload(
+      mediaId = mediaId,
+      fileKeyBytes = fileKeyBytes,
+      fileKeyB64 = CryptoEngine.b64(fileKeyBytes),
+      plainSha256 = CryptoEngine.sha256Hex(rawBytes),
+      totalBytes = rawBytes.size,
+      chunks = chunks,
+    )
+  }
+
+  fun reassembleMedia(entry: MediaAssemblyEntry, roomFp: String): ByteArray? {
+    val manifest = entry.manifest ?: return null
+    if (!entry.isComplete || manifest.burned) return null
+    val keyBytes = try {
+      CryptoEngine.unb64(manifest.fileKeyB64)
+    } catch (_: Exception) {
+      return null
+    }
+    if (keyBytes.size != 32) {
+      Arrays.fill(keyBytes, 0)
+      return null
+    }
+    return try {
+      val out = ByteArrayOutputStream(manifest.totalBytes)
+      for (i in 0 until manifest.totalChunks) {
+        val ref = entry.chunks[i] ?: return null
+        if (!ref.senderPubFp.equals(manifest.senderPubFp, ignoreCase = true)) return null
+        if (ref.totalChunks != manifest.totalChunks) return null
+        val plainChunk = CryptoEngine.decryptMediaChunk(
+          fileKeyBytes = keyBytes,
+          ctB64 = ref.ctB64,
+          ivB64 = ref.ivB64,
+          roomFp = roomFp,
+          mediaId = manifest.mediaId,
+          chunkIndex = i,
+          totalChunks = manifest.totalChunks,
+          expectedCipherSha256 = ref.cipherSha256,
+        ) ?: return null
+        out.write(plainChunk)
+        if (out.size() > manifest.totalBytes) return null
+      }
+      val assembled = out.toByteArray()
+      if (assembled.size != manifest.totalBytes) return null
+      val actualSha = CryptoEngine.sha256Hex(assembled)
+      if (!actualSha.equals(manifest.plainSha256, ignoreCase = true)) return null
+      assembled
+    } finally {
+      Arrays.fill(keyBytes, 0)
+    }
+  }
+
+  /**
+   * Checks whether raw JPEG or RIFF/WebP bytes contain EXIF/XMP metadata segments.
+   * Clean re-encoded bitmaps must return false.
+   */
+  fun containsExifOrXmpMarkers(bytes: ByteArray): Boolean {
+    if (bytes.size >= 4 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()) {
+      var pos = 2
+      while (pos + 4 <= bytes.size) {
+        if (bytes[pos] != 0xFF.toByte()) break
+        val marker = bytes[pos + 1].toInt() and 0xFF
+        pos += 2
+        if (marker == 0xD9 || marker == 0xDA) break // EOI or SOS
+        if (marker == 0x00 || marker == 0x01 || marker in 0xD0..0xD7) continue
+        if (pos + 2 > bytes.size) break
+        val segLen = ((bytes[pos].toInt() and 0xFF) shl 8) or (bytes[pos + 1].toInt() and 0xFF)
+        if (segLen < 2 || pos + segLen > bytes.size) break
+        if (marker in 0xE1..0xEF) {
+          val headLen = minOf(segLen - 2, 16)
+          val head = String(bytes, pos + 2, headLen, Charsets.US_ASCII)
+          if (head.startsWith("Exif") || head.startsWith("http://ns.adobe") || head.startsWith("XMP")) {
+            return true
+          }
+        }
+        pos += segLen
+      }
+    }
+    if (bytes.size >= 12 &&
+      bytes[0] == 'R'.code.toByte() &&
+      bytes[1] == 'I'.code.toByte() &&
+      bytes[2] == 'F'.code.toByte() &&
+      bytes[3] == 'F'.code.toByte() &&
+      bytes[8] == 'W'.code.toByte() &&
+      bytes[9] == 'E'.code.toByte() &&
+      bytes[10] == 'B'.code.toByte() &&
+      bytes[11] == 'P'.code.toByte()
+    ) {
+      var pos = 12
+      while (pos + 8 <= bytes.size) {
+        val fourCc = String(bytes, pos, 4, Charsets.US_ASCII)
+        val chunkLen = (bytes[pos + 4].toInt() and 0xFF) or
+          ((bytes[pos + 5].toInt() and 0xFF) shl 8) or
+          ((bytes[pos + 6].toInt() and 0xFF) shl 16) or
+          ((bytes[pos + 7].toInt() and 0xFF) shl 24)
+        if (fourCc == "EXIF" || fourCc == "XMP ") return true
+        val paddedLen = chunkLen + (chunkLen and 1)
+        if (chunkLen < 0 || pos + 8L + paddedLen > bytes.size) break
+        pos += 8 + paddedLen
+      }
+    }
+    return false
+  }
+}
+
+class MediaTempCache(private val cacheRoot: File) {
+  private val decryptedDir = File(cacheRoot, "decrypted_media")
+  private val cameraDir = File(cacheRoot, "camera")
+  private val voiceRecDir = File(cacheRoot, "voice_rec")
+
+  fun createCameraTempFile(): File {
+    cameraDir.mkdirs()
+    return File(cameraDir, "cap_${CryptoEngine.randomHex(8)}.jpg")
+  }
+
+  fun createVoiceTempFile(): File {
+    voiceRecDir.mkdirs()
+    return File(voiceRecDir, "rec_${CryptoEngine.randomHex(8)}.m4a")
+  }
+
+  fun writeDecryptedVoiceFile(mediaId: String, bytes: ByteArray): File {
+    decryptedDir.mkdirs()
+    val safeId = mediaId.lowercase(Locale.US).replace(Regex("[^0-9a-f]"), "").ifEmpty { "voice" }
+    val out = File(decryptedDir, "$safeId.m4a")
+    out.writeBytes(bytes)
+    return out
+  }
+
+  fun wipeDecryptedVoiceFile(mediaId: String) {
+    val safeId = mediaId.lowercase(Locale.US).replace(Regex("[^0-9a-f]"), "").ifEmpty { "voice" }
+    wipeFile(File(decryptedDir, "$safeId.m4a"))
+  }
+
+  fun wipeDecryptedDir() {
+    wipeDir(decryptedDir)
+  }
+
+  fun wipeAll() {
+    listOf(decryptedDir, cameraDir, voiceRecDir).forEach { wipeDir(it) }
+  }
+
+  private fun wipeFile(f: File) {
+    try {
+      if (f.exists() && f.isFile) {
+        val len = f.length().toInt().coerceIn(0, 512 * 1024)
+        if (len > 0) f.writeBytes(ByteArray(len))
+        f.delete()
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun wipeDir(dir: File) {
+    try {
+      if (dir.exists()) {
+        dir.walkBottomUp().forEach { f ->
+          if (f.isFile) {
+            wipeFile(f)
+          } else {
+            f.delete()
+          }
+        }
+      }
+    } catch (_: Exception) {
+    }
+  }
+}

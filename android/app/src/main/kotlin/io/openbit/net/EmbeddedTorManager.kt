@@ -151,6 +151,9 @@ interface TorRuntime {
   suspend fun startOnionRendezvous(localPort: Int, virtualPort: Int = 8787): OnionRendezvousState =
     OnionRendezvousState.Error("Onion rendezvous unsupported")
   suspend fun stopOnionRendezvous() {}
+  suspend fun startCallOnionService(localPort: Int, virtualPort: Int = 8788): OnionRendezvousState =
+    OnionRendezvousState.Error("Call onion service unsupported")
+  suspend fun stopCallOnionService() {}
 }
 
 class EmbeddedTorManager(context: Context) : TorRuntime {
@@ -167,6 +170,7 @@ class EmbeddedTorManager(context: Context) : TorRuntime {
   private var receiverRegistered = false
   private var eventListenerAttached = false
   private var activeOnionServiceId: String? = null
+  private var activeCallOnionServiceId: String? = null
 
   private val progressRegex = Regex("BOOTSTRAP\\s+PROGRESS=(\\d+)")
   private val summaryRegex = Regex("SUMMARY=\"([^\"]*)\"")
@@ -402,9 +406,69 @@ class EmbeddedTorManager(context: Context) : TorRuntime {
     _onionState.value = OnionRendezvousState.Idle
   }
 
+  override suspend fun startCallOnionService(localPort: Int, virtualPort: Int): OnionRendezvousState {
+    require(localPort in 1..65535 && virtualPort in 1..65535) { "Invalid port for call onion service" }
+    val ready = awaitReady(45_000L)
+    if (ready !is TorState.Ready) {
+      val err = (ready as? TorState.Error)?.message ?: "Tor is not ready for call onion service"
+      return OnionRendezvousState.Error(err)
+    }
+    val ctrl = boundService?.torControlConnection
+      ?: return OnionRendezvousState.Error("Tor control connection unavailable")
+    return withContext(Dispatchers.IO) {
+      try {
+        activeCallOnionServiceId?.let { prev ->
+          try {
+            ctrl.delOnion(prev)
+          } catch (_: Exception) {
+          }
+        }
+        val reply = ctrl.addOnion(
+          "NEW:ED25519-V3",
+          mapOf(virtualPort to "127.0.0.1:$localPort"),
+          listOf("DiscardPK"),
+        )
+        val serviceId = (
+          reply["onionAddress"]
+            ?: reply["serviceID"]
+            ?: reply["ServiceID"]
+            ?: reply.values.firstOrNull()
+          )
+          ?.trim()
+          ?.removeSuffix(".onion")
+          ?.lowercase(Locale.US)
+          .orEmpty()
+        if (!TorBridgeProtocol.isValidOnionServiceId(serviceId)) {
+          return@withContext OnionRendezvousState.Error("Tor did not return a valid v3 ServiceID")
+        }
+        activeCallOnionServiceId = serviceId
+        OnionRendezvousState.Active(
+          onionUrl = "http://$serviceId.onion:$virtualPort",
+          serviceId = serviceId,
+          localPort = localPort,
+        )
+      } catch (e: Exception) {
+        OnionRendezvousState.Error(e.message ?: "ADD_ONION failed")
+      }
+    }
+  }
+
+  override suspend fun stopCallOnionService() {
+    val svcId = activeCallOnionServiceId ?: return
+    activeCallOnionServiceId = null
+    val ctrl = boundService?.torControlConnection
+    withContext(Dispatchers.IO) {
+      try {
+        ctrl?.delOnion(svcId)
+      } catch (_: Exception) {
+      }
+    }
+  }
+
   @Synchronized
   override fun stop() {
     activeOnionServiceId = null
+    activeCallOnionServiceId = null
     _onionState.value = OnionRendezvousState.Idle
     val ctrl = boundService?.torControlConnection
     if (ctrl != null && eventListenerAttached) {

@@ -137,6 +137,78 @@ data class GraceKey(
   }
 }
 
+data class MediaChunkRef(
+  val mediaId: String,
+  val chunkIndex: Int,
+  val totalChunks: Int,
+  val ivB64: String,
+  val ctB64: String,
+  val cipherSha256: String,
+  val senderPubFp: String,
+)
+
+data class MediaManifestInfo(
+  val mediaId: String,
+  val mediaType: String,
+  val mime: String,
+  val senderPubFp: String,
+  val fileKeyB64: String,
+  val totalBytes: Int,
+  val totalChunks: Int,
+  val plainSha256: String,
+  val width: Int? = null,
+  val height: Int? = null,
+  val thumbB64: String? = null,
+  val durationMs: Long? = null,
+  val waveform: List<Int> = emptyList(),
+  val isPtt: Boolean = false,
+  val blockHeight: Long = 0L,
+  val burned: Boolean = false,
+)
+
+data class MediaAssemblyEntry(
+  val mediaId: String,
+  val manifest: MediaManifestInfo? = null,
+  val chunks: Map<Int, MediaChunkRef> = emptyMap(),
+) {
+  val receivedChunks: Int
+    get() {
+      val m = manifest ?: return chunks.size
+      return chunks.values.count {
+        it.senderPubFp.equals(m.senderPubFp, ignoreCase = true) &&
+          it.totalChunks == m.totalChunks
+      }
+    }
+
+  val isComplete: Boolean
+    get() {
+      val m = manifest ?: return false
+      if (m.burned || m.totalChunks !in 1..CryptoEngine.MAX_MEDIA_CHUNKS) return false
+      for (i in 0 until m.totalChunks) {
+        val ref = chunks[i] ?: return false
+        if (!ref.senderPubFp.equals(m.senderPubFp, ignoreCase = true)) return false
+        if (ref.totalChunks != m.totalChunks) return false
+      }
+      return true
+    }
+}
+
+data class CallSignalEvent(
+  val signalId: String,
+  val callId: String,
+  val action: String,
+  val senderPubFp: String,
+  val senderAlias: String,
+  val targetPubFp: String? = null,
+  val callMode: String = "tor_onion",
+  val ephemeralX25519Pub: String = "",
+  val onionHost: String? = null,
+  val lanHost: String? = null,
+  val port: Int = 0,
+  val createdAtMs: Long = 0L,
+  val safetyNumber: String = "",
+)
+
 data class FoldedChainState(
   val visibleBlocks: List<DecodedBlock>,
   val peers: Map<String, PeerInfo>,
@@ -154,6 +226,8 @@ data class FoldedChainState(
   val conflictHeights: Set<Long>,
   val hiddenInvalidCount: Int = 0,
   val encPubs: Map<String, String> = emptyMap(),
+  val mediaItems: Map<String, MediaAssemblyEntry> = emptyMap(),
+  val callSignals: List<CallSignalEvent> = emptyList(),
 )
 
 data class DecodeBatchResult(
@@ -401,7 +475,19 @@ object ChainEngine {
     encodeDefaults = true
   }
 
-  private val HIDDEN_CONTROL_KINDS = setOf("react", "vote", "rsvp", "settle", "ack", "rekey", "dag_sync")
+  private val HIDDEN_CONTROL_KINDS = setOf(
+    "react",
+    "vote",
+    "rsvp",
+    "settle",
+    "ack",
+    "rekey",
+    "dag_sync",
+    "media_chunk",
+    "call_signal",
+  )
+  private val MEDIA_ID_RE = Regex("^[0-9a-f]{32}$", RegexOption.IGNORE_CASE)
+  private val HEX64_RE = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
 
   fun decodeRawBlocksWithRatchet(
     rows: List<RawBlock>,
@@ -726,6 +812,9 @@ object ChainEngine {
     val conflictHeights = LinkedHashSet<Long>()
     val aliasOwner = LinkedHashMap<String, String>()
     val visibleBlocks = ArrayList<DecodedBlock>()
+    val mediaManifests = LinkedHashMap<String, MediaManifestInfo>()
+    val mediaChunksBySender = LinkedHashMap<String, MutableMap<Int, MediaChunkRef>>()
+    val callSignals = ArrayList<CallSignalEvent>()
     var hiddenInvalidCount = 0
 
     for (b in blocks) {
@@ -783,80 +872,210 @@ object ChainEngine {
       }
 
       if (!b.sealed && b.kind in HIDDEN_CONTROL_KINDS) {
-        if (target != null) {
-          when (b.kind) {
-            "react" -> {
-              val emoji = b.meta.get("emoji")?.jsonPrimitive?.contentOrNull ?: b.text
-              if (emoji.isNotEmpty()) {
-                val map = reactions.getOrPut(target) { LinkedHashMap() }
-                val list = map.getOrPut(emoji) { ArrayList() }
-                if (actor in list) list.remove(actor) else list.add(actor)
-                if (list.isEmpty()) map.remove(emoji)
+        when (b.kind) {
+          "media_chunk" -> {
+            if (b.sigValid && !b.replayAttack && !hasConflict && b.height !in burnedHeights && b.meta != null) {
+              val senderFp = b.pubFp?.trim()?.lowercase(Locale.US).orEmpty()
+              val mediaId = b.meta["mediaId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+              val idx = b.meta["idx"]?.jsonPrimitive?.intOrNull ?: -1
+              val total = b.meta["total"]?.jsonPrimitive?.intOrNull ?: 0
+              val ivB64 = b.meta["iv"]?.jsonPrimitive?.contentOrNull.orEmpty()
+              val ctB64 = b.meta["ct"]?.jsonPrimitive?.contentOrNull.orEmpty()
+              val cipherSha = b.meta["sha256"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+              if (
+                HEX64_RE.matches(senderFp) &&
+                MEDIA_ID_RE.matches(mediaId) &&
+                total in 1..CryptoEngine.MAX_MEDIA_CHUNKS &&
+                idx in 0 until total &&
+                ivB64.isNotEmpty() &&
+                ctB64.isNotEmpty() &&
+                HEX64_RE.matches(cipherSha)
+              ) {
+                val bucketKey = "$mediaId:$senderFp"
+                mediaChunksBySender.getOrPut(bucketKey) { LinkedHashMap() }[idx] = MediaChunkRef(
+                  mediaId = mediaId,
+                  chunkIndex = idx,
+                  totalChunks = total,
+                  ivB64 = ivB64,
+                  ctB64 = ctB64,
+                  cipherSha256 = cipherSha,
+                  senderPubFp = senderFp,
+                )
               }
             }
-            "vote" -> {
-              val opt = b.meta.get("option")?.jsonPrimitive?.intOrNull ?: -1
-              if (opt >= 0) {
-                pollVotes.getOrPut(target) { LinkedHashMap() }[actor] = opt
+          }
+          "call_signal" -> {
+            if (b.sigValid && !b.replayAttack && !hasConflict && b.height !in burnedHeights && b.meta != null) {
+              val senderFp = b.pubFp?.trim()?.lowercase(Locale.US).orEmpty()
+              val callId = b.meta["callId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+              val action = b.meta["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+              val callMode = b.meta["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US) ?: "tor_onion"
+              val epk = b.meta["epk"]?.jsonPrimitive?.contentOrNull.orEmpty()
+              val targetFp = b.meta["targetPubFp"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)
+              val onionHost = b.meta["onionHost"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)
+              val lanHost = b.meta["lanHost"]?.jsonPrimitive?.contentOrNull?.trim()
+              val port = b.meta["port"]?.jsonPrimitive?.intOrNull ?: 0
+              if (
+                HEX64_RE.matches(senderFp) &&
+                MEDIA_ID_RE.matches(callId) &&
+                action in setOf("offer", "accept", "reject", "hangup", "ptt")
+              ) {
+                callSignals.add(
+                  CallSignalEvent(
+                    signalId = b.blockId ?: b.id,
+                    callId = callId,
+                    action = action,
+                    senderPubFp = senderFp,
+                    senderAlias = b.alias,
+                    targetPubFp = targetFp?.takeIf { HEX64_RE.matches(it) },
+                    callMode = if (callMode == "lan_direct") "lan_direct" else "tor_onion",
+                    ephemeralX25519Pub = epk,
+                    onionHost = onionHost,
+                    lanHost = lanHost,
+                    port = port,
+                    createdAtMs = parseIsoMillis(b.createdAt) ?: 0L,
+                    safetyNumber = computePeerSafetyNumber(senderFp),
+                  ),
+                )
               }
             }
-            "rsvp" -> {
-              val status = b.meta.get("status")?.jsonPrimitive?.contentOrNull
-              if (status == "in" || status == "maybe" || status == "out") {
-                rsvps.getOrPut(target) { LinkedHashMap() }[actor] = b.alias to status
-              }
+          }
+          "react" -> if (target != null) {
+            val emoji = b.meta.get("emoji")?.jsonPrimitive?.contentOrNull ?: b.text
+            if (emoji.isNotEmpty()) {
+              val map = reactions.getOrPut(target) { LinkedHashMap() }
+              val list = map.getOrPut(emoji) { ArrayList() }
+              if (actor in list) list.remove(actor) else list.add(actor)
+              if (list.isEmpty()) map.remove(emoji)
             }
-            "settle" -> {
-              if (!b.sigValid || b.replayAttack) continue
-              val map = settlements.getOrPut(target) { LinkedHashMap() }
-              val rawTx = b.meta.get("txid")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-              val txid = if (BtcEngine.isValidTxId(rawTx)) rawTx.lowercase(Locale.US) else null
-              var replayBlocked = false
-              if (txid != null) {
-                val firstClaim = txIdFirstClaim[txid]
-                if (firstClaim != null && (firstClaim.first != target || firstClaim.second != actor)) {
-                  replayBlocked = true
-                } else if (firstClaim == null) {
-                  txIdFirstClaim[txid] = target to actor
-                }
-                usedTxIds.add(txid)
-              }
-              // NEVER trust peer-asserted verifiedOnChain: true without local verification
-              val peerClaimed = b.meta.get("verifiedOnChain")?.jsonPrimitive?.booleanOrNull == true
-              val localMatch = if (!replayBlocked && txid != null) localVerifications["$target:$txid"] else null
-              val verifiedOnChain = localMatch?.verifiedOnChain == true
-              val paidSats = localMatch?.paidSats ?: b.meta.get("paidSats")?.jsonPrimitive?.longOrNull
-              val conf = localMatch?.confirmations ?: b.meta.get("confirmations")?.jsonPrimitive?.intOrNull
-              val settledVia = b.meta.get("settledVia")?.jsonPrimitive?.contentOrNull
-              val rawPreHash = b.meta.get("preimageHash")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-              val preimageHash = if (BtcEngine.isValidTxId(rawPreHash)) rawPreHash.lowercase(Locale.US) else null
-              val entryState = when {
-                replayBlocked -> SettlementState.REPLAY_BLOCKED
-                localMatch != null -> localMatch.state
-                txid != null || peerClaimed -> SettlementState.CLAIMED_UNVERIFIED
-                else -> SettlementState.REQUESTED
-              }
-              map[actor] = SettlementEntry(
-                alias = b.alias,
-                at = b.createdAt,
-                state = entryState,
-                txid = txid,
-                verifiedOnChain = verifiedOnChain,
-                peerClaimedVerified = peerClaimed,
-                paidSats = paidSats,
-                confirmations = conf,
-                settledVia = settledVia,
-                preimageHash = preimageHash,
-                replayBlocked = replayBlocked,
-                verificationSource = localMatch?.verificationSource,
-              )
+          }
+          "vote" -> if (target != null) {
+            val opt = b.meta.get("option")?.jsonPrimitive?.intOrNull ?: -1
+            if (opt >= 0) {
+              pollVotes.getOrPut(target) { LinkedHashMap() }[actor] = opt
             }
-            "ack" -> {
-              acks.getOrPut(target) { LinkedHashMap() }[actor] = PeerInfo(b.alias, actor, b.createdAt)
+          }
+          "rsvp" -> if (target != null) {
+            val status = b.meta.get("status")?.jsonPrimitive?.contentOrNull
+            if (status == "in" || status == "maybe" || status == "out") {
+              rsvps.getOrPut(target) { LinkedHashMap() }[actor] = b.alias to status
             }
+          }
+          "settle" -> if (target != null) {
+            if (!b.sigValid || b.replayAttack) continue
+            val map = settlements.getOrPut(target) { LinkedHashMap() }
+            val rawTx = b.meta.get("txid")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val txid = if (BtcEngine.isValidTxId(rawTx)) rawTx.lowercase(Locale.US) else null
+            var replayBlocked = false
+            if (txid != null) {
+              val firstClaim = txIdFirstClaim[txid]
+              if (firstClaim != null && (firstClaim.first != target || firstClaim.second != actor)) {
+                replayBlocked = true
+              } else if (firstClaim == null) {
+                txIdFirstClaim[txid] = target to actor
+              }
+              usedTxIds.add(txid)
+            }
+            // NEVER trust peer-asserted verifiedOnChain: true without local verification
+            val peerClaimed = b.meta.get("verifiedOnChain")?.jsonPrimitive?.booleanOrNull == true
+            val localMatch = if (!replayBlocked && txid != null) localVerifications["$target:$txid"] else null
+            val verifiedOnChain = localMatch?.verifiedOnChain == true
+            val paidSats = localMatch?.paidSats ?: b.meta.get("paidSats")?.jsonPrimitive?.longOrNull
+            val conf = localMatch?.confirmations ?: b.meta.get("confirmations")?.jsonPrimitive?.intOrNull
+            val settledVia = b.meta.get("settledVia")?.jsonPrimitive?.contentOrNull
+            val rawPreHash = b.meta.get("preimageHash")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val preimageHash = if (BtcEngine.isValidTxId(rawPreHash)) rawPreHash.lowercase(Locale.US) else null
+            val entryState = when {
+              replayBlocked -> SettlementState.REPLAY_BLOCKED
+              localMatch != null -> localMatch.state
+              txid != null || peerClaimed -> SettlementState.CLAIMED_UNVERIFIED
+              else -> SettlementState.REQUESTED
+            }
+            map[actor] = SettlementEntry(
+              alias = b.alias,
+              at = b.createdAt,
+              state = entryState,
+              txid = txid,
+              verifiedOnChain = verifiedOnChain,
+              peerClaimedVerified = peerClaimed,
+              paidSats = paidSats,
+              confirmations = conf,
+              settledVia = settledVia,
+              preimageHash = preimageHash,
+              replayBlocked = replayBlocked,
+              verificationSource = localMatch?.verificationSource,
+            )
+          }
+          "ack" -> if (target != null) {
+            acks.getOrPut(target) { LinkedHashMap() }[actor] = PeerInfo(b.alias, actor, b.createdAt)
           }
         }
         continue
+      }
+
+      if ((b.kind == "image" || b.kind == "voice") && !b.sealed) {
+        val mediaId = b.meta?.get("mediaId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+        val senderFp = b.pubFp?.trim()?.lowercase(Locale.US).orEmpty()
+        val burned = b.height in burnedHeights || b.shredded || b.burnedLocally
+        val existingManifest = mediaManifests[mediaId]
+        val ownerMatches = existingManifest == null || existingManifest.senderPubFp.equals(senderFp, ignoreCase = true)
+        if (MEDIA_ID_RE.matches(mediaId) && HEX64_RE.matches(senderFp) && ownerMatches) {
+          if (burned) {
+            mediaManifests[mediaId] = MediaManifestInfo(
+              mediaId = mediaId,
+              mediaType = b.kind,
+              mime = "",
+              senderPubFp = senderFp,
+              fileKeyB64 = "",
+              totalBytes = 0,
+              totalChunks = 0,
+              plainSha256 = "",
+              blockHeight = b.height,
+              burned = true,
+            )
+          } else if (b.sigValid && !hasConflict && b.meta != null) {
+            val mime = b.meta["mime"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val fileKeyB64 = b.meta["fileKey"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val totalBytes = b.meta["totalBytes"]?.jsonPrimitive?.intOrNull ?: 0
+            val totalChunks = b.meta["totalChunks"]?.jsonPrimitive?.intOrNull ?: 0
+            val plainSha = b.meta["plainSha256"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+            val maxBytes = if (b.kind == "image") CryptoEngine.MAX_MEDIA_IMAGE_BYTES else CryptoEngine.MAX_MEDIA_VOICE_BYTES
+            val keyLenOk = try {
+              CryptoEngine.unb64(fileKeyB64).size == 32
+            } catch (_: Exception) {
+              false
+            }
+            if (
+              keyLenOk &&
+              totalBytes in 1..maxBytes &&
+              totalChunks in 1..CryptoEngine.MAX_MEDIA_CHUNKS &&
+              HEX64_RE.matches(plainSha)
+            ) {
+              val wf = (b.meta["waveform"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull?.coerceIn(0, 100) }
+                ?.take(64)
+                .orEmpty()
+              mediaManifests[mediaId] = MediaManifestInfo(
+                mediaId = mediaId,
+                mediaType = b.kind,
+                mime = mime,
+                senderPubFp = senderFp,
+                fileKeyB64 = fileKeyB64,
+                totalBytes = totalBytes,
+                totalChunks = totalChunks,
+                plainSha256 = plainSha,
+                width = b.meta["width"]?.jsonPrimitive?.intOrNull,
+                height = b.meta["height"]?.jsonPrimitive?.intOrNull,
+                thumbB64 = b.meta["thumb"]?.jsonPrimitive?.contentOrNull?.takeIf { it.length <= 4096 },
+                durationMs = b.meta["durationMs"]?.jsonPrimitive?.longOrNull,
+                waveform = wf,
+                isPtt = b.meta["ptt"]?.jsonPrimitive?.booleanOrNull == true,
+                blockHeight = b.height,
+                burned = false,
+              )
+            }
+          }
+        }
       }
 
       if (b.height in burnedHeights) {
@@ -870,6 +1089,16 @@ object ChainEngine {
         )
       } else {
         visibleBlocks.add(b.copy(aliasConflict = hasConflict))
+      }
+    }
+
+    val mediaItems = LinkedHashMap<String, MediaAssemblyEntry>()
+    for ((mediaId, manifest) in mediaManifests) {
+      if (manifest.burned) {
+        mediaItems[mediaId] = MediaAssemblyEntry(mediaId = mediaId, manifest = manifest, chunks = emptyMap())
+      } else {
+        val bucket = mediaChunksBySender["$mediaId:${manifest.senderPubFp}"].orEmpty()
+        mediaItems[mediaId] = MediaAssemblyEntry(mediaId = mediaId, manifest = manifest, chunks = bucket)
       }
     }
 
@@ -890,6 +1119,8 @@ object ChainEngine {
       conflictHeights = conflictHeights,
       hiddenInvalidCount = hiddenInvalidCount,
       encPubs = encPubs,
+      mediaItems = mediaItems,
+      callSignals = callSignals,
     )
   }
 

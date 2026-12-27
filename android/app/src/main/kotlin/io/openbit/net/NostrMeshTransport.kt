@@ -412,6 +412,12 @@ object NostrMeshProtocol {
   }
 }
 
+private fun sanitizeRelayText(raw: String, maxChars: Int = 160): String =
+  raw
+    .replace(Regex("[\\u0000-\\u001F\\u007F]+"), " ")
+    .trim()
+    .take(maxChars)
+
 private class MeshWebSocket(
   private val socket: Socket,
   private val input: InputStream,
@@ -421,6 +427,7 @@ private class MeshWebSocket(
   private val closing = AtomicBoolean(false)
   private val writeLock = ReentrantLock()
   @Volatile var closed = false
+  @Volatile var closeReason: String? = null
 
   fun setSoTimeout(timeoutMs: Int) {
     try {
@@ -524,7 +531,18 @@ private class MeshWebSocket(
 
       val payload = readExact(len.toInt())
       when (opcode) {
-        0x8 -> return null
+        0x8 -> {
+          if (payload.size >= 2) {
+            val code = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+            val reason = if (payload.size > 2) {
+              sanitizeRelayText(String(payload, 2, payload.size - 2, Charsets.UTF_8))
+            } else {
+              ""
+            }
+            closeReason = if (reason.isNotEmpty()) "close $code: $reason" else "close $code"
+          }
+          return null
+        }
         0x9 -> sendFrame(0xA, payload)
         0xA -> continue
         0x1, 0x0 -> {
@@ -573,10 +591,32 @@ private class PooledRelayConnection(
   scope: CoroutineScope,
   private val onClosed: (PooledRelayConnection) -> Unit,
 ) {
+  private data class NoticeRecord(
+    val seq: Int,
+    val timestampMs: Long,
+    val text: String,
+  )
+
   private val stateLock = Any()
   private val closed = AtomicBoolean(false)
   private val okWaiters = ConcurrentHashMap<String, CompletableDeferred<Result<Unit>>>()
   private val subWaiters = ConcurrentHashMap<String, Channel<RelaySubMessage>>()
+  private val noticeSeq = AtomicInteger(0)
+  @Volatile private var lastNotice: NoticeRecord? = null
+  @Volatile private var lastCloseReason: String? = null
+
+  fun currentNoticeSeq(): Int = noticeSeq.get()
+
+  fun latestNoticeSince(
+    seqAtStart: Int,
+    maxAgeMs: Long = 15_000L,
+    nowMs: Long = System.currentTimeMillis(),
+  ): String? {
+    val rec = lastNotice ?: return null
+    return if (rec.seq > seqAtStart && (nowMs - rec.timestampMs) <= maxAgeMs) rec.text else null
+  }
+
+  fun closeReasonOrNull(): String? = lastCloseReason
 
   init {
     scope.launch(Dispatchers.IO) {
@@ -624,48 +664,80 @@ private class PooledRelayConnection(
 
   private fun readLoop() {
     var closeReason = "Relay $url closed"
+    val initialNoticeSeq = noticeSeq.get()
     try {
       while (!closed.get() && !ws.closed) {
-        val raw = ws.readTextMessage() ?: break
+        val raw = ws.readTextMessage() ?: run {
+          val recentNotice = latestNoticeSince(initialNoticeSeq, maxAgeMs = 5_000L)
+          val wsReason = ws.closeReason
+          val detail = when {
+            !wsReason.isNullOrBlank() && !recentNotice.isNullOrBlank() -> "$wsReason; notice: $recentNotice"
+            !wsReason.isNullOrBlank() -> wsReason
+            !recentNotice.isNullOrBlank() -> "notice: $recentNotice"
+            else -> null
+          }
+          if (!detail.isNullOrBlank()) {
+            closeReason = "Relay $url closed ($detail)"
+          }
+          break
+        }
         val msg = try {
           json.parseToJsonElement(raw) as? JsonArray ?: continue
         } catch (_: Exception) {
           continue
         }
-        val msgType = msg.getOrNull(0)?.jsonPrimitive?.contentOrNull ?: continue
+        val msgType = (msg.getOrNull(0) as? JsonPrimitive)?.contentOrNull ?: continue
         when (msgType) {
           "OK" -> {
-            val evId = msg.getOrNull(1)?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US) ?: continue
+            val evId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.lowercase(Locale.US) ?: continue
             val waiter = synchronized(stateLock) { okWaiters.remove(evId) } ?: continue
-            val accepted = msg.getOrNull(2)?.jsonPrimitive?.booleanOrNull == true
+            val accepted = (msg.getOrNull(2) as? JsonPrimitive)?.booleanOrNull == true
             if (accepted) {
               waiter.complete(Result.success(Unit))
             } else {
-              val reason = msg.getOrNull(3)?.jsonPrimitive?.contentOrNull ?: "rejected"
+              val rawReason = (msg.getOrNull(3) as? JsonPrimitive)?.contentOrNull ?: "rejected"
+              val reason = sanitizeRelayText(rawReason).ifEmpty { "rejected" }
               waiter.complete(Result.failure(IllegalStateException("Relay $url rejected event: $reason")))
             }
           }
+          "NOTICE" -> {
+            val rawNote = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val note = sanitizeRelayText(rawNote)
+            if (note.isNotEmpty()) {
+              lastNotice = NoticeRecord(
+                seq = noticeSeq.incrementAndGet(),
+                timestampMs = System.currentTimeMillis(),
+                text = note,
+              )
+            }
+          }
           "EVENT" -> {
-            val subId = msg.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+            val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: continue
             val ev = msg.getOrNull(2) as? JsonObject ?: continue
             val ch = synchronized(stateLock) { subWaiters[subId] }
             ch?.trySend(RelaySubMessage.Event(ev))
           }
           "EOSE" -> {
-            val subId = msg.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+            val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: continue
             val ch = synchronized(stateLock) { subWaiters[subId] }
             ch?.trySend(RelaySubMessage.Eose)
           }
           "CLOSED" -> {
-            val subId = msg.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
-            val reason = msg.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: "closed"
+            val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: continue
+            val reason = sanitizeRelayText((msg.getOrNull(2) as? JsonPrimitive)?.contentOrNull ?: "closed")
+              .ifEmpty { "closed" }
             val ch = synchronized(stateLock) { subWaiters[subId] }
             ch?.trySend(RelaySubMessage.Closed(reason))
           }
         }
       }
     } catch (e: Exception) {
-      closeReason = e.message ?: "Relay $url closed"
+      val recentNotice = latestNoticeSince(initialNoticeSeq, maxAgeMs = 5_000L)
+      closeReason = when {
+        !recentNotice.isNullOrBlank() -> "Relay $url closed (notice: $recentNotice)"
+        e is EOFException -> "Relay $url closed"
+        else -> e.message ?: "Relay $url closed"
+      }
     } finally {
       close(closeReason)
     }
@@ -673,6 +745,7 @@ private class PooledRelayConnection(
 
   fun close(reason: String = "Relay $url closed") {
     if (!closed.compareAndSet(false, true)) return
+    lastCloseReason = reason
     val pendingOk: List<CompletableDeferred<Result<Unit>>>
     val pendingSubs: List<Channel<RelaySubMessage>>
     synchronized(stateLock) {
@@ -782,13 +855,14 @@ class NostrMeshTransport(
     var rawWs: MeshWebSocket? = null
     try {
       val conn = withContext(Dispatchers.IO) {
-        val ws = openWebSocket(url, opTimeoutMs.toInt())
+        val handshakeTimeoutMs = if (hasProxy) maxOf(opTimeoutMs.toInt(), 20_000) else opTimeoutMs.toInt()
+        val ws = openWebSocket(url, handshakeTimeoutMs)
         rawWs = ws
         if (transportClosed.get()) {
           ws.close()
           throw IllegalStateException("NostrMeshTransport closed")
         }
-        ws.setSoTimeout(maxOf(120_000, opTimeoutMs.toInt() * 2))
+        ws.setSoTimeout(maxOf(120_000, handshakeTimeoutMs * 2))
         PooledRelayConnection(
           url = url,
           ws = ws,
@@ -942,23 +1016,31 @@ class NostrMeshTransport(
     }
   }
 
+  private fun isDeterministicPublishRejection(message: String): Boolean =
+    message.contains("rejected event:") ||
+      Regex("\\bclose\\s+(1003|1007|1008|1009)\\b", RegexOption.IGNORE_CASE).containsMatchIn(message) ||
+      message.contains("notice:", ignoreCase = true)
+
   private suspend fun publishToSingleRelay(url: String, event: JsonObject, eventId: String): String =
     withContext(Dispatchers.IO) {
       val startedAt = System.currentTimeMillis()
+      val publishTimeoutMs = if (hasProxy) maxOf(opTimeoutMs, 18_000L) else opTimeoutMs
       var attempt = 0
       while (true) {
         attempt += 1
         var activeConn: PooledRelayConnection? = null
         var waiter: CompletableDeferred<Result<Unit>>? = null
         var wasReused = false
+        var noticeSeqAtStart = 0
         try {
           val (conn, reused) = getConnection(url)
           activeConn = conn
           wasReused = reused
+          noticeSeqAtStart = conn.currentNoticeSeq()
           val okDeferred = conn.registerOkWaiter(eventId)
-            ?: throw EOFException("Relay $url closed")
+            ?: throw EOFException(conn.closeReasonOrNull() ?: "Relay $url closed")
           waiter = okDeferred
-          withTimeout(opTimeoutMs) {
+          withTimeout(publishTimeoutMs) {
             conn.sendText(
               json.encodeToString(
                 JsonArray.serializer(),
@@ -977,18 +1059,23 @@ class NostrMeshTransport(
             activeConn?.unregisterOkWaiter(eventId, waiter)
           }
           if (e is TimeoutCancellationException) {
+            val note = activeConn?.latestNoticeSince(noticeSeqAtStart, maxAgeMs = publishTimeoutMs + 2_000L)
             activeConn?.close("Publish timeout on $url")
             health.recordFailure(url)
+            if (!note.isNullOrEmpty()) {
+              throw IllegalStateException("Publish timeout on $url (notice: $note)", e)
+            }
             throw e
           }
           if (e is CancellationException) throw e
-          val isRejection = e.message?.contains("rejected event:") == true
+          val errMsg = e.message.orEmpty()
+          val isRejection = isDeterministicPublishRejection(errMsg)
           if (wasReused && attempt == 1 && !isRejection && !transportClosed.get()) {
             activeConn?.close("Stale pooled connection on $url")
             continue
           }
-          if (!isRejection) {
-            activeConn?.close(e.message ?: "Publish error on $url")
+          if (!errMsg.contains("rejected event:")) {
+            activeConn?.close(errMsg.ifEmpty { "Publish error on $url" })
           }
           health.recordFailure(url)
           throw e

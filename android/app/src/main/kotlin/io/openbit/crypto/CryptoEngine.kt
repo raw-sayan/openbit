@@ -95,6 +95,22 @@ data class PowResult(
   val hash: String,
 )
 
+data class MediaChunkBox(
+  val iv: String,
+  val ct: String,
+  val cipherSha256: String,
+)
+
+data class X25519Keypair(
+  val pubB64: String,
+  val pubBytes: ByteArray,
+  val privBytes: ByteArray,
+) {
+  fun wipe() {
+    Arrays.fill(privBytes, 0)
+  }
+}
+
 data class GateCredentials(
   val gateId: String,
   val verifier: String,
@@ -124,6 +140,11 @@ object CryptoEngine {
   }
 
   private val CIPHER_BUCKETS = intArrayOf(1024, 4096, 14400)
+  const val MEDIA_CHUNK_BYTES = 9_216
+  const val MAX_MEDIA_CHUNK_BYTES = 16_384
+  const val MAX_MEDIA_IMAGE_BYTES = 262_144
+  const val MAX_MEDIA_VOICE_BYTES = 184_320
+  const val MAX_MEDIA_CHUNKS = 64
 
   val DIAL_WORDS = listOf(
     "amber", "anchor", "apex", "argon", "atlas", "aura", "azure", "beacon",
@@ -408,13 +429,95 @@ object CryptoEngine {
     }
   }
 
-  private fun hkdfSha256(salt: ByteArray, ikm: ByteArray, info: ByteArray): ByteArray {
+  fun hkdfSha256(salt: ByteArray, ikm: ByteArray, info: ByteArray): ByteArray {
     val prk = hmacSha256(salt, ikm)
     val mac = Mac.getInstance("HmacSHA256")
     mac.init(SecretKeySpec(prk, "HmacSHA256"))
     mac.update(info)
     mac.update(0x01.toByte())
-    return mac.doFinal()
+    val out = mac.doFinal()
+    Arrays.fill(prk, 0)
+    return out
+  }
+
+  fun generateX25519Keypair(): X25519Keypair {
+    val priv = ByteArray(32).also { X25519.generatePrivateKey(random, it) }
+    val pub = deriveX25519PublicKeyFromPriv(priv)
+    return X25519Keypair(
+      pubB64 = b64(pub),
+      pubBytes = pub,
+      privBytes = priv,
+    )
+  }
+
+  fun mediaChunkAad(roomFp: String, mediaId: String, chunkIndex: Int, totalChunks: Int): String {
+    val cleanRoom = roomFp.trim().lowercase()
+    val cleanMedia = mediaId.trim().lowercase()
+    require(HEX64_RE.matches(cleanRoom)) { "Invalid 64-hex roomFp for mediaChunkAad" }
+    require(HEX32_RE.matches(cleanMedia)) { "Invalid 32-hex mediaId for mediaChunkAad" }
+    require(totalChunks in 1..MAX_MEDIA_CHUNKS) { "Invalid totalChunks for mediaChunkAad" }
+    require(chunkIndex in 0 until totalChunks) { "Invalid chunkIndex for mediaChunkAad" }
+    return "openbit:media:v1|$cleanRoom|$cleanMedia|$chunkIndex|$totalChunks"
+  }
+
+  fun encryptMediaChunk(
+    fileKeyBytes: ByteArray,
+    chunkBytes: ByteArray,
+    roomFp: String,
+    mediaId: String,
+    chunkIndex: Int,
+    totalChunks: Int,
+    ivOverride: ByteArray? = null,
+  ): MediaChunkBox {
+    require(fileKeyBytes.size == 32) { "Media fileKey must be 32 bytes" }
+    require(chunkBytes.isNotEmpty() && chunkBytes.size <= MAX_MEDIA_CHUNK_BYTES) {
+      "Media chunk size out of bounds (${chunkBytes.size})"
+    }
+    val aad = mediaChunkAad(roomFp, mediaId, chunkIndex, totalChunks)
+    val iv = if (ivOverride != null) {
+      require(ivOverride.size == 12) { "Media chunk IV must be 12 bytes" }
+      ivOverride.copyOf()
+    } else {
+      ByteArray(12).also { random.nextBytes(it) }
+    }
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(fileKeyBytes, "AES"), GCMParameterSpec(128, iv))
+    cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+    val sealed = cipher.doFinal(chunkBytes)
+    return MediaChunkBox(
+      iv = b64(iv),
+      ct = b64(sealed),
+      cipherSha256 = sha256Hex(sealed),
+    )
+  }
+
+  fun decryptMediaChunk(
+    fileKeyBytes: ByteArray,
+    ctB64: String,
+    ivB64: String,
+    roomFp: String,
+    mediaId: String,
+    chunkIndex: Int,
+    totalChunks: Int,
+    expectedCipherSha256: String? = null,
+  ): ByteArray? {
+    return try {
+      if (fileKeyBytes.size != 32) return null
+      val iv = unb64(ivB64)
+      val ct = unb64(ctB64)
+      if (iv.size != 12 || ct.size <= 16 || ct.size > MAX_MEDIA_CHUNK_BYTES + 16) return null
+      if (!expectedCipherSha256.isNullOrEmpty()) {
+        val actualSha = sha256Hex(ct)
+        if (!actualSha.equals(expectedCipherSha256.trim(), ignoreCase = true)) return null
+      }
+      val aad = mediaChunkAad(roomFp, mediaId, chunkIndex, totalChunks)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(fileKeyBytes, "AES"), GCMParameterSpec(128, iv))
+      cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+      cipher.doFinal(ct)
+    } catch (_: Exception) {
+      null
+    }
   }
 
   fun deriveRoomBundle(

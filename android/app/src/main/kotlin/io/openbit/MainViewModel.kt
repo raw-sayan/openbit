@@ -2,6 +2,8 @@ package io.openbit
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.openbit.btc.BtcAddressResult
@@ -15,10 +17,21 @@ import io.openbit.btc.WalletVault
 import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.IdentityKeys
 import io.openbit.crypto.RoomBundle
+import io.openbit.media.MediaAssembler
+import io.openbit.media.MediaProcessor
+import io.openbit.media.MediaTempCache
+import io.openbit.media.MediaUploadPolicy
+import io.openbit.media.PreparedMediaUpload
+import io.openbit.media.VoiceAudioManager
+import io.openbit.media.VoicePlaybackUiState
+import io.openbit.media.VoiceRecordingUiState
 import io.openbit.net.BleActivationDecision
 import io.openbit.net.BleAssembledBlock
 import io.openbit.net.BleMeshStatus
 import io.openbit.net.BleMeshTransport
+import io.openbit.net.CallSessionManager
+import io.openbit.net.CallTransportMode
+import io.openbit.net.CallUiState
 import io.openbit.net.EmbeddedTorManager
 import io.openbit.net.NostrMeshProtocol
 import io.openbit.net.NostrWrappedBlock
@@ -140,6 +153,17 @@ data class NwcUiState(
   val error: String? = null,
 )
 
+data class DecryptedMediaBlob(
+  val mediaId: String,
+  val plainSha256: String,
+  val bytes: ByteArray,
+) {
+  override fun equals(other: Any?): Boolean =
+    other is DecryptedMediaBlob && mediaId == other.mediaId && plainSha256 == other.plainSha256
+
+  override fun hashCode(): Int = 31 * mediaId.hashCode() + plainSha256.hashCode()
+}
+
 data class MainUiState(
   val onboardingDone: Boolean = false,
   val unlocked: Boolean = false,
@@ -174,6 +198,11 @@ data class MainUiState(
   val bleNeedsAppSettings: Boolean = false,
   val bleNeedsLocationSettings: Boolean = false,
   val onionRendezvousState: OnionRendezvousState = OnionRendezvousState.Idle,
+  val decryptedMedia: Map<String, DecryptedMediaBlob> = emptyMap(),
+  val mediaUploadProgress: Pair<Int, Int>? = null,
+  val voiceRecording: VoiceRecordingUiState = VoiceRecordingUiState(),
+  val voicePlayback: VoicePlaybackUiState = VoicePlaybackUiState(),
+  val callState: CallUiState = CallUiState.Idle,
 )
 
 class MainViewModel internal constructor(
@@ -281,6 +310,12 @@ class MainViewModel internal constructor(
   private val bleMeshTransport = BleMeshTransport(application) { assembled ->
     handleBleAssembledBlock(assembled)
   }
+  private val mediaTempCache = MediaTempCache(application.cacheDir)
+  private val voiceAudioManager = VoiceAudioManager(application, mediaTempCache)
+  private val callSessionManager = CallSessionManager(application, torRuntime)
+  private var pendingCameraFile: java.io.File? = null
+  private val decryptedMediaCache = LinkedHashMap<String, DecryptedMediaBlob>()
+  private val mediaDecryptLock = Any()
 
   companion object {
     private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack", "dag_sync")
@@ -289,6 +324,7 @@ class MainViewModel internal constructor(
   }
 
   init {
+    mediaTempCache.wipeAll()
     viewModelScope.launch {
       torRuntime.state.collect { st ->
         _uiState.update { it.copy(torState = st) }
@@ -302,6 +338,29 @@ class MainViewModel internal constructor(
     viewModelScope.launch {
       bleMeshTransport.status.collect { st ->
         _uiState.update { it.copy(bleStatus = st) }
+      }
+    }
+    viewModelScope.launch {
+      voiceAudioManager.recordingState.collect { rec ->
+        _uiState.update { it.copy(voiceRecording = rec) }
+      }
+    }
+    viewModelScope.launch {
+      voiceAudioManager.playbackState.collect { pb ->
+        _uiState.update { it.copy(voicePlayback = pb) }
+      }
+    }
+    viewModelScope.launch {
+      callSessionManager.callState.collect { cs ->
+        _uiState.update { it.copy(callState = cs) }
+      }
+    }
+    viewModelScope.launch {
+      callSessionManager.callEventMessage.collect { msg ->
+        if (!msg.isNullOrEmpty()) {
+          callSessionManager.clearEventMessage()
+          _uiState.update { it.copy(notice = NoticeBanner(msg)) }
+        }
       }
     }
     val initialSettings = _uiState.value.transportSettings
@@ -365,6 +424,12 @@ class MainViewModel internal constructor(
     }
   }
 
+  @Volatile private var externalPickerLaunchedAtMs: Long = 0L
+
+  fun markExternalPickerLaunched() {
+    externalPickerLaunchedAtMs = System.currentTimeMillis()
+  }
+
   fun onAppBackgrounded() {
     backgroundedAtMs = System.currentTimeMillis()
   }
@@ -378,7 +443,15 @@ class MainViewModel internal constructor(
     refreshBlePrerequisiteStatus()
     val bgAt = backgroundedAtMs ?: return
     backgroundedAtMs = null
-    if (session != null && System.currentTimeMillis() - bgAt >= BACKGROUND_AUTO_LOCK_MS) {
+    val pickerMs = externalPickerLaunchedAtMs
+    externalPickerLaunchedAtMs = 0L
+    val now = System.currentTimeMillis()
+    val inRecentPicker = pickerMs > 0L && (now - pickerMs) < 180_000L
+    if (!inRecentPicker &&
+      session != null &&
+      callSessionManager.callState.value is CallUiState.Idle &&
+      now - bgAt >= BACKGROUND_AUTO_LOCK_MS
+    ) {
       panicLock()
     }
   }
@@ -901,6 +974,10 @@ class MainViewModel internal constructor(
     bleMeshTransport.stop()
     onionRendezvousServer?.stop()
     onionRendezvousServer = null
+    voiceAudioManager.wipeAll()
+    mediaTempCache.wipeAll()
+    callSessionManager.wipeAll()
+    clearPendingCameraFile()
     try {
       WalletVault.clear(getApplication())
     } catch (_: Exception) {
@@ -1619,6 +1696,7 @@ class MainViewModel internal constructor(
       session?.transport?.close()
       session?.bundle?.wipe()
       session?.identity?.wipe()
+      wipeMediaAndCallState()
       graceKey?.wipe()
       priorEpochKeys.values.forEach { it.wipe() }
       priorEpochKeys.clear()
@@ -1666,6 +1744,8 @@ class MainViewModel internal constructor(
           modeLabel = client.modeLabel,
           totalHeight = room.height,
           folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias, verifiedPeers = verifiedPeers),
+          decryptedMedia = emptyMap(),
+          mediaUploadProgress = null,
           nwc = if (loadedNwc != null) {
             NwcUiState(
               connected = true,
@@ -1758,6 +1838,7 @@ class MainViewModel internal constructor(
               }
             }
             _uiState.update { it.copy(folded = folded) }
+            onFoldedUpdated(folded, s)
           }
         }
       }
@@ -2017,6 +2098,7 @@ class MainViewModel internal constructor(
           folded = folded,
         )
       }
+      onFoldedUpdated(folded, s)
       remaining = stillLocked
       if (!decoded.ratcheted) break
     }
@@ -2184,6 +2266,7 @@ class MainViewModel internal constructor(
               folded = folded,
             )
           }
+          onFoldedUpdated(folded, s)
           if (hitDeferred) break
         }
         if (rows.size < 500) break
@@ -2510,8 +2593,29 @@ class MainViewModel internal constructor(
     text: String,
     meta: JsonObject? = null,
     ttl: Int? = null,
-  ): Boolean {
-    val active = session ?: return false
+    pullAfter: Boolean = true,
+  ): Boolean = commitEnvelopeWithError(
+    kind = kind,
+    text = text,
+    meta = meta,
+    ttl = ttl,
+    pullAfter = pullAfter,
+    setNoticeOnError = true,
+    maxTransientRetries = 0,
+    allowCompactFallback = false,
+  ) == null
+
+  private suspend fun commitEnvelopeWithError(
+    kind: String,
+    text: String,
+    meta: JsonObject? = null,
+    ttl: Int? = null,
+    pullAfter: Boolean = true,
+    setNoticeOnError: Boolean = true,
+    maxTransientRetries: Int = 0,
+    allowCompactFallback: Boolean = false,
+  ): String? {
+    val active = session ?: return "Session closed"
     val defaultTtl = _uiState.value.defaultTtlSeconds
     val effectiveTtl = ttl ?: if (kind !in PERSISTENT_KINDS) defaultTtl else null
 
@@ -2575,34 +2679,49 @@ class MainViewModel internal constructor(
       }
 
       if (active.transport.isNostrMesh) {
-        try {
-          active.transport.nostrMesh!!.publishSealedBlock(
-            ciphertext = sealed.ciphertext,
-            iv = sealed.iv,
-            tagKeyBytes = active.bundle.tagKeyBytes,
-          )
-        } catch (pubErr: Exception) {
-          if (bleEnabled) {
-            val innerHash = NostrMeshProtocol.computeInnerPayloadHash(sealed.ciphertext, sealed.iv)
-            bleMeshTransport.queuePendingBridge(sealed.ciphertext, sealed.iv, createdExpiresAtMs)
-            syncMutex.withLock {
-              processNostrWrappedBlocks(
-                listOf(
-                  NostrWrappedBlock(
-                    innerHash = innerHash,
-                    ciphertext = sealed.ciphertext,
-                    iv = sealed.iv,
-                    createdAtSec = System.currentTimeMillis() / 1000L,
-                    eventId = innerHash,
-                    outerPubkey = "",
+        var attempt = 0
+        while (true) {
+          try {
+            active.transport.nostrMesh!!.publishSealedBlock(
+              ciphertext = sealed.ciphertext,
+              iv = sealed.iv,
+              tagKeyBytes = active.bundle.tagKeyBytes,
+            )
+            break
+          } catch (pubErr: Exception) {
+            if (bleEnabled) {
+              val innerHash = NostrMeshProtocol.computeInnerPayloadHash(sealed.ciphertext, sealed.iv)
+              bleMeshTransport.queuePendingBridge(sealed.ciphertext, sealed.iv, createdExpiresAtMs)
+              syncMutex.withLock {
+                processNostrWrappedBlocks(
+                  listOf(
+                    NostrWrappedBlock(
+                      innerHash = innerHash,
+                      ciphertext = sealed.ciphertext,
+                      iv = sealed.iv,
+                      createdAtSec = System.currentTimeMillis() / 1000L,
+                      eventId = innerHash,
+                      outerPubkey = "",
+                    ),
                   ),
-                ),
-                fromBle = true,
-              )
+                  fromBle = true,
+                )
+              }
+              return null
             }
-            return true
+            val msg = pubErr.message ?: "error"
+            if (
+              attempt < maxTransientRetries &&
+              session === active &&
+              MediaUploadPolicy.shouldRetryTransient(msg, allowCompactFallback = allowCompactFallback)
+            ) {
+              attempt += 1
+              delay(400L * attempt)
+              if (session !== active) return "Session closed"
+              continue
+            }
+            throw pubErr
           }
-          throw pubErr
         }
       } else {
         active.transport.commitBlock(
@@ -2613,15 +2732,480 @@ class MainViewModel internal constructor(
           ttlSeconds = effectiveTtl,
         )
       }
-      pullOnce()
-      true
-    } catch (e: Exception) {
-      if (kind != "dag_sync") {
-        _uiState.update { it.copy(notice = NoticeBanner("Rejected: ${e.message ?: "error"}", true)) }
+      if (pullAfter) {
+        pullOnce()
       }
-      false
+      null
+    } catch (e: Exception) {
+      val reason = e.message ?: "error"
+      if (setNoticeOnError && kind != "dag_sync" && session === active) {
+        _uiState.update { it.copy(notice = NoticeBanner("Rejected: $reason", true)) }
+      }
+      reason
     }
   }
+
+  private fun onFoldedUpdated(folded: FoldedChainState, active: VaultSession) {
+    val settings = _uiState.value.transportSettings
+    if (folded.callSignals.isNotEmpty()) {
+      callSessionManager.onSignalsObserved(
+        signals = folded.callSignals,
+        myPubFp = active.identity.pubFp,
+        roomFp = active.bundle.fingerprint,
+        verifiedPeers = verifiedPeers,
+        torMode = settings.torMode,
+        proxyUrl = settings.proxyUrl,
+      )
+    }
+
+    val toEvict = ArrayList<String>()
+    val toDecrypt = ArrayList<io.openbit.state.MediaAssemblyEntry>()
+    synchronized(mediaDecryptLock) {
+      for ((mediaId, entry) in folded.mediaItems) {
+        val m = entry.manifest ?: continue
+        if (m.burned) {
+          if (decryptedMediaCache.containsKey(mediaId)) {
+            toEvict.add(mediaId)
+          }
+          continue
+        }
+        if (entry.isComplete && !decryptedMediaCache.containsKey(mediaId)) {
+          toDecrypt.add(entry)
+        }
+      }
+      if (toEvict.isNotEmpty()) {
+        for (id in toEvict) {
+          decryptedMediaCache.remove(id)?.let { java.util.Arrays.fill(it.bytes, 0) }
+          voiceAudioManager.wipeDecryptedMedia(id)
+        }
+        _uiState.update { it.copy(decryptedMedia = decryptedMediaCache.toMap()) }
+      }
+    }
+
+    if (toDecrypt.isNotEmpty()) {
+      val roomFp = active.bundle.fingerprint
+      viewModelScope.launch(Dispatchers.Default) {
+        var addedAny = false
+        for (entry in toDecrypt) {
+          val m = entry.manifest ?: continue
+          val plain = MediaAssembler.reassembleMedia(entry, roomFp) ?: continue
+          synchronized(mediaDecryptLock) {
+            if (session?.bundle?.fingerprint == roomFp && !decryptedMediaCache.containsKey(m.mediaId)) {
+              while (decryptedMediaCache.size >= 24) {
+                val oldest = decryptedMediaCache.keys.firstOrNull() ?: break
+                decryptedMediaCache.remove(oldest)?.let { java.util.Arrays.fill(it.bytes, 0) }
+              }
+              decryptedMediaCache[m.mediaId] = DecryptedMediaBlob(
+                mediaId = m.mediaId,
+                plainSha256 = m.plainSha256,
+                bytes = plain,
+              )
+              addedAny = true
+            } else {
+              java.util.Arrays.fill(plain, 0)
+            }
+          }
+        }
+        if (addedAny) {
+          val snapshot = synchronized(mediaDecryptLock) { decryptedMediaCache.toMap() }
+          _uiState.update { it.copy(decryptedMedia = snapshot) }
+        }
+      }
+    }
+  }
+
+  private fun clearPendingCameraFile() {
+    val f = pendingCameraFile
+    pendingCameraFile = null
+    if (f != null) {
+      try {
+        if (f.exists()) {
+          val len = f.length().toInt().coerceIn(0, 1024 * 1024)
+          if (len > 0) f.writeBytes(ByteArray(len))
+          f.delete()
+        }
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  fun createCameraTempUri(): Uri? {
+    if (session == null) return null
+    clearPendingCameraFile()
+    val file = mediaTempCache.createCameraTempFile()
+    pendingCameraFile = file
+    val app = getApplication<Application>()
+    return FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+  }
+
+  fun onCameraCaptureResult(success: Boolean) {
+    val file = pendingCameraFile
+    pendingCameraFile = null
+    if (!success || file == null || !file.exists()) {
+      if (file != null) {
+        try {
+          file.delete()
+        } catch (_: Exception) {
+        }
+      }
+      return
+    }
+    if (session == null || _uiState.value.sending) {
+      try {
+        file.delete()
+      } catch (_: Exception) {
+      }
+      return
+    }
+    _uiState.update { it.copy(sending = true) }
+    viewModelScope.launch {
+      try {
+        val compact = _uiState.value.transportSettings.bleMeshEnabled
+        val processed = withContext(Dispatchers.IO) {
+          MediaProcessor.processImageFileAndWipe(getApplication(), file, compactMode = compact)
+        }
+        sendProcessedImage(processed)
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Camera photo failed: ${e.message ?: "error"}", true))
+        }
+      } finally {
+        _uiState.update { it.copy(sending = false, mediaUploadProgress = null) }
+      }
+    }
+  }
+
+  fun sendImageFromUri(uri: Uri) {
+    if (session == null || _uiState.value.sending) return
+    _uiState.update { it.copy(sending = true) }
+    viewModelScope.launch {
+      try {
+        val compact = _uiState.value.transportSettings.bleMeshEnabled
+        val processed = withContext(Dispatchers.IO) {
+          MediaProcessor.processImageUri(getApplication(), uri, compactMode = compact)
+        }
+        sendProcessedImage(processed)
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Photo failed: ${e.message ?: "error"}", true))
+        }
+      } finally {
+        _uiState.update { it.copy(sending = false, mediaUploadProgress = null) }
+      }
+    }
+  }
+
+  private suspend fun uploadChunkedMedia(
+    rawBytes: ByteArray,
+    maxBytes: Int,
+    label: String,
+    manifestKind: String,
+    manifestText: (totalBytes: Int) -> String,
+    buildManifestMeta: (PreparedMediaUpload, Int) -> JsonObject,
+  ) {
+    val active = session ?: return
+    val useNostrPacing = active.transport.isNostrMesh && !_uiState.value.transportSettings.bleMeshEnabled
+    var chunkSize = CryptoEngine.MEDIA_CHUNK_BYTES
+    var initialFailure: Pair<Int, String>? = null
+    while (true) {
+      if (session !== active) return
+      val isCompactAttempt = chunkSize == MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES
+      val canFallbackCompact =
+        chunkSize > MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES &&
+          rawBytes.size <= MediaUploadPolicy.MAX_COMPACT_MEDIA_BYTES
+      val prepared = withContext(Dispatchers.Default) {
+        MediaAssembler.prepareEncryptedChunks(
+          rawBytes = rawBytes,
+          roomFp = active.bundle.fingerprint,
+          maxBytes = maxBytes,
+          chunkSize = chunkSize,
+        )
+      }
+      try {
+        val total = prepared.chunks.size
+        _uiState.update { it.copy(mediaUploadProgress = 0 to total) }
+        for (i in prepared.chunks.indices) {
+          if (session !== active) return
+          if (isCompactAttempt && useNostrPacing && i > 0) {
+            delay(MediaUploadPolicy.COMPACT_CHUNK_PACING_MS)
+            if (session !== active) return
+          }
+          val box = prepared.chunks[i]
+          val err = commitEnvelopeWithError(
+            kind = "media_chunk",
+            text = "",
+            meta = buildJsonObject {
+              put("mediaId", JsonPrimitive(prepared.mediaId))
+              put("idx", JsonPrimitive(i))
+              put("total", JsonPrimitive(total))
+              put("iv", JsonPrimitive(box.iv))
+              put("ct", JsonPrimitive(box.ct))
+              put("sha256", JsonPrimitive(box.cipherSha256))
+            },
+            pullAfter = false,
+            setNoticeOnError = false,
+            maxTransientRetries = 1,
+            allowCompactFallback = i == 0 && canFallbackCompact,
+          )
+          if (err != null) {
+            if (i == 0 && canFallbackCompact && session === active && MediaUploadPolicy.shouldFallbackToCompact(err)) {
+              initialFailure = total to err
+              chunkSize = MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES
+              prepared.wipe()
+              break
+            }
+            if (session === active) {
+              val sizeHint = if (
+                i == 0 &&
+                chunkSize > MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES &&
+                rawBytes.size > MediaUploadPolicy.MAX_COMPACT_MEDIA_BYTES &&
+                MediaUploadPolicy.isSizeRejection(err)
+              ) {
+                " (${maxOf(1, (rawBytes.size + 1023) / 1024)} KB exceeds 128 KB compact limit)"
+              } else {
+                ""
+              }
+              val priorHint = initialFailure?.let { (stdTotal, stdErr) ->
+                " (after standard chunk 1/$stdTotal failed: ${MediaUploadPolicy.summarizeError(stdErr)})"
+              }.orEmpty()
+              _uiState.update {
+                it.copy(
+                  notice = NoticeBanner(
+                    MediaUploadPolicy.formatChunkError(label, i + 1, total, err) + sizeHint + priorHint,
+                    true,
+                  ),
+                )
+              }
+            }
+            return
+          }
+          _uiState.update { it.copy(mediaUploadProgress = (i + 1) to total) }
+          if (i == prepared.chunks.lastIndex) {
+            if (session !== active) return
+            val manifestErr = commitEnvelopeWithError(
+              kind = manifestKind,
+              text = manifestText(prepared.totalBytes),
+              meta = buildManifestMeta(prepared, total),
+              pullAfter = true,
+              setNoticeOnError = false,
+              maxTransientRetries = 1,
+              allowCompactFallback = false,
+            )
+            if (manifestErr == null) {
+              sentSinceRekey += 1
+              val rekeyThreshold = _uiState.value.autoRekeyEvery
+              if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
+                sentSinceRekey = 0
+                triggerRekey("auto")
+              }
+            } else if (session === active) {
+              _uiState.update {
+                it.copy(
+                  notice = NoticeBanner(
+                    "$label manifest failed ($total/$total chunks sent): $manifestErr",
+                    true,
+                  ),
+                )
+              }
+            }
+            return
+          }
+        }
+      } finally {
+        prepared.wipe()
+      }
+    }
+  }
+
+  private suspend fun sendProcessedImage(processed: io.openbit.media.ProcessedImageResult) {
+    try {
+      uploadChunkedMedia(
+        rawBytes = processed.bytes,
+        maxBytes = CryptoEngine.MAX_MEDIA_IMAGE_BYTES,
+        label = "Photo",
+        manifestKind = "image",
+        manifestText = { totalBytes ->
+          val kb = maxOf(1, (totalBytes + 1023) / 1024)
+          "📷 Photo (${processed.width}×${processed.height} · $kb KB)"
+        },
+        buildManifestMeta = { prepared, total ->
+          buildJsonObject {
+            put("mediaId", JsonPrimitive(prepared.mediaId))
+            put("mediaType", JsonPrimitive("image"))
+            put("mime", JsonPrimitive(processed.mime))
+            put("fileKey", JsonPrimitive(prepared.fileKeyB64))
+            put("totalBytes", JsonPrimitive(prepared.totalBytes))
+            put("totalChunks", JsonPrimitive(total))
+            put("plainSha256", JsonPrimitive(prepared.plainSha256))
+            put("width", JsonPrimitive(processed.width))
+            put("height", JsonPrimitive(processed.height))
+            if (!processed.thumbB64.isNullOrEmpty()) {
+              put("thumb", JsonPrimitive(processed.thumbB64))
+            }
+          }
+        },
+      )
+    } finally {
+      java.util.Arrays.fill(processed.bytes, 0)
+    }
+  }
+
+  fun startVoiceRecording() {
+    if (session == null || _uiState.value.sending) return
+    val maxMs = if (_uiState.value.transportSettings.bleMeshEnabled) {
+      VoiceAudioManager.BLE_MAX_DURATION_MS
+    } else {
+      VoiceAudioManager.STANDARD_MAX_DURATION_MS
+    }
+    val started = voiceAudioManager.startRecording(maxDurationMs = maxMs) { note ->
+      sendRecordedVoiceNote(note)
+    }
+    if (!started) {
+      _uiState.update { it.copy(notice = NoticeBanner("Unable to start microphone recorder", true)) }
+    }
+  }
+
+  fun stopAndSendVoiceRecording() {
+    val note = voiceAudioManager.stopAndCollect()
+    if (note == null) {
+      if (voiceAudioManager.consumeAutoStoppedRecently()) return
+      _uiState.update { it.copy(notice = NoticeBanner("Voice note too short or empty", true)) }
+      return
+    }
+    sendRecordedVoiceNote(note)
+  }
+
+  fun cancelVoiceRecording() {
+    voiceAudioManager.cancelRecording()
+  }
+
+  private fun sendRecordedVoiceNote(note: io.openbit.media.RecordedVoiceNote) {
+    if (session == null || _uiState.value.sending) {
+      java.util.Arrays.fill(note.bytes, 0)
+      return
+    }
+    _uiState.update { it.copy(sending = true) }
+    viewModelScope.launch {
+      try {
+        uploadChunkedMedia(
+          rawBytes = note.bytes,
+          maxBytes = CryptoEngine.MAX_MEDIA_VOICE_BYTES,
+          label = "Voice",
+          manifestKind = "voice",
+          manifestText = { totalBytes ->
+            val secs = maxOf(1L, (note.durationMs + 500L) / 1000L)
+            val kb = maxOf(1, (totalBytes + 1023) / 1024)
+            "🎤 Voice note (${secs}s · $kb KB)"
+          },
+          buildManifestMeta = { prepared, total ->
+            buildJsonObject {
+              put("mediaId", JsonPrimitive(prepared.mediaId))
+              put("mediaType", JsonPrimitive("voice"))
+              put("mime", JsonPrimitive(note.mime))
+              put("fileKey", JsonPrimitive(prepared.fileKeyB64))
+              put("totalBytes", JsonPrimitive(prepared.totalBytes))
+              put("totalChunks", JsonPrimitive(total))
+              put("plainSha256", JsonPrimitive(prepared.plainSha256))
+              put("durationMs", JsonPrimitive(note.durationMs))
+              put("waveform", buildJsonArray { note.waveform.forEach { add(JsonPrimitive(it)) } })
+            }
+          },
+        )
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Voice note failed: ${e.message ?: "error"}", true))
+        }
+      } finally {
+        java.util.Arrays.fill(note.bytes, 0)
+        _uiState.update { it.copy(sending = false, mediaUploadProgress = null) }
+      }
+    }
+  }
+
+  fun togglePlayVoice(mediaId: String) {
+    val blob = _uiState.value.decryptedMedia[mediaId] ?: return
+    val dur = _uiState.value.folded.mediaItems[mediaId]?.manifest?.durationMs ?: 0L
+    voiceAudioManager.togglePlay(mediaId, blob.bytes, dur)
+  }
+
+  fun toggleVoicePlaybackSpeed() {
+    voiceAudioManager.toggleSpeed()
+  }
+
+  fun startCall(mode: CallTransportMode, targetPeerFp: String? = null, targetAlias: String = "") {
+    val active = session ?: return
+    val selfFp = active.identity.pubFp.lowercase(Locale.US)
+    val others = _uiState.value.folded.peers.values.filter { !it.pubFp.equals(selfFp, ignoreCase = true) }
+    val resolvedFp = targetPeerFp?.takeIf { it.isNotBlank() }
+      ?: if (others.size == 1) others[0].pubFp else null
+    val resolvedAlias = targetAlias.ifBlank {
+      others.firstOrNull { it.pubFp.equals(resolvedFp, ignoreCase = true) }?.alias
+        ?: if (others.size == 1) others[0].alias else "room peer"
+    }
+    val settings = _uiState.value.transportSettings
+    viewModelScope.launch {
+      callSessionManager.startCall(
+        mode = mode,
+        targetPeerFp = resolvedFp,
+        targetAlias = resolvedAlias,
+        verifiedPeers = verifiedPeers,
+        myPubFp = active.identity.pubFp,
+        torMode = settings.torMode,
+        proxyUrl = settings.proxyUrl,
+        sendSignal = { kind, text, meta, ttl ->
+          commitEnvelopeSuspend(kind = kind, text = text, meta = meta, ttl = ttl)
+        },
+      )
+    }
+  }
+
+  fun acceptIncomingCall() {
+    val active = session ?: return
+    val settings = _uiState.value.transportSettings
+    viewModelScope.launch {
+      callSessionManager.acceptIncomingCall(
+        roomFp = active.bundle.fingerprint,
+        myPubFp = active.identity.pubFp,
+        torMode = settings.torMode,
+        proxyUrl = settings.proxyUrl,
+        sendSignal = { kind, text, meta, ttl ->
+          commitEnvelopeSuspend(kind = kind, text = text, meta = meta, ttl = ttl)
+        },
+      )
+    }
+  }
+
+  fun rejectIncomingCall() {
+    viewModelScope.launch {
+      callSessionManager.rejectIncomingCall(
+        sendSignal = { kind, text, meta, ttl ->
+          commitEnvelopeSuspend(kind = kind, text = text, meta = meta, ttl = ttl)
+        },
+      )
+    }
+  }
+
+  fun hangupCall() {
+    viewModelScope.launch {
+      callSessionManager.hangup(
+        sendSignal = if (session != null) {
+          { kind, text, meta, ttl ->
+            commitEnvelopeSuspend(kind = kind, text = text, meta = meta, ttl = ttl)
+          }
+        } else {
+          null
+        },
+      )
+    }
+  }
+
+  fun toggleCallMute() = callSessionManager.toggleMute()
+
+  fun toggleCallSpeaker() = callSessionManager.toggleSpeaker()
+
+  fun toggleCallPttMode() = callSessionManager.togglePttMode()
+
+  fun setCallPttPressed(pressed: Boolean) = callSessionManager.setPttPressed(pressed)
 
   fun sendEnvelope(kind: String, text: String, meta: JsonObject? = null, ttl: Int? = null) {
     if (session == null || _uiState.value.sending) return
@@ -3093,12 +3677,24 @@ class MainViewModel internal constructor(
     }
   }
 
+  private fun wipeMediaAndCallState() {
+    voiceAudioManager.wipeAll()
+    mediaTempCache.wipeAll()
+    callSessionManager.wipeAll()
+    clearPendingCameraFile()
+    synchronized(mediaDecryptLock) {
+      decryptedMediaCache.values.forEach { java.util.Arrays.fill(it.bytes, 0) }
+      decryptedMediaCache.clear()
+    }
+  }
+
   fun panicLock() {
     pollJob?.cancel()
     ttlJob?.cancel()
     bleMeshTransport.stop()
     onionRendezvousServer?.stop()
     onionRendezvousServer = null
+    wipeMediaAndCallState()
     viewModelScope.launch {
       torRuntime.stopOnionRendezvous()
     }

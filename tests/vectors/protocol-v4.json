@@ -225,5 +225,18 @@
     "p2wpkhScripthash": "9623df75239b5daa7f5f03042d325b51498c4bb7059c7748b17049bf96f73888",
     "p2trAddr": "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
     "p2trScripthash": "a12cf1aa7c74a6e9f54984646526173abed2a9f4a4862dc83eb94e8e8ef5220a"
+  },
+  "mediaChunk": {
+    "fileKeyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "ivHex": "101112131415161718191a1b",
+    "roomFp": "f50b26235222008654fede7243686d2c74d2e0ce176648047ba5fc7ca5c12aed",
+    "mediaId": "aabbccddeeff00112233445566778899",
+    "chunkIndex": 0,
+    "totalChunks": 2,
+    "plainB64": "b3BlbmJpdC1tZWRpYS1jaHVuay12ZWN0b3ItdjE=",
+    "plainSha256": "76766ad5521c647e97817bf5e6fc5acd3951ecc5a325804dc1974973ef9f2972",
+    "iv": "EBESExQVFhcYGRob",
+    "ct": "Eo79eCugTp6nEGx0blQKO6I+JSNtpzTFiIvPEW99VtKoeUCKfCQbvi0Kj45L",
+    "cipherSha256": "5e143ec529729f74de60baf05f96995eab1908d5572e71535d24512124636c56"
   }
 }

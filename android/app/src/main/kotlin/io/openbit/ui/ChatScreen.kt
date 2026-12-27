@@ -4,12 +4,15 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.WindowManager
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,21 +41,37 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CurrencyBitcoin
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -64,7 +83,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -75,6 +96,9 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -85,9 +109,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import io.openbit.ChatStyle
+import io.openbit.DecryptedMediaBlob
 import io.openbit.MainUiState
 import io.openbit.btc.AmountParseResult
 import io.openbit.btc.BtcAddressResult
@@ -95,6 +122,10 @@ import io.openbit.btc.BtcEngine
 import io.openbit.btc.HIGH_VALUE_THRESHOLD_SATS
 import io.openbit.btc.LightningResult
 import io.openbit.btc.SettlementState
+import io.openbit.crypto.CryptoEngine
+import io.openbit.media.VoicePlaybackUiState
+import io.openbit.net.CallTransportMode
+import io.openbit.net.CallUiState
 import io.openbit.net.TorBridgeMode
 import io.openbit.net.TorMode
 import io.openbit.net.TorState
@@ -103,6 +134,7 @@ import io.openbit.state.ChainEngine
 import io.openbit.state.DecodedBlock
 import io.openbit.state.FoldedChainState
 import io.openbit.ui.theme.OpenBitColors
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -161,6 +193,21 @@ fun ChatScreen(
   onPanicLock: () -> Unit,
   onNukeAll: () -> Unit = {},
   onDismissNotice: () -> Unit,
+  onPickImage: () -> Unit = {},
+  onTakePhoto: () -> Unit = {},
+  onStartVoiceRecord: () -> Unit = {},
+  onStopAndSendVoice: () -> Unit = {},
+  onCancelVoiceRecord: () -> Unit = {},
+  onTogglePlayVoice: (String) -> Unit = {},
+  onToggleVoiceSpeed: () -> Unit = {},
+  onStartCall: (CallTransportMode) -> Unit = {},
+  onAcceptCall: () -> Unit = {},
+  onRejectCall: () -> Unit = {},
+  onHangupCall: () -> Unit = {},
+  onToggleCallMute: () -> Unit = {},
+  onToggleCallSpeaker: () -> Unit = {},
+  onToggleCallPttMode: () -> Unit = {},
+  onSetCallPttPressed: (Boolean) -> Unit = {},
 ) {
   val context = LocalContext.current
   val activity = context as? Activity
@@ -179,6 +226,11 @@ fun ChatScreen(
   var confirmDisableTor by remember { mutableStateOf(false) }
   var showRoomsSheet by remember { mutableStateOf(false) }
   var showAboutSettings by remember { mutableStateOf(false) }
+  var showHeaderMenu by remember { mutableStateOf(false) }
+  var showCallMenu by remember { mutableStateOf(false) }
+  var showAttachMenu by remember { mutableStateOf(false) }
+  var confirmLanCall by remember { mutableStateOf(false) }
+  var lightboxMedia by remember { mutableStateOf<DecryptedMediaBlob?>(null) }
   var showNickDialog by remember { mutableStateOf(false) }
   val listState = rememberLazyListState()
 
@@ -218,15 +270,18 @@ fun ChatScreen(
           .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
           Row(verticalAlignment = Alignment.CenterVertically) {
-            OpenBitLogoMark(size = 20.dp, onTripleTap = onPanicLock)
-            Spacer(modifier = Modifier.width(6.dp))
+            OpenBitLogoMark(size = 22.dp, onTripleTap = onPanicLock)
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
               text = state.roomLabel.ifEmpty { "channel" },
               color = OpenBitColors.TextPrimary,
               fontWeight = FontWeight.Bold,
-              fontSize = 15.5.sp,
+              fontSize = 16.sp,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
               modifier = Modifier
@@ -245,10 +300,15 @@ fun ChatScreen(
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
               )
             }
-            Spacer(modifier = Modifier.width(6.dp))
+          }
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
             TorStatusPill(
               torMode = state.transportSettings.torMode,
               torState = state.torState,
+              compact = true,
               onClick = {
                 if (state.transportSettings.torMode == TorMode.DIRECT) {
                   onSetTorMode(TorMode.BUILTIN)
@@ -257,37 +317,147 @@ fun ChatScreen(
                 }
               },
             )
+            Text(
+              text = "·",
+              color = OpenBitColors.TextMuted,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 11.sp,
+            )
+            Text(
+              text = "@${state.alias} #${state.pubFp.take(4)}",
+              color = OpenBitColors.TextMuted,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 11.sp,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier
+                .weight(1f)
+                .clickable { showNickDialog = true },
+            )
           }
-          Text(
-            text = "@${state.alias} #${state.pubFp.take(4)} · ${state.modeLabel} · fp ${state.fingerprint.take(8)}…",
-            color = OpenBitColors.TextMuted,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.clickable { showNickDialog = true },
-          )
         }
 
-        IconButton(onClick = { onOpenPaySheet("send") }, modifier = Modifier.size(38.dp)) {
-          Icon(Icons.Filled.CurrencyBitcoin, contentDescription = "Bitcoin Pay", tint = OpenBitColors.BtcOrange, modifier = Modifier.size(20.dp))
-        }
-        IconButton(onClick = { showRoomsSheet = true }, modifier = Modifier.size(38.dp)) {
-          Icon(Icons.Filled.Hub, contentDescription = "Rooms & Invite", tint = OpenBitColors.Cyan, modifier = Modifier.size(20.dp))
-        }
-        IconButton(onClick = onVerifyChain, modifier = Modifier.size(38.dp)) {
-          Icon(Icons.Filled.VerifiedUser, contentDescription = "Verify Mesh", tint = OpenBitColors.Green, modifier = Modifier.size(20.dp))
-        }
-        IconButton(onClick = { showAboutSettings = true }, modifier = Modifier.size(38.dp)) {
-          Icon(Icons.Filled.Settings, contentDescription = "Preferences & Info", tint = OpenBitColors.TextMuted, modifier = Modifier.size(20.dp))
-        }
-        IconButton(onClick = onPanicLock, modifier = Modifier.size(38.dp)) {
-          Icon(Icons.Filled.Lock, contentDescription = "Panic Lock", tint = OpenBitColors.Alert, modifier = Modifier.size(20.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          Box {
+            IconButton(
+              onClick = { showCallMenu = true },
+              enabled = state.callState is CallUiState.Idle,
+              modifier = Modifier.size(38.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Call,
+                contentDescription = "Encrypted Call",
+                tint = if (state.callState is CallUiState.Idle) OpenBitColors.Green else OpenBitColors.TextMuted,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+            DropdownMenu(
+              expanded = showCallMenu,
+              onDismissRequest = { showCallMenu = false },
+              containerColor = OpenBitColors.Elevated,
+            ) {
+              DropdownMenuItem(
+                text = {
+                  Column {
+                    Text("Encrypted Call (Tor .onion)", color = OpenBitColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Zero IP leaks · ~1s latency", color = OpenBitColors.Green, fontSize = 11.sp)
+                  }
+                },
+                leadingIcon = { Icon(Icons.Filled.Call, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showCallMenu = false
+                  onStartCall(CallTransportMode.TOR_ONION)
+                },
+              )
+              DropdownMenuItem(
+                text = {
+                  Column {
+                    Text("LAN Wi-Fi Call (Direct)", color = OpenBitColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Low latency · exposes local IP", color = OpenBitColors.Amber, fontSize = 11.sp)
+                  }
+                },
+                leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, tint = OpenBitColors.Amber, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showCallMenu = false
+                  confirmLanCall = true
+                },
+              )
+            }
+          }
+          IconButton(onClick = { onOpenPaySheet("send") }, modifier = Modifier.size(38.dp)) {
+            Icon(Icons.Filled.CurrencyBitcoin, contentDescription = "Bitcoin Pay", tint = OpenBitColors.BtcOrange, modifier = Modifier.size(20.dp))
+          }
+          Box {
+            IconButton(onClick = { showHeaderMenu = true }, modifier = Modifier.size(38.dp)) {
+              Icon(Icons.Filled.MoreVert, contentDescription = "Room & Mesh Menu", tint = OpenBitColors.TextMuted, modifier = Modifier.size(20.dp))
+            }
+            DropdownMenu(
+              expanded = showHeaderMenu,
+              onDismissRequest = { showHeaderMenu = false },
+              containerColor = OpenBitColors.Elevated,
+            ) {
+              DropdownMenuItem(
+                text = { Text("Rooms & Invite", color = OpenBitColors.TextPrimary, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.Hub, contentDescription = null, tint = OpenBitColors.Cyan, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showHeaderMenu = false
+                  showRoomsSheet = true
+                },
+              )
+              DropdownMenuItem(
+                text = { Text("Verify Mesh Integrity", color = OpenBitColors.TextPrimary, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showHeaderMenu = false
+                  onVerifyChain()
+                },
+              )
+              DropdownMenuItem(
+                text = { Text("Rotate Key (e${state.epoch + 1})", color = OpenBitColors.TextPrimary, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showHeaderMenu = false
+                  onRekey()
+                },
+              )
+              DropdownMenuItem(
+                text = { Text("Preferences & Info", color = OpenBitColors.TextPrimary, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.Settings, contentDescription = null, tint = OpenBitColors.TextMuted, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showHeaderMenu = false
+                  showAboutSettings = true
+                },
+              )
+            }
+          }
+          IconButton(onClick = onPanicLock, modifier = Modifier.size(38.dp)) {
+            Icon(Icons.Filled.Lock, contentDescription = "Panic Lock", tint = OpenBitColors.Alert, modifier = Modifier.size(20.dp))
+          }
         }
       }
     }
 
     HorizontalDivider(color = OpenBitColors.Border)
+
+    // Active / Ringing Call Banner
+    if (state.callState !is CallUiState.Idle) {
+      CallSessionBanner(
+        callState = state.callState,
+        onAccept = onAcceptCall,
+        onReject = onRejectCall,
+        onHangup = onHangupCall,
+        onToggleMute = onToggleCallMute,
+        onToggleSpeaker = onToggleCallSpeaker,
+        onTogglePttMode = onToggleCallPttMode,
+        onSetPttPressed = onSetCallPttPressed,
+      )
+      HorizontalDivider(color = OpenBitColors.Border)
+    }
 
     // Notice Banner
     val notice = state.notice
@@ -398,6 +568,11 @@ fun ChatScreen(
           myPubFp = state.pubFp,
           nwcConnected = state.nwc.connected,
           nwcPayingHeight = state.nwc.payingBlockHeight,
+          decryptedMedia = state.decryptedMedia,
+          voicePlayback = state.voicePlayback,
+          onOpenImage = { blob -> lightboxMedia = blob },
+          onTogglePlayVoice = onTogglePlayVoice,
+          onToggleVoiceSpeed = onToggleVoiceSpeed,
           onOpenWallet = { uri ->
             try {
               context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(uri)))
@@ -502,61 +677,168 @@ fun ChatScreen(
       }
     }
 
+    // Media chunk upload progress
+    val uploadProg = state.mediaUploadProgress
+    if (uploadProg != null) {
+      val (sentChunks, totalChunks) = uploadProg
+      Surface(color = OpenBitColors.Elevated, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+          Text(
+            text = "Encrypting & sealing media chunks ($sentChunks/$totalChunks)…",
+            color = OpenBitColors.Cyan,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+          )
+          Spacer(modifier = Modifier.height(4.dp))
+          LinearProgressIndicator(
+            progress = { if (totalChunks > 0) sentChunks.toFloat() / totalChunks.toFloat() else 0f },
+            color = OpenBitColors.Green,
+            trackColor = OpenBitColors.Bg,
+            modifier = Modifier.fillMaxWidth().height(3.dp),
+          )
+        }
+      }
+    }
+
     // Composer Row
     Surface(color = OpenBitColors.Surface) {
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        val composerShape = if (isTerminalMode) RoundedCornerShape(8.dp) else RoundedCornerShape(24.dp)
-        val sendShape = if (isTerminalMode) RoundedCornerShape(8.dp) else CircleShape
-        OutlinedTextField(
-          value = composerText,
-          onValueChange = { composerText = it },
-          placeholder = {
-            Text(
-              text = if (isTerminalMode) "> command or message…" else "Message or /command…",
-              fontFamily = if (isTerminalMode) FontFamily.Monospace else FontFamily.Default,
-              fontSize = 13.5.sp,
-            )
-          },
-          textStyle = if (isTerminalMode) {
-            TextStyle(
-              color = OpenBitColors.TextPrimary,
-              fontFamily = FontFamily.Monospace,
-              fontSize = 13.5.sp,
-            )
-          } else {
-            TextStyle(
-              color = OpenBitColors.TextPrimary,
-              fontSize = 14.sp,
-            )
-          },
-          singleLine = true,
-          shape = composerShape,
-          modifier = Modifier.weight(1f),
+      if (state.voiceRecording.recording) {
+        VoiceRecordingBar(
+          elapsedMs = state.voiceRecording.elapsedMs,
+          maxDurationMs = state.voiceRecording.maxDurationMs,
+          liveBars = state.voiceRecording.liveBars,
+          onCancel = onCancelVoiceRecord,
+          onSend = onStopAndSendVoice,
         )
-        Spacer(modifier = Modifier.width(8.dp))
-        Box(
+      } else {
+        Row(
           modifier = Modifier
-            .size(46.dp)
-            .clip(sendShape)
-            .background(if (composerText.isNotBlank() && !state.sending) OpenBitColors.Green else OpenBitColors.Elevated)
-            .clickable(enabled = composerText.isNotBlank() && !state.sending) {
-              val text = composerText
-              composerText = ""
-              onSubmitInput(text)
-            },
-          contentAlignment = Alignment.Center,
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          Icon(
-            imageVector = Icons.AutoMirrored.Filled.Send,
-            contentDescription = "Send",
-            tint = if (composerText.isNotBlank()) OpenBitColors.Bg else OpenBitColors.TextMuted,
-            modifier = Modifier.size(20.dp),
+          Box {
+            IconButton(
+              onClick = { showAttachMenu = true },
+              enabled = !state.sending,
+              modifier = Modifier.size(40.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Add,
+                contentDescription = "Attach Media or Call",
+                tint = OpenBitColors.Cyan,
+                modifier = Modifier.size(22.dp),
+              )
+            }
+            DropdownMenu(
+              expanded = showAttachMenu,
+              onDismissRequest = { showAttachMenu = false },
+              containerColor = OpenBitColors.Elevated,
+            ) {
+              DropdownMenuItem(
+                text = { Text("Photo from Gallery (zero-EXIF)", color = OpenBitColors.TextPrimary, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showAttachMenu = false
+                  onPickImage()
+                },
+              )
+              DropdownMenuItem(
+                text = { Text("Take Photo (Camera)", color = OpenBitColors.TextPrimary, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.CameraAlt, contentDescription = null, tint = OpenBitColors.Cyan, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showAttachMenu = false
+                  onTakePhoto()
+                },
+              )
+              DropdownMenuItem(
+                text = { Text("Encrypted Call (Tor .onion)", color = OpenBitColors.TextPrimary, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.Call, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showAttachMenu = false
+                  onStartCall(CallTransportMode.TOR_ONION)
+                },
+              )
+              DropdownMenuItem(
+                text = { Text("LAN Wi-Fi Call (Direct IP)", color = OpenBitColors.Amber, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, tint = OpenBitColors.Amber, modifier = Modifier.size(18.dp)) },
+                onClick = {
+                  showAttachMenu = false
+                  confirmLanCall = true
+                },
+              )
+            }
+          }
+
+          val composerShape = if (isTerminalMode) RoundedCornerShape(8.dp) else RoundedCornerShape(24.dp)
+          val sendShape = if (isTerminalMode) RoundedCornerShape(8.dp) else CircleShape
+          OutlinedTextField(
+            value = composerText,
+            onValueChange = { composerText = it },
+            placeholder = {
+              Text(
+                text = if (isTerminalMode) "> command or message…" else "Message or /command…",
+                fontFamily = if (isTerminalMode) FontFamily.Monospace else FontFamily.Default,
+                fontSize = 13.5.sp,
+              )
+            },
+            textStyle = if (isTerminalMode) {
+              TextStyle(
+                color = OpenBitColors.TextPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.5.sp,
+              )
+            } else {
+              TextStyle(
+                color = OpenBitColors.TextPrimary,
+                fontSize = 14.sp,
+              )
+            },
+            singleLine = true,
+            shape = composerShape,
+            modifier = Modifier.weight(1f),
           )
+          Spacer(modifier = Modifier.width(8.dp))
+          if (composerText.isNotBlank()) {
+            Box(
+              modifier = Modifier
+                .size(46.dp)
+                .clip(sendShape)
+                .background(if (!state.sending) OpenBitColors.Green else OpenBitColors.Elevated)
+                .clickable(enabled = !state.sending) {
+                  val text = composerText
+                  composerText = ""
+                  onSubmitInput(text)
+                },
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Filled.Send,
+                contentDescription = "Send",
+                tint = if (!state.sending) OpenBitColors.Bg else OpenBitColors.TextMuted,
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          } else {
+            Box(
+              modifier = Modifier
+                .size(46.dp)
+                .clip(sendShape)
+                .background(if (!state.sending) OpenBitColors.Elevated else OpenBitColors.Surface)
+                .border(1.dp, OpenBitColors.Cyan.copy(alpha = 0.45f), sendShape)
+                .clickable(enabled = !state.sending) {
+                  onStartVoiceRecord()
+                },
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Mic,
+                contentDescription = "Record Voice Note",
+                tint = OpenBitColors.Cyan,
+                modifier = Modifier.size(21.dp),
+              )
+            }
+          }
         }
       }
     }
@@ -777,6 +1059,52 @@ fun ChatScreen(
     )
   }
 
+  if (confirmLanCall) {
+    AlertDialog(
+      onDismissRequest = { confirmLanCall = false },
+      containerColor = OpenBitColors.Surface,
+      title = {
+        Text("LAN Wi-Fi Call Privacy Warning", color = OpenBitColors.Amber, fontWeight = FontWeight.Bold)
+      },
+      text = {
+        Text(
+          "LAN Direct calls achieve low latency (<100ms) and remain end-to-end encrypted, but share your local Wi-Fi IP address with peers in this room. Use Tor .onion calling for zero IP exposure.",
+          color = OpenBitColors.TextPrimary,
+          fontSize = 13.sp,
+        )
+      },
+      confirmButton = {
+        Button(
+          colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Amber, contentColor = OpenBitColors.Bg),
+          onClick = {
+            confirmLanCall = false
+            onStartCall(CallTransportMode.LAN_DIRECT)
+          },
+        ) {
+          Text("Start LAN Call", fontWeight = FontWeight.Bold)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { confirmLanCall = false }) {
+          Text("Cancel", color = OpenBitColors.TextMuted)
+        }
+      },
+    )
+  }
+
+  val activeLightbox = lightboxMedia?.let { state.decryptedMedia[it.mediaId] }
+  if (lightboxMedia != null && activeLightbox == null) {
+    LaunchedEffect(Unit) {
+      lightboxMedia = null
+    }
+  }
+  if (activeLightbox != null) {
+    ImageLightboxDialog(
+      blob = activeLightbox,
+      onDismiss = { lightboxMedia = null },
+    )
+  }
+
   if (showNickDialog) {
     var nickDraft by remember(state.alias) { mutableStateOf(state.alias) }
     AlertDialog(
@@ -821,6 +1149,11 @@ private fun BlockCard(
   myPubFp: String,
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
+  decryptedMedia: Map<String, DecryptedMediaBlob>,
+  voicePlayback: VoicePlaybackUiState,
+  onOpenImage: (DecryptedMediaBlob) -> Unit,
+  onTogglePlayVoice: (String) -> Unit,
+  onToggleVoiceSpeed: () -> Unit,
   onOpenWallet: (String) -> Unit,
   onPayNwc: (DecodedBlock) -> Unit,
   onShowQr: (String) -> Unit,
@@ -839,6 +1172,11 @@ private fun BlockCard(
       myPubFp = myPubFp,
       nwcConnected = nwcConnected,
       nwcPayingHeight = nwcPayingHeight,
+      decryptedMedia = decryptedMedia,
+      voicePlayback = voicePlayback,
+      onOpenImage = onOpenImage,
+      onTogglePlayVoice = onTogglePlayVoice,
+      onToggleVoiceSpeed = onToggleVoiceSpeed,
       onOpenWallet = onOpenWallet,
       onPayNwc = onPayNwc,
       onShowQr = onShowQr,
@@ -857,6 +1195,11 @@ private fun BlockCard(
       myPubFp = myPubFp,
       nwcConnected = nwcConnected,
       nwcPayingHeight = nwcPayingHeight,
+      decryptedMedia = decryptedMedia,
+      voicePlayback = voicePlayback,
+      onOpenImage = onOpenImage,
+      onTogglePlayVoice = onTogglePlayVoice,
+      onToggleVoiceSpeed = onToggleVoiceSpeed,
       onOpenWallet = onOpenWallet,
       onPayNwc = onPayNwc,
       onShowQr = onShowQr,
@@ -878,6 +1221,11 @@ private fun TerminalBlockRow(
   myPubFp: String,
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
+  decryptedMedia: Map<String, DecryptedMediaBlob>,
+  voicePlayback: VoicePlaybackUiState,
+  onOpenImage: (DecryptedMediaBlob) -> Unit,
+  onTogglePlayVoice: (String) -> Unit,
+  onToggleVoiceSpeed: () -> Unit,
   onOpenWallet: (String) -> Unit,
   onPayNwc: (DecodedBlock) -> Unit,
   onShowQr: (String) -> Unit,
@@ -1029,6 +1377,11 @@ private fun TerminalBlockRow(
       myPubFp = myPubFp,
       nwcConnected = nwcConnected,
       nwcPayingHeight = nwcPayingHeight,
+      decryptedMedia = decryptedMedia,
+      voicePlayback = voicePlayback,
+      onOpenImage = onOpenImage,
+      onTogglePlayVoice = onTogglePlayVoice,
+      onToggleVoiceSpeed = onToggleVoiceSpeed,
       onOpenWallet = onOpenWallet,
       onPayNwc = onPayNwc,
       onShowQr = onShowQr,
@@ -1051,6 +1404,11 @@ private fun BubbleBlockRow(
   myPubFp: String,
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
+  decryptedMedia: Map<String, DecryptedMediaBlob>,
+  voicePlayback: VoicePlaybackUiState,
+  onOpenImage: (DecryptedMediaBlob) -> Unit,
+  onTogglePlayVoice: (String) -> Unit,
+  onToggleVoiceSpeed: () -> Unit,
   onOpenWallet: (String) -> Unit,
   onPayNwc: (DecodedBlock) -> Unit,
   onShowQr: (String) -> Unit,
@@ -1086,7 +1444,7 @@ private fun BubbleBlockRow(
 
   val isMine = block.mine
   val isAlert = block.kind == "panic" || !block.sigValid || block.aliasConflict
-  val isRichBlock = block.kind in setOf("wallet", "pay", "split", "poll", "event", "code", "panic")
+  val isRichBlock = block.kind in setOf("wallet", "pay", "split", "poll", "event", "code", "panic", "image", "voice")
 
   val bubbleShape = if (isMine) {
     RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 18.dp, bottomEnd = 4.dp)
@@ -1195,6 +1553,11 @@ private fun BubbleBlockRow(
           myPubFp = myPubFp,
           nwcConnected = nwcConnected,
           nwcPayingHeight = nwcPayingHeight,
+          decryptedMedia = decryptedMedia,
+          voicePlayback = voicePlayback,
+          onOpenImage = onOpenImage,
+          onTogglePlayVoice = onTogglePlayVoice,
+          onToggleVoiceSpeed = onToggleVoiceSpeed,
           onOpenWallet = onOpenWallet,
           onPayNwc = onPayNwc,
           onShowQr = onShowQr,
@@ -1220,6 +1583,11 @@ private fun BlockBodyContent(
   myPubFp: String,
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
+  decryptedMedia: Map<String, DecryptedMediaBlob>,
+  voicePlayback: VoicePlaybackUiState,
+  onOpenImage: (DecryptedMediaBlob) -> Unit,
+  onTogglePlayVoice: (String) -> Unit,
+  onToggleVoiceSpeed: () -> Unit,
   onOpenWallet: (String) -> Unit,
   onPayNwc: (DecodedBlock) -> Unit,
   onShowQr: (String) -> Unit,
@@ -1515,6 +1883,26 @@ private fun BlockBodyContent(
         }
       }
     }
+    block.kind == "image" -> {
+      ImageBlockBody(
+        block = block,
+        state = state,
+        isTerminal = isTerminal,
+        decryptedMedia = decryptedMedia,
+        onOpenImage = onOpenImage,
+      )
+    }
+    block.kind == "voice" -> {
+      VoiceBlockBody(
+        block = block,
+        state = state,
+        isTerminal = isTerminal,
+        decryptedMedia = decryptedMedia,
+        voicePlayback = voicePlayback,
+        onTogglePlayVoice = onTogglePlayVoice,
+        onToggleVoiceSpeed = onToggleVoiceSpeed,
+      )
+    }
     else -> {
       Text(
         text = block.text,
@@ -1531,6 +1919,604 @@ private fun BlockBodyContent(
           fontSize = 10.5.sp,
           fontFamily = FontFamily.Monospace,
         )
+      }
+    }
+  }
+}
+
+private fun formatDurationMs(ms: Long): String {
+  val totalSec = maxOf(0L, ms / 1000L)
+  val mins = totalSec / 60L
+  val secs = totalSec % 60L
+  return String.format(Locale.US, "%d:%02d", mins, secs)
+}
+
+@Composable
+private fun ImageBlockBody(
+  block: DecodedBlock,
+  state: FoldedChainState,
+  isTerminal: Boolean,
+  decryptedMedia: Map<String, DecryptedMediaBlob>,
+  onOpenImage: (DecryptedMediaBlob) -> Unit,
+) {
+  val mediaId = block.meta?.get("mediaId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+  val entry = state.mediaItems[mediaId]
+  val blob = decryptedMedia[mediaId]
+  val fullBitmap = remember(mediaId, blob?.plainSha256) {
+    blob?.let {
+      try {
+        BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size)?.asImageBitmap()
+      } catch (_: Exception) {
+        null
+      }
+    }
+  }
+  val thumbBitmap = remember(mediaId, entry?.manifest?.thumbB64) {
+    entry?.manifest?.thumbB64?.let { b64 ->
+      try {
+        val raw = CryptoEngine.unb64(b64)
+        BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
+      } catch (_: Exception) {
+        null
+      }
+    }
+  }
+
+  Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    if (fullBitmap != null && blob != null) {
+      Image(
+        bitmap = fullBitmap,
+        contentDescription = "Encrypted Photo",
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(min = 120.dp, max = 260.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(10.dp))
+          .clickable { onOpenImage(blob) },
+      )
+      Text(
+        text = "${block.text} · zero-EXIF · tap to zoom",
+        color = OpenBitColors.TextMuted,
+        fontFamily = if (isTerminal) FontFamily.Monospace else FontFamily.Default,
+        fontSize = 11.sp,
+      )
+    } else {
+      Box(
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(140.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .background(OpenBitColors.Bg.copy(alpha = 0.7f))
+          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (thumbBitmap != null) {
+          Image(
+            bitmap = thumbBitmap,
+            contentDescription = "Encrypted Preview",
+            contentScale = ContentScale.Crop,
+            alpha = 0.35f,
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
+        val received = entry?.receivedChunks ?: 0
+        val total = entry?.manifest?.totalChunks ?: 0
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          CircularProgressIndicator(color = OpenBitColors.Green, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+          Text(
+            text = if (total > 0) "Decrypting chunks ($received/$total)…" else block.text,
+            color = OpenBitColors.TextPrimary,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+          )
+        }
+      }
+    }
+    val effectiveTtl = block.ttl ?: block.meta?.get("ttl")?.jsonPrimitive?.intOrNull
+    if (effectiveTtl != null && effectiveTtl > 0) {
+      Text(
+        text = "🔥 burn ${effectiveTtl}s",
+        color = OpenBitColors.Amber,
+        fontSize = 10.5.sp,
+        fontFamily = FontFamily.Monospace,
+      )
+    }
+  }
+}
+
+@Composable
+private fun VoiceBlockBody(
+  block: DecodedBlock,
+  state: FoldedChainState,
+  isTerminal: Boolean,
+  decryptedMedia: Map<String, DecryptedMediaBlob>,
+  voicePlayback: VoicePlaybackUiState,
+  onTogglePlayVoice: (String) -> Unit,
+  onToggleVoiceSpeed: () -> Unit,
+) {
+  val mediaId = block.meta?.get("mediaId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+  val entry = state.mediaItems[mediaId]
+  val blob = decryptedMedia[mediaId]
+  val manifest = entry?.manifest
+  val isActive = voicePlayback.activeMediaId == mediaId
+  val isPlaying = isActive && voicePlayback.playing
+  val totalMs = (if (isActive && voicePlayback.durationMs > 0L) voicePlayback.durationMs else manifest?.durationMs) ?: 0L
+  val posMs = if (isActive) voicePlayback.positionMs else 0L
+  val progress = if (totalMs > 0L) (posMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f) else 0f
+  val bars = manifest?.waveform?.takeIf { it.isNotEmpty() } ?: List(24) { 28 }
+
+  Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    Surface(
+      color = OpenBitColors.Bg.copy(alpha = 0.6f),
+      shape = RoundedCornerShape(12.dp),
+      modifier = Modifier
+        .fillMaxWidth()
+        .border(1.dp, OpenBitColors.Border.copy(alpha = 0.7f), RoundedCornerShape(12.dp)),
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Box(
+          modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(if (blob != null) OpenBitColors.Green else OpenBitColors.Elevated)
+            .clickable(enabled = blob != null) { onTogglePlayVoice(mediaId) },
+          contentAlignment = Alignment.Center,
+        ) {
+          if (blob == null) {
+            CircularProgressIndicator(color = OpenBitColors.Cyan, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+          } else {
+            Icon(
+              imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+              contentDescription = if (isPlaying) "Pause" else "Play",
+              tint = OpenBitColors.Bg,
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+
+        Row(
+          modifier = Modifier
+            .weight(1f)
+            .height(26.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          bars.forEachIndexed { idx, pct ->
+            val barProgress = idx.toFloat() / bars.size.toFloat()
+            val activeBar = isActive && barProgress <= progress
+            val h = (4f + (pct.coerceIn(8, 100) / 100f) * 20f).dp
+            Box(
+              modifier = Modifier
+                .weight(1f)
+                .height(h)
+                .clip(RoundedCornerShape(2.dp))
+                .background(if (activeBar) OpenBitColors.Green else OpenBitColors.TextMuted.copy(alpha = 0.45f)),
+            )
+          }
+        }
+
+        Text(
+          text = if (isActive && posMs > 0L) formatDurationMs(posMs) else formatDurationMs(totalMs),
+          color = OpenBitColors.TextPrimary,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.sp,
+        )
+
+        Surface(
+          color = OpenBitColors.Elevated,
+          shape = RoundedCornerShape(6.dp),
+          modifier = Modifier.clickable { onToggleVoiceSpeed() },
+        ) {
+          Text(
+            text = if (voicePlayback.speed >= 1.4f) "1.5x" else "1x",
+            color = OpenBitColors.Cyan,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.5.sp,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+          )
+        }
+      }
+    }
+
+    if (blob == null && entry != null) {
+      val rec = entry.receivedChunks
+      val tot = entry.manifest?.totalChunks ?: 0
+      Text(
+        text = "Decrypting voice chunks ($rec/$tot)…",
+        color = OpenBitColors.TextMuted,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 10.5.sp,
+      )
+    } else if (isTerminal) {
+      Text(
+        text = block.text,
+        color = OpenBitColors.TextMuted,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 10.5.sp,
+      )
+    }
+    val effectiveTtl = block.ttl ?: block.meta?.get("ttl")?.jsonPrimitive?.intOrNull
+    if (effectiveTtl != null && effectiveTtl > 0) {
+      Text(
+        text = "🔥 burn ${effectiveTtl}s",
+        color = OpenBitColors.Amber,
+        fontSize = 10.5.sp,
+        fontFamily = FontFamily.Monospace,
+      )
+    }
+  }
+}
+
+@Composable
+private fun VoiceRecordingBar(
+  elapsedMs: Long,
+  maxDurationMs: Long,
+  liveBars: List<Int>,
+  onCancel: () -> Unit,
+  onSend: () -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 10.dp, vertical = 8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    IconButton(onClick = onCancel, modifier = Modifier.size(38.dp)) {
+      Icon(Icons.Filled.Close, contentDescription = "Cancel Voice Note", tint = OpenBitColors.Alert)
+    }
+    Box(
+      modifier = Modifier
+        .size(10.dp)
+        .clip(CircleShape)
+        .background(OpenBitColors.Alert),
+    )
+    Text(
+      text = "${formatDurationMs(elapsedMs)} / ${formatDurationMs(maxDurationMs)}",
+      color = OpenBitColors.Alert,
+      fontFamily = FontFamily.Monospace,
+      fontWeight = FontWeight.Bold,
+      fontSize = 12.5.sp,
+    )
+    Row(
+      modifier = Modifier
+        .weight(1f)
+        .height(24.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      val bars = if (liveBars.isNotEmpty()) liveBars else List(16) { 12 }
+      for (pct in bars.takeLast(18)) {
+        val h = (4f + (pct.coerceIn(8, 100) / 100f) * 18f).dp
+        Box(
+          modifier = Modifier
+            .weight(1f)
+            .height(h)
+            .clip(RoundedCornerShape(2.dp))
+            .background(OpenBitColors.Cyan),
+        )
+      }
+    }
+    Box(
+      modifier = Modifier
+        .size(44.dp)
+        .clip(CircleShape)
+        .background(OpenBitColors.Green)
+        .clickable(onClick = onSend),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = Icons.AutoMirrored.Filled.Send,
+        contentDescription = "Send Voice Note",
+        tint = OpenBitColors.Bg,
+        modifier = Modifier.size(20.dp),
+      )
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CallSessionBanner(
+  callState: CallUiState,
+  onAccept: () -> Unit,
+  onReject: () -> Unit,
+  onHangup: () -> Unit,
+  onToggleMute: () -> Unit,
+  onToggleSpeaker: () -> Unit,
+  onTogglePttMode: () -> Unit,
+  onSetPttPressed: (Boolean) -> Unit,
+) {
+  var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+  LaunchedEffect(callState) {
+    if (callState is CallUiState.Active || callState is CallUiState.OutgoingRinging) {
+      while (true) {
+        nowMs = System.currentTimeMillis()
+        delay(1000L)
+      }
+    }
+  }
+
+  Surface(
+    color = OpenBitColors.Elevated,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      when (callState) {
+        CallUiState.Idle -> Unit
+        is CallUiState.IncomingRinging -> {
+          val isLan = callState.mode == CallTransportMode.LAN_DIRECT
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Incoming Encrypted Call · @${callState.offer.senderAlias}",
+                color = OpenBitColors.Green,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.5.sp,
+              )
+              Text(
+                text = "Safety: ${callState.offer.safetyNumber} · ${if (callState.peerVerified) "✓ Verified" else "⚠ Unverified key"}",
+                color = if (callState.peerVerified) OpenBitColors.Green else OpenBitColors.Amber,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+              )
+              Text(
+                text = if (isLan) {
+                  "⚠ LAN DIRECT — Accepting exposes your local Wi-Fi IP"
+                } else {
+                  "TOR .ONION — Zero IP leaks"
+                },
+                color = if (isLan) OpenBitColors.Alert else OpenBitColors.Cyan,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+              )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              Box(
+                modifier = Modifier
+                  .size(40.dp)
+                  .clip(CircleShape)
+                  .background(OpenBitColors.Alert)
+                  .clickable(onClick = onReject),
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(Icons.Filled.CallEnd, contentDescription = "Decline", tint = Color.White, modifier = Modifier.size(20.dp))
+              }
+              Box(
+                modifier = Modifier
+                  .size(40.dp)
+                  .clip(CircleShape)
+                  .background(OpenBitColors.Green)
+                  .clickable(onClick = onAccept),
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(Icons.Filled.Call, contentDescription = "Accept", tint = OpenBitColors.Bg, modifier = Modifier.size(20.dp))
+              }
+            }
+          }
+        }
+        is CallUiState.OutgoingRinging -> {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Ringing @${callState.peerAlias} (${callState.mode.label})…",
+                color = OpenBitColors.Cyan,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+              )
+              if (!callState.safetyNumber.isNullOrEmpty()) {
+                Text(
+                  text = "Safety: ${callState.safetyNumber} · X25519 + AES-256-GCM",
+                  color = OpenBitColors.TextMuted,
+                  fontFamily = FontFamily.Monospace,
+                  fontSize = 11.sp,
+                )
+              }
+            }
+            OutlinedButton(onClick = onHangup, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+              Text("Cancel", color = OpenBitColors.Alert, fontSize = 12.sp)
+            }
+          }
+        }
+        is CallUiState.Connecting -> {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(color = OpenBitColors.Green, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = "Connecting ${callState.mode.label} with @${callState.peerAlias}…",
+              color = OpenBitColors.TextPrimary,
+              fontSize = 12.5.sp,
+              modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(onClick = onHangup, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+              Text("Hang Up", color = OpenBitColors.Alert, fontSize = 11.5.sp)
+            }
+          }
+        }
+        is CallUiState.Active -> {
+          val elapsed = maxOf(0L, nowMs - callState.connectedAtMs)
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "🔒 @${callState.peerAlias} · ${formatDurationMs(elapsed)} · ${callState.mode.label}",
+                color = OpenBitColors.Green,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+              )
+              Text(
+                text = "Safety ${callState.safetyNumber}${if (callState.peerTransmitting) " · 🔊 Peer talking" else ""}",
+                color = OpenBitColors.TextMuted,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+              )
+            }
+            Box(
+              modifier = Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(OpenBitColors.Alert)
+                .clickable(onClick = onHangup),
+              contentAlignment = Alignment.Center,
+            ) {
+              Icon(Icons.Filled.CallEnd, contentDescription = "Hang Up", tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+          }
+
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            OutlinedButton(
+              onClick = onToggleMute,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+              Icon(
+                imageVector = if (callState.muted) Icons.Filled.MicOff else Icons.Filled.Mic,
+                contentDescription = null,
+                tint = if (callState.muted) OpenBitColors.Alert else OpenBitColors.Green,
+                modifier = Modifier.size(15.dp),
+              )
+              Spacer(modifier = Modifier.width(4.dp))
+              Text(if (callState.muted) "Muted" else "Mic On", fontSize = 11.5.sp)
+            }
+            OutlinedButton(
+              onClick = onToggleSpeaker,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+              Icon(
+                imageVector = if (callState.speakerOn) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                contentDescription = null,
+                tint = if (callState.speakerOn) OpenBitColors.Cyan else OpenBitColors.TextMuted,
+                modifier = Modifier.size(15.dp),
+              )
+              Spacer(modifier = Modifier.width(4.dp))
+              Text(if (callState.speakerOn) "Speaker" else "Earpiece", fontSize = 11.5.sp)
+            }
+            OutlinedButton(
+              onClick = onTogglePttMode,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+              Text(
+                text = if (callState.pttMode) "PTT: ON" else "Walkie-Talkie PTT",
+                color = if (callState.pttMode) OpenBitColors.Amber else OpenBitColors.TextPrimary,
+                fontSize = 11.5.sp,
+              )
+            }
+          }
+
+          if (callState.pttMode) {
+            Box(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (callState.pttPressed) OpenBitColors.Green else OpenBitColors.Surface)
+                .border(1.dp, if (callState.pttPressed) OpenBitColors.Green else OpenBitColors.Amber, RoundedCornerShape(10.dp))
+                .pointerInput(Unit) {
+                  detectTapGestures(
+                    onPress = {
+                      onSetPttPressed(true)
+                      tryAwaitRelease()
+                      onSetPttPressed(false)
+                    },
+                  )
+                }
+                .padding(vertical = 12.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text = if (callState.pttPressed) "🎙 TRANSMITTING (Release to listen)" else "HOLD TO TALK (Push-to-Talk)",
+                color = if (callState.pttPressed) OpenBitColors.Bg else OpenBitColors.Amber,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ImageLightboxDialog(
+  blob: DecryptedMediaBlob,
+  onDismiss: () -> Unit,
+) {
+  val bitmap = remember(blob.mediaId, blob.plainSha256) {
+    try {
+      BitmapFactory.decodeByteArray(blob.bytes, 0, blob.bytes.size)?.asImageBitmap()
+    } catch (_: Exception) {
+      null
+    }
+  }
+  var scale by remember { mutableFloatStateOf(1f) }
+  var offsetX by remember { mutableFloatStateOf(0f) }
+  var offsetY by remember { mutableFloatStateOf(0f) }
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.95f))
+        .safeDrawingPadding(),
+    ) {
+      if (bitmap != null) {
+        Image(
+          bitmap = bitmap,
+          contentDescription = "Zoomed Encrypted Photo",
+          contentScale = ContentScale.Fit,
+          modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+              detectTransformGestures { _, pan, zoom, _ ->
+                scale = (scale * zoom).coerceIn(1f, 4f)
+                if (scale > 1f) {
+                  offsetX += pan.x
+                  offsetY += pan.y
+                } else {
+                  offsetX = 0f
+                  offsetY = 0f
+                }
+              }
+            }
+            .graphicsLayer(
+              scaleX = scale,
+              scaleY = scale,
+              translationX = offsetX,
+              translationY = offsetY,
+            ),
+        )
+      }
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(12.dp)
+          .align(Alignment.TopCenter),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "Encrypted In-Memory Viewer · zero-EXIF",
+          color = OpenBitColors.Green,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.5.sp,
+          modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onDismiss) {
+          Icon(Icons.Filled.Close, contentDescription = "Close Viewer", tint = Color.White)
+        }
       }
     }
   }

@@ -25,6 +25,7 @@ import {
   createIdentity,
   createV4Invite,
   decryptLocalSecret,
+  decryptMediaChunk,
   deriveArgon2id,
   deriveRoomBundle,
   dialCodeToPhrase,
@@ -32,6 +33,7 @@ import {
   eciesWrapSeed,
   encodeV4Invite,
   encryptLocalSecret,
+  encryptMediaChunk,
   ephemeralBlockAlias,
   epochAad,
   exportDurableIdentity,
@@ -6205,5 +6207,96 @@ test("Phase 3 regressions: Esplora fallback beyond 3 mirrors, Electrum found=fal
         probePort: async () => true,
       }),
     /ControlPort/i,
+  );
+});
+
+test("Media chunk encryption, AAD binding, tamper rejection, and protocol-v4 vector parity", async () => {
+  const vecPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "vectors",
+    "protocol-v4.json",
+  );
+  const vec = JSON.parse(fs.readFileSync(vecPath, "utf8")).mediaChunk;
+  const key = fromHex(vec.fileKeyHex);
+  const plain = unb64(vec.plainB64);
+
+  const encRes = await encryptMediaChunk(key, plain, {
+    roomFp: vec.roomFp,
+    mediaId: vec.mediaId,
+    chunkIndex: vec.chunkIndex,
+    totalChunks: vec.totalChunks,
+    ivOverride: fromHex(vec.ivHex),
+  });
+  assert.equal(encRes.iv, vec.iv);
+  assert.equal(encRes.ct, vec.ct);
+  assert.equal(encRes.cipherSha256, vec.cipherSha256);
+
+  const decOk = await decryptMediaChunk(key, {
+    ct: vec.ct,
+    iv: vec.iv,
+    roomFp: vec.roomFp,
+    mediaId: vec.mediaId,
+    chunkIndex: vec.chunkIndex,
+    totalChunks: vec.totalChunks,
+    expectedCipherSha256: vec.cipherSha256,
+  });
+  assert.deepEqual(decOk, plain);
+
+  // Wrong AAD components or corrupt sha256 or wrong key rejected
+  assert.equal(
+    await decryptMediaChunk(key, {
+      ct: vec.ct,
+      iv: vec.iv,
+      roomFp: "0".repeat(64),
+      mediaId: vec.mediaId,
+      chunkIndex: vec.chunkIndex,
+      totalChunks: vec.totalChunks,
+    }),
+    null,
+  );
+  assert.equal(
+    await decryptMediaChunk(key, {
+      ct: vec.ct,
+      iv: vec.iv,
+      roomFp: vec.roomFp,
+      mediaId: "0".repeat(32),
+      chunkIndex: vec.chunkIndex,
+      totalChunks: vec.totalChunks,
+    }),
+    null,
+  );
+  assert.equal(
+    await decryptMediaChunk(key, {
+      ct: vec.ct,
+      iv: vec.iv,
+      roomFp: vec.roomFp,
+      mediaId: vec.mediaId,
+      chunkIndex: 1,
+      totalChunks: vec.totalChunks,
+    }),
+    null,
+  );
+  assert.equal(
+    await decryptMediaChunk(key, {
+      ct: vec.ct,
+      iv: vec.iv,
+      roomFp: vec.roomFp,
+      mediaId: vec.mediaId,
+      chunkIndex: vec.chunkIndex,
+      totalChunks: vec.totalChunks,
+      expectedCipherSha256: "f".repeat(64),
+    }),
+    null,
+  );
+  assert.equal(
+    await decryptMediaChunk(new Uint8Array(32), {
+      ct: vec.ct,
+      iv: vec.iv,
+      roomFp: vec.roomFp,
+      mediaId: vec.mediaId,
+      chunkIndex: vec.chunkIndex,
+      totalChunks: vec.totalChunks,
+    }),
+    null,
   );
 });

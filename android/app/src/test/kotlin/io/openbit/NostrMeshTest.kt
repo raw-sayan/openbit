@@ -46,6 +46,13 @@ class NostrMeshTest {
     @Volatile var dropNextEventOnce = false
     @Volatile var dropNextReqOnce = false
     @Volatile var ignoreEvents = false
+    @Volatile var maxContentChars = Int.MAX_VALUE
+    @Volatile var closeCodeOnOversize: Int? = null
+    @Volatile var closeReasonOnOversize: String = ""
+    @Volatile var noticeBeforeDrop: String? = null
+    @Volatile var sendNoticeOnly = false
+    @Volatile var sendNoticeThenEof = false
+    @Volatile var sendNonPrimitiveNotice = false
 
     init {
       thread(isDaemon = true) {
@@ -118,11 +125,43 @@ class NostrMeshTest {
                       dropNextEventOnce = false
                       break
                     }
-                    if (ignoreEvents) continue
+                    if (ignoreEvents) {
+                      val note = noticeBeforeDrop
+                      if (sendNoticeThenEof && note != null) {
+                        noticeBeforeDrop = null
+                        sendText("""["NOTICE","$note"]""")
+                        break
+                      }
+                      if (sendNoticeOnly && note != null) {
+                        noticeBeforeDrop = null
+                        sendText("""["NOTICE","$note"]""")
+                      }
+                      continue
+                    }
                     val ev = arr[1].jsonObject
                     val id = ev["id"]!!.jsonPrimitive.content
+                    val evContent = ev["content"]?.jsonPrimitive?.content.orEmpty()
+                    if (evContent.length > maxContentChars) {
+                      val code = closeCodeOnOversize
+                      if (code != null) {
+                        val reasonBytes = closeReasonOnOversize.toByteArray(Charsets.UTF_8)
+                        val framePayload = ByteArray(2 + reasonBytes.size)
+                        framePayload[0] = ((code ushr 8) and 0xFF).toByte()
+                        framePayload[1] = (code and 0xFF).toByte()
+                        System.arraycopy(reasonBytes, 0, framePayload, 2, reasonBytes.size)
+                        out.write(byteArrayOf(0x88.toByte(), framePayload.size.toByte()))
+                        out.write(framePayload)
+                        out.flush()
+                        break
+                      }
+                      sendText("""["OK","$id",false,"content too long"]""")
+                      continue
+                    }
                     if (acceptEvents) {
                       storedEvents[id] = ev
+                      if (sendNonPrimitiveNotice) {
+                        sendText("""["NOTICE",{"info":"ignored"}]""")
+                      }
                       sendText("""["OK","$id",true,""]""")
                     } else {
                       sendText("""["OK","$id",false,"blocked"]""")
@@ -484,6 +523,129 @@ class NostrMeshTest {
       assertEquals(0, client.pooledConnectionCount)
     } finally {
       relay.close()
+    }
+  }
+
+  @Test
+  fun largeMediaPayloadsSizeRejectionClose1009AndNoticeDiagnostics() = runBlocking {
+    val rAccept = LocalTestNostrRelay()
+    val rRejectSize = LocalTestNostrRelay().apply { maxContentChars = 8_196 }
+    val rClose1009 = LocalTestNostrRelay().apply {
+      maxContentChars = 8_196
+      closeCodeOnOversize = 1009
+      closeReasonOnOversize = "Message too big"
+    }
+    val rNotice = LocalTestNostrRelay().apply {
+      ignoreEvents = true
+      sendNoticeOnly = true
+    }
+    try {
+      val bundle = CryptoEngine.deriveRoomBundle("media chunk nostr diagnostics", version = "v4")
+      val largeCiphertext = "A".repeat(19_224)
+      val compactCiphertext = "B".repeat(5_484)
+      val iv = "C".repeat(16)
+
+      // 1. 19,224-char and 5,484-char ciphertexts succeed on accepting relay
+      val acceptClient = NostrMeshTransport(
+        rawRelays = listOf(rAccept.url),
+        minAcks = 1,
+        fanout = 1,
+        powBits = 4,
+      )
+      val pLarge = acceptClient.publishSealedBlock(largeCiphertext, iv, bundle.tagKeyBytes)
+      assertEquals(1, pLarge.ackedRelays.size)
+      val pCompact = acceptClient.publishSealedBlock(compactCiphertext, iv, bundle.tagKeyBytes)
+      assertEquals(1, pCompact.ackedRelays.size)
+      assertEquals(2, acceptClient.fetchSealedBlocks(bundle.tagKeyBytes).blocks.size)
+      acceptClient.close()
+
+      // 2. Relay enforcing maxContentChars=8196 rejects 19,224-char payload with exact reason, accepts 5,484-char payload
+      val sizeClient = NostrMeshTransport(
+        rawRelays = listOf(rRejectSize.url, rClose1009.url),
+        minAcks = 2,
+        fanout = 2,
+        powBits = 0,
+      )
+      // Warm pooled connections first so close 1009 happens on a reused socket
+      assertEquals(2, sizeClient.fetchSealedBlocks(bundle.tagKeyBytes).healthyRelays)
+      assertEquals(1, rClose1009.connectionCount.get())
+      val largeErr = try {
+        sizeClient.publishSealedBlock(largeCiphertext, iv, bundle.tagKeyBytes)
+        null
+      } catch (e: IllegalStateException) {
+        e.message
+      }
+      assertTrue("Expected content too long in error, got: $largeErr", largeErr?.contains("content too long") == true)
+      assertTrue("Expected close 1009 in error, got: $largeErr", largeErr?.contains("1009") == true)
+      assertTrue("Expected Message too big in error, got: $largeErr", largeErr?.contains("Message too big") == true)
+      // Close 1009 on a reused pooled socket must NOT reconnect & re-send the oversized event
+      assertEquals(1, rClose1009.connectionCount.get())
+      val compactRes = sizeClient.publishSealedBlock(compactCiphertext, iv, bundle.tagKeyBytes)
+      assertEquals(2, compactRes.ackedRelays.size)
+      sizeClient.close()
+
+      // 3. NOTICE sent before timeout or TCP EOF is surfaced for that request and does not leak to the next request
+      val noticeClient = NostrMeshTransport(
+        rawRelays = listOf(rNotice.url),
+        minAcks = 1,
+        fanout = 1,
+        powBits = 0,
+        opTimeoutMs = 500L,
+      )
+      rNotice.noticeBeforeDrop = "event rejected by policy"
+      val firstErr = try {
+        noticeClient.publishSealedBlock(compactCiphertext, iv, bundle.tagKeyBytes)
+        null
+      } catch (e: IllegalStateException) {
+        e.message
+      }
+      assertTrue("Expected NOTICE in timeout error, got: $firstErr", firstErr?.contains("event rejected by policy") == true)
+
+      val secondErr = try {
+        noticeClient.publishSealedBlock(compactCiphertext, iv, bundle.tagKeyBytes)
+        null
+      } catch (e: IllegalStateException) {
+        e.message
+      }
+      assertTrue("Expected stale NOTICE not to leak, got: $secondErr", secondErr?.contains("event rejected by policy") == false)
+
+      // NOTICE followed immediately by bare TCP EOF on a reused pooled socket must still surface the NOTICE without resend
+      rNotice.sendNoticeOnly = false
+      rNotice.sendNoticeThenEof = true
+      assertEquals(1, noticeClient.fetchSealedBlocks(bundle.tagKeyBytes).healthyRelays)
+      rNotice.noticeBeforeDrop = "event too large for relay"
+      val eofConnsBefore = rNotice.connectionCount.get()
+      val eofErr = try {
+        noticeClient.publishSealedBlock(compactCiphertext, iv, bundle.tagKeyBytes)
+        null
+      } catch (e: IllegalStateException) {
+        e.message
+      }
+      assertTrue("Expected NOTICE on EOF close, got: $eofErr", eofErr?.contains("event too large for relay") == true)
+      assertEquals(eofConnsBefore, rNotice.connectionCount.get())
+      noticeClient.close()
+
+      // 4. Non-primitive NOTICE element must not crash readLoop
+      val rMalformed = LocalTestNostrRelay().apply { sendNonPrimitiveNotice = true }
+      try {
+        val malformedClient = NostrMeshTransport(
+          rawRelays = listOf(rMalformed.url),
+          minAcks = 1,
+          fanout = 1,
+          powBits = 0,
+        )
+        val okRes = malformedClient.publishSealedBlock(compactCiphertext, iv, bundle.tagKeyBytes)
+        assertEquals(1, okRes.ackedRelays.size)
+        assertEquals(1, malformedClient.pooledConnectionCount)
+        malformedClient.close()
+      } finally {
+        rMalformed.close()
+      }
+    } finally {
+      rAccept.close()
+      rRejectSize.close()
+      rClose1009.close()
+      rNotice.close()
     }
   }
 }

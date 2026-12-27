@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.openbit.ChatStyle
@@ -118,37 +119,43 @@ fun LauncherScreen(
       ) {
         OpenBitLogoMark(size = 34.dp)
         Spacer(modifier = Modifier.width(10.dp))
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
           Text(
             text = "OpenBit",
             color = OpenBitColors.TextPrimary,
             fontWeight = FontWeight.Bold,
             fontSize = 18.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
           Text(
             text = "Encrypted rooms & BTC",
             color = OpenBitColors.TextMuted,
             fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
 
+      Spacer(modifier = Modifier.width(6.dp))
       TorStatusPill(
         torMode = state.transportSettings.torMode,
         torState = state.torState,
         onClick = { showRoomsSheet = true },
       )
-      Spacer(modifier = Modifier.width(2.dp))
-      IconButton(onClick = { showRoomsSheet = true }) {
-        Icon(Icons.Filled.Hub, contentDescription = "Rooms & Network", tint = OpenBitColors.Cyan)
+      Spacer(modifier = Modifier.width(4.dp))
+      IconButton(onClick = { showRoomsSheet = true }, modifier = Modifier.size(38.dp)) {
+        Icon(Icons.Filled.Hub, contentDescription = "Rooms & Network", tint = OpenBitColors.Cyan, modifier = Modifier.size(20.dp))
       }
       IconButton(
         onClick = {
           aboutInitialTab = 0
           showAboutSettings = true
         },
+        modifier = Modifier.size(38.dp),
       ) {
-        Icon(Icons.Filled.Tune, contentDescription = "Preferences", tint = OpenBitColors.TextMuted)
+        Icon(Icons.Filled.Tune, contentDescription = "Preferences", tint = OpenBitColors.TextMuted, modifier = Modifier.size(20.dp))
       }
     }
 

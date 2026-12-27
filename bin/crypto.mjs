@@ -1488,3 +1488,98 @@ export function makeAlias() {
   const b = webcrypto.getRandomValues(new Uint8Array(3));
   return `${syl[b[0] % syl.length]}${syl[b[1] % syl.length]}${(b[2] % 90) + 10}`;
 }
+
+export const MEDIA_CHUNK_BYTES = 9216;
+export const MAX_MEDIA_CHUNK_BYTES = 16384;
+export const MAX_MEDIA_IMAGE_BYTES = 262144;
+export const MAX_MEDIA_VOICE_BYTES = 184320;
+export const MAX_MEDIA_CHUNKS = 64;
+
+export function mediaChunkAad(roomFp, mediaId, chunkIndex, totalChunks) {
+  const cleanRoom = String(roomFp ?? "")
+    .trim()
+    .toLowerCase();
+  const cleanMedia = String(mediaId ?? "")
+    .trim()
+    .toLowerCase();
+  if (!HEX64_RE.test(cleanRoom)) {
+    throw new Error("Invalid 64-hex roomFp for mediaChunkAad");
+  }
+  if (!HEX32_RE.test(cleanMedia)) {
+    throw new Error("Invalid 32-hex mediaId for mediaChunkAad");
+  }
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_MEDIA_CHUNKS) {
+    throw new Error("Invalid totalChunks for mediaChunkAad");
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    throw new Error("Invalid chunkIndex for mediaChunkAad");
+  }
+  return `openbit:media:v1|${cleanRoom}|${cleanMedia}|${chunkIndex}|${totalChunks}`;
+}
+
+export async function encryptMediaChunk(
+  fileKeyBytes,
+  chunkBytes,
+  { roomFp, mediaId, chunkIndex, totalChunks, ivOverride = null } = {},
+) {
+  const keyBuf =
+    typeof fileKeyBytes === "string" ? fromHex(fileKeyBytes) : new Uint8Array(fileKeyBytes ?? []);
+  if (keyBuf.length !== 32) {
+    throw new Error("Media fileKey must be 32 bytes");
+  }
+  const plain = chunkBytes instanceof Uint8Array ? chunkBytes : new Uint8Array(chunkBytes ?? []);
+  if (plain.length === 0 || plain.length > MAX_MEDIA_CHUNK_BYTES) {
+    throw new Error(`Media chunk size out of bounds (${plain.length})`);
+  }
+  const aad = mediaChunkAad(roomFp, mediaId, chunkIndex, totalChunks);
+  const iv = ivOverride
+    ? new Uint8Array(ivOverride)
+    : webcrypto.getRandomValues(new Uint8Array(12));
+  if (iv.length !== 12) {
+    throw new Error("Media chunk IV must be 12 bytes");
+  }
+  const key = await subtle.importKey("raw", keyBuf, { name: "AES-GCM", length: 256 }, false, [
+    "encrypt",
+  ]);
+  const sealed = new Uint8Array(
+    await subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, plain),
+  );
+  const cipherSha256 = sha256HexSync(sealed);
+  return {
+    iv: b64(iv),
+    ct: b64(sealed),
+    cipherSha256,
+  };
+}
+
+export async function decryptMediaChunk(
+  fileKeyBytes,
+  { ct, iv, roomFp, mediaId, chunkIndex, totalChunks, expectedCipherSha256 = null } = {},
+) {
+  try {
+    const keyBuf =
+      typeof fileKeyBytes === "string" ? fromHex(fileKeyBytes) : new Uint8Array(fileKeyBytes ?? []);
+    if (keyBuf.length !== 32) return null;
+    if (typeof ct !== "string" || typeof iv !== "string") return null;
+    const ctBytes = unb64(ct);
+    const ivBytes = unb64(iv);
+    if (ivBytes.length !== 12 || ctBytes.length <= 16) return null;
+    if (ctBytes.length > MAX_MEDIA_CHUNK_BYTES + 16) return null;
+    if (expectedCipherSha256) {
+      const actualSha = sha256HexSync(ctBytes);
+      if (actualSha !== String(expectedCipherSha256).toLowerCase()) return null;
+    }
+    const aad = mediaChunkAad(roomFp, mediaId, chunkIndex, totalChunks);
+    const key = await subtle.importKey("raw", keyBuf, { name: "AES-GCM", length: 256 }, false, [
+      "decrypt",
+    ]);
+    const plain = await subtle.decrypt(
+      { name: "AES-GCM", iv: ivBytes, additionalData: enc.encode(aad) },
+      key,
+      ctBytes,
+    );
+    return new Uint8Array(plain);
+  } catch {
+    return null;
+  }
+}
