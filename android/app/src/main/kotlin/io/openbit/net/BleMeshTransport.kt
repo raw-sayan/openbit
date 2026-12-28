@@ -34,6 +34,8 @@ import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import io.openbit.crypto.CryptoEngine
+import io.openbit.state.ClientRateLimiter
+import io.openbit.state.PeerRateLimiter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -336,8 +338,14 @@ class BleGossipEngine(
   tagKeyBytes: ByteArray,
   private val maxSeen: Int = 2048,
   private val maxAssemblies: Int = 64,
+  private val maxChunksPerSecPerPeer: Int = ClientRateLimiter.MAX_BLE_CHUNKS_PER_SEC_PER_PEER,
 ) {
   private val keyBytes = tagKeyBytes.copyOf()
+  private val peerRateLimiter = PeerRateLimiter(
+    maxPerWindow = maxChunksPerSecPerPeer,
+    windowMs = 1_000L,
+    maxTrackedPeers = 128,
+  )
   private val bloom = CompactBloomFilter(4096)
   private val seenChunks = LinkedHashSet<String>()
   private val seenPackets = LinkedHashSet<String>()
@@ -413,6 +421,9 @@ class BleGossipEngine(
     fromPeer: String = "",
     nowMs: Long = System.currentTimeMillis(),
   ): BleIngestResult {
+    if (fromPeer.isNotEmpty() && !peerRateLimiter.tryAcquire(fromPeer, nowMs)) {
+      return BleIngestResult(accepted = false, reason = "rate_limited", fromPeer = fromPeer)
+    }
     when (val decoded = BleMeshProtocol.decodeBleChunk(frame, keyBytes, nowMs)) {
       is BleMeshProtocol.ChunkDecodeResult.Invalid -> {
         if (decoded.expired && decoded.packetIdHex != null) {
@@ -553,6 +564,7 @@ class BleGossipEngine(
     burnedPackets.clear()
     assemblies.clear()
     pendingBridge.clear()
+    peerRateLimiter.clear()
   }
 }
 

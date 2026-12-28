@@ -8,14 +8,29 @@ import io.openbit.media.VoiceWaveform
 import io.openbit.state.MediaAssemblyEntry
 import io.openbit.state.MediaChunkRef
 import io.openbit.state.MediaManifestInfo
+import io.openbit.net.AudioMixer
+import io.openbit.net.BleGossipEngine
+import io.openbit.net.BleMeshProtocol
 import io.openbit.net.CallCryptoSession
+import io.openbit.net.CallEndpointBox
+import io.openbit.net.CallEndpointCrypto
 import io.openbit.net.CallFrameType
 import io.openbit.net.CallNetworkUtils
+import io.openbit.net.CallParticipantState
+import io.openbit.net.CallParticipantUi
+import io.openbit.net.CallRules
+import io.openbit.net.CallSignalValidator
 import io.openbit.net.ImaAdpcmCodec
+import io.openbit.net.ParticipantRosterCodec
+import io.openbit.net.PeerDeclineMuter
 import io.openbit.net.ReplayWindow
+import io.openbit.state.BoundedLruSet
+import io.openbit.state.CallSignalEvent
 import io.openbit.state.ChainEngine
+import io.openbit.state.ClientRateLimiter
 import io.openbit.state.DecodedBlock
 import io.openbit.state.PayloadV4
+import io.openbit.state.RateLimitResult
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -692,5 +707,621 @@ class MediaAndCallingTest {
     val longErr = "x".repeat(250)
     assertEquals(200, MediaUploadPolicy.summarizeError(longErr, maxChars = 200).length)
     assertTrue(MediaUploadPolicy.summarizeError(longErr, maxChars = 200).endsWith("…"))
+  }
+
+  @Test
+  fun callingRulesRejectSpoofedControlsUntargetedOffersAndBadTimestamps() {
+    val alice = "a".repeat(64)
+    val bob = "b".repeat(64)
+    val carol = "c".repeat(64)
+    val dave = "d".repeat(64)
+    val callId = "0123456789abcdef0123456789abcdef"
+    val nowMs = 1_700_000_000_000L
+
+    // Timestamp checks: reject 0, negative, >45s stale, >60s future skew; accept boundaries
+    assertFalse(CallSignalValidator.isValidOfferTimestamp(0L, nowMs))
+    assertFalse(CallSignalValidator.isValidOfferTimestamp(-1000L, nowMs))
+    assertFalse(CallSignalValidator.isValidOfferTimestamp(nowMs - CallRules.CALL_OFFER_MAX_AGE_MS - 1L, nowMs))
+    assertTrue(CallSignalValidator.isValidOfferTimestamp(nowMs - CallRules.CALL_OFFER_MAX_AGE_MS, nowMs))
+    assertFalse(CallSignalValidator.isValidOfferTimestamp(nowMs + CallRules.CALL_OFFER_MAX_FUTURE_SKEW_MS + 1L, nowMs))
+    assertTrue(CallSignalValidator.isValidOfferTimestamp(nowMs + CallRules.CALL_OFFER_MAX_FUTURE_SKEW_MS, nowMs))
+    assertFalse(CallSignalValidator.isValidControlTimestamp(0L, nowMs))
+    assertFalse(CallSignalValidator.isValidControlTimestamp(nowMs + CallRules.CALL_OFFER_MAX_FUTURE_SKEW_MS + 1L, nowMs))
+    assertTrue(CallSignalValidator.isValidControlTimestamp(nowMs - 300_000L, nowMs))
+
+    // Strict targeting: untargeted broadcasts rejected; direct & group targets strictly enforced
+    val untargeted = CallSignalEvent(
+      signalId = "s0",
+      callId = callId,
+      action = "offer",
+      senderPubFp = alice,
+      senderAlias = "alice",
+    )
+    assertFalse(CallSignalValidator.isOfferTargetedTo(untargeted, bob))
+
+    val directOffer = untargeted.copy(targetPubFp = bob)
+    assertTrue(CallSignalValidator.isOfferTargetedTo(directOffer, bob))
+    assertFalse(CallSignalValidator.isOfferTargetedTo(directOffer, carol))
+    assertFalse(CallSignalValidator.isOfferTargetedTo(directOffer, alice))
+
+    val groupOffer = untargeted.copy(callKind = "group", targetPubFps = listOf(bob, carol))
+    assertTrue(CallSignalValidator.isOfferTargetedTo(groupOffer, bob))
+    assertTrue(CallSignalValidator.isOfferTargetedTo(groupOffer, carol))
+    assertFalse(CallSignalValidator.isOfferTargetedTo(groupOffer, dave))
+    assertFalse(CallSignalValidator.isOfferTargetedTo(groupOffer, alice))
+
+    // Group offers exceeding MAX_GROUP_INVITEES (5) or including sender rejected
+    val oversizeGroup = untargeted.copy(
+      callKind = "group",
+      targetPubFps = listOf("1", "2", "3", "4", "5", "6").map { it.repeat(64) },
+    )
+    assertFalse(CallSignalValidator.isOfferTargetedTo(oversizeGroup, "1".repeat(64)))
+    val selfInvitedGroup = untargeted.copy(
+      callKind = "group",
+      targetPubFps = listOf(alice, bob),
+    )
+    assertFalse(CallSignalValidator.isOfferTargetedTo(selfInvitedGroup, bob))
+
+    // Control targeting: group "taken" for unanswered Carol must NOT disconnect live Bob
+    val takenForCarol = untargeted.copy(action = "taken", callKind = "group", targetPubFps = listOf(carol))
+    assertTrue(CallSignalValidator.isControlTargetedTo(takenForCarol, carol))
+    assertFalse(CallSignalValidator.isControlTargetedTo(takenForCarol, bob))
+    val untargetedTaken = untargeted.copy(action = "taken", callKind = "group")
+    assertFalse(CallSignalValidator.isControlTargetedTo(untargetedTaken, bob))
+    val hangupForGroup = untargeted.copy(action = "hangup", callKind = "group", targetPubFps = listOf(bob, carol))
+    assertTrue(CallSignalValidator.isControlTargetedTo(hangupForGroup, bob))
+    assertFalse(CallSignalValidator.isControlTargetedTo(hangupForGroup, dave))
+    val legacyDirectHangup = untargeted.copy(action = "hangup")
+    assertTrue(CallSignalValidator.isControlTargetedTo(legacyDirectHangup, bob))
+
+    // Third-party spoofed reject / hangup / accept strictly blocked in 1-to-1 mode
+    assertTrue(CallSignalValidator.canAcceptControlSignal("reject", bob, bob, isGroupHost = false))
+    assertTrue(CallSignalValidator.canAcceptControlSignal("hangup", bob, bob, isGroupHost = false))
+    assertFalse(CallSignalValidator.canAcceptControlSignal("reject", carol, bob, isGroupHost = false))
+    assertFalse(CallSignalValidator.canAcceptControlSignal("hangup", carol, bob, isGroupHost = false))
+    assertFalse(CallSignalValidator.canAcceptControlSignal("accept", carol, bob, isGroupHost = false))
+
+    // Group host mode: only invitees can accept/reject/leave; uninvited third member blocked; already-connected cannot re-accept/reject
+    val invited = setOf(bob, carol)
+    val connected = setOf(bob)
+    assertFalse(CallSignalValidator.canAcceptControlSignal("accept", dave, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = emptySet()))
+    assertFalse(CallSignalValidator.canAcceptControlSignal("hangup", dave, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = connected))
+    assertTrue(CallSignalValidator.canAcceptControlSignal("accept", carol, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = connected))
+    assertTrue(CallSignalValidator.canAcceptControlSignal("reject", carol, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = connected))
+    assertFalse(CallSignalValidator.canAcceptControlSignal("accept", bob, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = connected))
+    assertFalse(CallSignalValidator.canAcceptControlSignal("reject", bob, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = connected))
+    assertTrue(CallSignalValidator.canAcceptControlSignal("leave", bob, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = connected))
+    assertTrue(CallSignalValidator.canAcceptControlSignal("hangup", bob, "", isGroupHost = true, invitedPeerFps = invited, connectedPeerFps = connected))
+
+    // Group lifecycle: one decline/leave does NOT end call while others remain
+    assertFalse(CallSignalValidator.shouldGroupHostEndAfterPeerChange(connectedCount = 1, connectingCount = 0, ringingCount = 0))
+    assertFalse(CallSignalValidator.shouldGroupHostEndAfterPeerChange(connectedCount = 0, connectingCount = 1, ringingCount = 0))
+    assertFalse(CallSignalValidator.shouldGroupHostEndAfterPeerChange(connectedCount = 0, connectingCount = 0, ringingCount = 1))
+    assertTrue(CallSignalValidator.shouldGroupHostEndAfterPeerChange(connectedCount = 0, connectingCount = 0, ringingCount = 0))
+  }
+
+  @Test
+  fun callEndpointCryptoMixerRosterAndBoundedSets() {
+    val roomFp = CryptoEngine.sha256Hex("ep-room")
+    val callId = "00112233445566778899aabbccddeeff"
+    val alice = CryptoEngine.createIdentity()
+    val bob = CryptoEngine.createIdentity()
+    val eve = CryptoEngine.createIdentity()
+
+    val wrap = CallEndpointCrypto.sealEndpoint(
+      endpoint = CallEndpointBox(lanHost = "192.168.1.44", port = 43210),
+      recipientEncPubB64 = bob.encPub,
+      senderPubFp = alice.pubFp,
+      recipientPubFp = bob.pubFp,
+      callIdHex = callId,
+      roomFp = roomFp,
+    )
+    // Intended recipient decrypts LAN host & port
+    val opened = CallEndpointCrypto.openEndpoint(wrap, bob.encPrivBytes, alice.pubFp, bob.pubFp, callId, roomFp)
+    assertNotNull(opened)
+    assertEquals("192.168.1.44", opened!!.lanHost)
+    assertEquals(43210, opened.port)
+
+    // Third room member Eve cannot decrypt Alice's LAN IP
+    assertNull(CallEndpointCrypto.openEndpoint(wrap, eve.encPrivBytes, alice.pubFp, eve.pubFp, callId, roomFp))
+    // Wrong callId or roomFp fails AAD check
+    assertNull(CallEndpointCrypto.openEndpoint(wrap, bob.encPrivBytes, alice.pubFp, bob.pubFp, "ff".repeat(16), roomFp))
+    assertNull(CallEndpointCrypto.openEndpoint(wrap, bob.encPrivBytes, alice.pubFp, bob.pubFp, callId, "e".repeat(64)))
+    alice.wipe()
+    bob.wipe()
+    eve.wipe()
+
+    // AudioMixer: single speaker preserved, 5 loud speakers soft-limited without overflow wrap
+    val single = ShortArray(640) { 10_000 }
+    assertArrayEquals(single, AudioMixer.mixFrames(listOf(single), 640))
+    val loudSpeakers = List(5) { ShortArray(640) { 20_000 } }
+    val mixedLoud = AudioMixer.mixFrames(loudSpeakers, 640)
+    assertTrue(mixedLoud.all { it in 24_001..32_767 })
+    val negLoud = AudioMixer.mixFrames(List(5) { ShortArray(640) { -20_000 } }, 640)
+    assertTrue(negLoud.all { it in -32_767..-24_001 })
+    assertEquals(0.0, AudioMixer.computeRms(ShortArray(640)), 0.001)
+    assertTrue(AudioMixer.computeRms(single) > AudioMixer.SPEAKING_RMS_THRESHOLD)
+
+    // ParticipantRosterCodec round-trip & bounds
+    val roster = listOf(
+      CallParticipantUi(pubFp = "a".repeat(64), alias = "alice", state = CallParticipantState.CONNECTED, isHost = true, transmitting = true),
+      CallParticipantUi(pubFp = "b".repeat(64), alias = "bob", state = CallParticipantState.RINGING),
+    )
+    val decodedRoster = ParticipantRosterCodec.decode(ParticipantRosterCodec.encode(roster))
+    assertNotNull(decodedRoster)
+    assertEquals(2, decodedRoster!!.size)
+    assertTrue(decodedRoster[0].isHost && decodedRoster[0].transmitting)
+    assertEquals(CallParticipantState.RINGING, decodedRoster[1].state)
+    assertNull(ParticipantRosterCodec.decode(ByteArray(0)))
+    assertEquals(CallRules.MAX_GROUP_CALL_PARTICIPANTS, ParticipantRosterCodec.decode(ParticipantRosterCodec.encode(List(8) { roster[0] }))!!.size)
+    val oversizedRawRoster = Json.encodeToString(List(8) { roster[0] }).toByteArray(Charsets.UTF_8)
+    assertNull(ParticipantRosterCodec.decode(oversizedRawRoster))
+
+    // BoundedLruSet eviction for handledSignalIds (512) & completedCallIds (128)
+    val lru = BoundedLruSet<String>(3)
+    assertTrue(lru.add("a"))
+    assertTrue(lru.add("b"))
+    assertTrue(lru.add("c"))
+    assertFalse(lru.add("a")) // touches "a"
+    assertTrue(lru.add("d")) // evicts "b"
+    assertEquals(3, lru.size())
+    assertTrue(lru.contains("a"))
+    assertFalse(lru.contains("b"))
+    assertTrue(lru.contains("c"))
+    assertTrue(lru.contains("d"))
+
+    // PeerDeclineMuter 30s auto-mute
+    val muter = PeerDeclineMuter(muteDurationMs = 30_000L, maxTrackedPeers = 2)
+    val p1 = "1".repeat(64)
+    val p2 = "2".repeat(64)
+    val p3 = "3".repeat(64)
+    muter.recordDecline(p1, nowMs = 1_000L)
+    assertTrue(muter.isMuted(p1, nowMs = 30_999L))
+    assertFalse(muter.isMuted(p1, nowMs = 31_000L))
+    muter.recordDecline(p1, nowMs = 1_000L)
+    muter.recordDecline(p2, nowMs = 1_000L)
+    muter.recordDecline(p3, nowMs = 1_000L) // evicts p1
+    assertFalse(muter.isMuted(p1, nowMs = 2_000L))
+    assertTrue(muter.isMuted(p3, nowMs = 2_000L))
+  }
+
+  @Test
+  fun clientRateLimiterCooldownsAndBlePerPeerRateCap() {
+    val limiter = ClientRateLimiter()
+    // Outgoing call: 10s cooldown + refund on local failure
+    assertTrue(limiter.tryAcquireCall(1_000L) is RateLimitResult.Allowed)
+    val callThrottled = limiter.tryAcquireCall(5_000L)
+    assertTrue(callThrottled is RateLimitResult.Throttled && callThrottled.retryAfterMs == 6_000L)
+    assertTrue(limiter.tryAcquireCall(11_000L) is RateLimitResult.Allowed)
+    limiter.refundCall(11_000L)
+    assertTrue(limiter.tryAcquireCall(11_100L) is RateLimitResult.Allowed)
+
+    // Media uploads: max 3 per 60s, min 2s gap + refund
+    assertTrue(limiter.tryAcquireMediaUpload(0L) is RateLimitResult.Allowed)
+    assertTrue(limiter.tryAcquireMediaUpload(1_000L) is RateLimitResult.Throttled) // <2s gap
+    assertTrue(limiter.tryAcquireMediaUpload(2_000L) is RateLimitResult.Allowed)
+    assertTrue(limiter.tryAcquireMediaUpload(4_000L) is RateLimitResult.Allowed)
+    val winFull = limiter.tryAcquireMediaUpload(10_000L)
+    assertTrue(winFull is RateLimitResult.Throttled)
+    assertTrue(limiter.tryAcquireMediaUpload(60_000L) is RateLimitResult.Allowed)
+    limiter.refundMediaUpload(60_000L)
+    assertTrue(limiter.tryAcquireMediaUpload(60_100L) is RateLimitResult.Allowed)
+
+    // Manual /rekey: 15s cooldown
+    assertTrue(limiter.tryAcquireManualRekey(0L) is RateLimitResult.Allowed)
+    assertTrue(limiter.tryAcquireManualRekey(14_999L) is RateLimitResult.Throttled)
+    assertTrue(limiter.tryAcquireManualRekey(15_000L) is RateLimitResult.Allowed)
+
+    // Message send: 500ms debounce
+    assertTrue(limiter.tryAcquireMessageSend(0L) is RateLimitResult.Allowed)
+    assertTrue(limiter.tryAcquireMessageSend(499L) is RateLimitResult.Throttled)
+    assertTrue(limiter.tryAcquireMessageSend(500L) is RateLimitResult.Allowed)
+
+    // BLE per-peer ingest cap: 32 chunks / sec / peer
+    val tagKey = ByteArray(32) { 0x42 }
+    val ble = BleGossipEngine(tagKeyBytes = tagKey, maxChunksPerSecPerPeer = 32)
+    val dummyFrame = BleMeshProtocol.chunkBlePacket("ct", "iv", tagKey, expiresAtMs = 999_999L)[0]
+    for (i in 0 until 32) {
+      val r = ble.ingestChunk(dummyFrame, fromPeer = "AA:BB:CC:DD:EE:01", nowMs = 10_000L)
+      assertTrue("Chunk $i should not be rate_limited, got ${r.reason}", r.reason != "rate_limited")
+    }
+    val over = ble.ingestChunk(dummyFrame, fromPeer = "AA:BB:CC:DD:EE:01", nowMs = 10_500L)
+    assertFalse(over.accepted)
+    assertEquals("rate_limited", over.reason)
+    // Different peer unaffected
+    val other = ble.ingestChunk(dummyFrame, fromPeer = "AA:BB:CC:DD:EE:02", nowMs = 10_500L)
+    assertTrue(other.reason != "rate_limited")
+    // Same peer recovers after 1s window rolls over
+    val recovered = ble.ingestChunk(dummyFrame, fromPeer = "AA:BB:CC:DD:EE:01", nowMs = 11_001L)
+    assertTrue(recovered.reason != "rate_limited")
+    ble.wipe()
+  }
+
+  @Test
+  fun chainStateEnforcesMediaCapsMimeChunksCallSignalCapAndPollBounds() {
+    val sender = CryptoEngine.createIdentity()
+    val roomFp = CryptoEngine.sha256Hex("cap-room")
+
+    // 1. Validate MIME allow-list & totalChunks consistency helper
+    assertTrue(ChainEngine.isValidMediaMime("image/webp", "image"))
+    assertTrue(ChainEngine.isValidMediaMime("image/jpeg", "image"))
+    assertFalse(ChainEngine.isValidMediaMime("image/svg+xml", "image"))
+    assertFalse(ChainEngine.isValidMediaMime("audio/mp4", "image"))
+    assertTrue(ChainEngine.isValidMediaMime("audio/mp4", "voice"))
+    assertTrue(ChainEngine.isValidMediaMime("audio/ogg", "voice"))
+    assertFalse(ChainEngine.isValidMediaMime("text/html", "voice"))
+    assertFalse(ChainEngine.isValidTotalChunksForBytes(25_000, 1))
+    assertTrue(ChainEngine.isValidTotalChunksForBytes(25_000, 3))
+    assertFalse(ChainEngine.isValidTotalChunksForBytes(25_000, 64))
+
+    // 2. Per-sender cap (12 incomplete media IDs): feed 15 unmanifested media IDs with manifests checked at end
+    val perSenderBlocks = ArrayList<DecodedBlock>()
+    val ids = (0 until 15).map { String.format("%032x", it + 1) }
+    val validKey = CryptoEngine.b64(ByteArray(32) { 1 })
+    val validSha = "a".repeat(64)
+    for (i in ids.indices) {
+      perSenderBlocks.add(
+        DecodedBlock(
+          id = "chk_$i",
+          height = (i + 1).toLong(),
+          alias = "alice",
+          pubFp = sender.pubFp,
+          kind = "media_chunk",
+          text = "",
+          meta = buildJsonObject {
+            put("mediaId", JsonPrimitive(ids[i]))
+            put("idx", JsonPrimitive(0))
+            put("total", JsonPrimitive(2))
+            put("iv", JsonPrimitive("AAAAAAAAAAAAAAAA"))
+            put("ct", JsonPrimitive("BBBBBBBBBBBBBBBBBBBBBBBB"))
+            put("sha256", JsonPrimitive(validSha))
+          },
+          hash = "h$i",
+          prevHash = "g",
+          nonce = 1L,
+          createdAt = "2026-01-01T00:00:00Z",
+          mine = true,
+          sigValid = true,
+        ),
+      )
+    }
+    // Add manifests at end for oldest (#0) and newest (#14): oldest chunk should have been evicted!
+    for (idx in listOf(0, 14)) {
+      perSenderBlocks.add(
+        DecodedBlock(
+          id = "man_$idx",
+          height = 100L + idx,
+          alias = "alice",
+          pubFp = sender.pubFp,
+          kind = "image",
+          text = "img",
+          meta = buildJsonObject {
+            put("mediaId", JsonPrimitive(ids[idx]))
+            put("mime", JsonPrimitive("image/webp"))
+            put("fileKey", JsonPrimitive(validKey))
+            put("totalBytes", JsonPrimitive(18_000))
+            put("totalChunks", JsonPrimitive(2))
+            put("plainSha256", JsonPrimitive(validSha))
+          },
+          hash = "hm$idx",
+          prevHash = "g",
+          nonce = 1L,
+          createdAt = "2026-01-01T00:00:01Z",
+          mine = true,
+          sigValid = true,
+        ),
+      )
+    }
+    val senderFolded = ChainEngine.foldBlocks(perSenderBlocks, sender.pubFp, "alice")
+    assertEquals(0, senderFolded.mediaItems[ids[0]]!!.receivedChunks)
+    assertEquals(1, senderFolded.mediaItems[ids[14]]!!.receivedChunks)
+
+    // 3. Room-wide cap (64 incomplete media IDs across 7 senders * 10 each = 70)
+    val roomBlocks = ArrayList<DecodedBlock>()
+    val roomMediaIds = ArrayList<Pair<String, String>>()
+    var h = 1L
+    for (s in 0 until 7) {
+      val sFp = String.format("%064x", s + 100)
+      for (m in 0 until 10) {
+        val mId = String.format("%032x", s * 100 + m + 1)
+        roomMediaIds.add(sFp to mId)
+        roomBlocks.add(
+          DecodedBlock(
+            id = "rc_${s}_$m",
+            height = h++,
+            alias = "u$s",
+            pubFp = sFp,
+            kind = "media_chunk",
+            text = "",
+            meta = buildJsonObject {
+              put("mediaId", JsonPrimitive(mId))
+              put("idx", JsonPrimitive(0))
+              put("total", JsonPrimitive(2))
+              put("iv", JsonPrimitive("AAAAAAAAAAAAAAAA"))
+              put("ct", JsonPrimitive("BBBBBBBBBBBBBBBBBBBBBBBB"))
+              put("sha256", JsonPrimitive(validSha))
+            },
+            hash = "rh$h",
+            prevHash = "g",
+            nonce = 1L,
+            createdAt = "2026-01-01T00:00:00Z",
+            mine = false,
+            sigValid = true,
+          ),
+        )
+      }
+    }
+    // Check oldest (#0) evicted and newest (#69) retained
+    for ((aliasName, pick) in listOf("u0" to roomMediaIds.first(), "u6" to roomMediaIds.last())) {
+      roomBlocks.add(
+        DecodedBlock(
+          id = "rm_${pick.second}",
+          height = h++,
+          alias = aliasName,
+          pubFp = pick.first,
+          kind = "image",
+          text = "img",
+          meta = buildJsonObject {
+            put("mediaId", JsonPrimitive(pick.second))
+            put("mime", JsonPrimitive("image/jpeg"))
+            put("fileKey", JsonPrimitive(validKey))
+            put("totalBytes", JsonPrimitive(18_000))
+            put("totalChunks", JsonPrimitive(2))
+            put("plainSha256", JsonPrimitive(validSha))
+          },
+          hash = "rmh$h",
+          prevHash = "g",
+          nonce = 1L,
+          createdAt = "2026-01-01T00:00:01Z",
+          mine = false,
+          sigValid = true,
+        ),
+      )
+    }
+    val roomFolded = ChainEngine.foldBlocks(roomBlocks, sender.pubFp, "alice")
+    assertEquals(0, roomFolded.mediaItems[roomMediaIds.first().second]!!.receivedChunks)
+    assertEquals(1, roomFolded.mediaItems[roomMediaIds.last().second]!!.receivedChunks)
+
+    // 4. Reject invalid MIME, mismatched totalChunks, and oversized waveform
+    val badManifests = listOf(
+      DecodedBlock(
+        id = "bad_mime",
+        height = 1L,
+        alias = "alice",
+        pubFp = sender.pubFp,
+        kind = "image",
+        text = "bad",
+        meta = buildJsonObject {
+          put("mediaId", JsonPrimitive("11".repeat(16)))
+          put("mime", JsonPrimitive("image/svg+xml"))
+          put("fileKey", JsonPrimitive(validKey))
+          put("totalBytes", JsonPrimitive(5000))
+          put("totalChunks", JsonPrimitive(1))
+          put("plainSha256", JsonPrimitive(validSha))
+        },
+        hash = "hbm",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = true,
+        sigValid = true,
+      ),
+      DecodedBlock(
+        id = "bad_chunks",
+        height = 2L,
+        alias = "alice",
+        pubFp = sender.pubFp,
+        kind = "voice",
+        text = "bad",
+        meta = buildJsonObject {
+          put("mediaId", JsonPrimitive("22".repeat(16)))
+          put("mime", JsonPrimitive("audio/mp4"))
+          put("fileKey", JsonPrimitive(validKey))
+          put("totalBytes", JsonPrimitive(50_000))
+          put("totalChunks", JsonPrimitive(1))
+          put("plainSha256", JsonPrimitive(validSha))
+        },
+        hash = "hbc",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = true,
+        sigValid = true,
+      ),
+      DecodedBlock(
+        id = "big_wf",
+        height = 3L,
+        alias = "alice",
+        pubFp = sender.pubFp,
+        kind = "voice",
+        text = "wf",
+        meta = buildJsonObject {
+          put("mediaId", JsonPrimitive("33".repeat(16)))
+          put("mime", JsonPrimitive("audio/ogg"))
+          put("fileKey", JsonPrimitive(validKey))
+          put("totalBytes", JsonPrimitive(5_000))
+          put("totalChunks", JsonPrimitive(1))
+          put("plainSha256", JsonPrimitive(validSha))
+          put("waveform", buildJsonArray { repeat(100) { add(JsonPrimitive(50)) } })
+        },
+        hash = "hbw",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = true,
+        sigValid = true,
+      ),
+    )
+    val mfFolded = ChainEngine.foldBlocks(badManifests, sender.pubFp, "alice")
+    assertNull(mfFolded.mediaItems["11".repeat(16)])
+    assertNull(mfFolded.mediaItems["22".repeat(16)])
+    assertNotNull(mfFolded.mediaItems["33".repeat(16)])
+    assertTrue(mfFolded.mediaItems["33".repeat(16)]!!.manifest!!.waveform.isEmpty())
+
+    // 5. Bounded callSignals (max 64, keeps most recent)
+    val callBlocks = (0 until 80).map { i ->
+      DecodedBlock(
+        id = "cs_$i",
+        height = (i + 1).toLong(),
+        alias = "alice",
+        pubFp = sender.pubFp,
+        kind = "call_signal",
+        text = "sig",
+        meta = buildJsonObject {
+          put("callId", JsonPrimitive(String.format("%032x", i + 1)))
+          put("action", JsonPrimitive("leave"))
+        },
+        hash = "chs$i",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = true,
+        sigValid = true,
+      )
+    }
+    val csFolded = ChainEngine.foldBlocks(callBlocks, sender.pubFp, "alice")
+    assertEquals(ChainEngine.MAX_RECENT_CALL_SIGNALS, csFolded.callSignals.size)
+    assertEquals(String.format("%032x", 17), csFolded.callSignals.first().callId)
+    assertEquals(String.format("%032x", 80), csFolded.callSignals.last().callId)
+
+    // 5b. Oversized group offer (>5 distinct targetPubFps) must be dropped, not silently truncated
+    val oversizeOfferBlock = DecodedBlock(
+      id = "cs_oversize",
+      height = 99L,
+      alias = "alice",
+      pubFp = sender.pubFp,
+      kind = "call_signal",
+      text = "offer",
+      meta = buildJsonObject {
+        put("callId", JsonPrimitive("ab".repeat(16)))
+        put("callKind", JsonPrimitive("group"))
+        put("action", JsonPrimitive("offer"))
+        put("targetPubFps", buildJsonArray { (1..6).forEach { add(JsonPrimitive(it.toString().repeat(64))) } })
+      },
+      hash = "chs_over",
+      prevHash = "g",
+      nonce = 1L,
+      createdAt = "2026-01-01T00:00:00Z",
+      mine = true,
+      sigValid = true,
+    )
+    assertTrue(ChainEngine.foldBlocks(listOf(oversizeOfferBlock), sender.pubFp, "alice").callSignals.isEmpty())
+
+    // 6. Poll vote upper-bound & signature/replay validation (supports out-of-order vote before poll!)
+    val pollBlocks = listOf(
+      DecodedBlock(
+        id = "v_unsigned",
+        height = 0L,
+        alias = "forger",
+        pubFp = "d".repeat(64),
+        kind = "vote",
+        text = "0",
+        meta = buildJsonObject {
+          put("target", JsonPrimitive(10L))
+          put("option", JsonPrimitive(0))
+        },
+        hash = "hv0",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = false,
+        sigValid = false,
+      ),
+      DecodedBlock(
+        id = "v_replay",
+        height = 4L,
+        alias = "replayer",
+        pubFp = "e".repeat(64),
+        kind = "vote",
+        text = "0",
+        meta = buildJsonObject {
+          put("target", JsonPrimitive(10L))
+          put("option", JsonPrimitive(0))
+        },
+        hash = "hvr",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = false,
+        sigValid = true,
+        replayAttack = true,
+      ),
+      DecodedBlock(
+        id = "v_valid_ooo",
+        height = 1L,
+        alias = "bob",
+        pubFp = "b".repeat(64),
+        kind = "vote",
+        text = "1",
+        meta = buildJsonObject {
+          put("target", JsonPrimitive(10L))
+          put("option", JsonPrimitive(1))
+        },
+        hash = "hv1",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = false,
+        sigValid = true,
+      ),
+      DecodedBlock(
+        id = "v_oob",
+        height = 2L,
+        alias = "evil",
+        pubFp = "c".repeat(64),
+        kind = "vote",
+        text = "2",
+        meta = buildJsonObject {
+          put("target", JsonPrimitive(10L))
+          put("option", JsonPrimitive(2)) // only 2 options: 0, 1!
+        },
+        hash = "hv2",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = false,
+        sigValid = true,
+      ),
+      DecodedBlock(
+        id = "v_ghost_poll",
+        height = 3L,
+        alias = "evil",
+        pubFp = "c".repeat(64),
+        kind = "vote",
+        text = "0",
+        meta = buildJsonObject {
+          put("target", JsonPrimitive(999L))
+          put("option", JsonPrimitive(0))
+        },
+        hash = "hv3",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:00Z",
+        mine = false,
+        sigValid = true,
+      ),
+      DecodedBlock(
+        id = "poll_10",
+        height = 10L,
+        alias = "alice",
+        pubFp = sender.pubFp,
+        kind = "poll",
+        text = "Lunch?",
+        meta = buildJsonObject {
+          put("options", buildJsonArray { add(JsonPrimitive("Pizza")); add(JsonPrimitive("Sushi")) })
+        },
+        hash = "hp10",
+        prevHash = "g",
+        nonce = 1L,
+        createdAt = "2026-01-01T00:00:01Z",
+        mine = true,
+        sigValid = true,
+      ),
+    )
+    val pollFolded = ChainEngine.foldBlocks(pollBlocks, sender.pubFp, "alice")
+    assertEquals(mapOf("b".repeat(64) to 1), pollFolded.pollVotes[10L])
+    assertNull(pollFolded.pollVotes[999L])
+    sender.wipe()
+    assertEquals(64, roomFp.length)
   }
 }

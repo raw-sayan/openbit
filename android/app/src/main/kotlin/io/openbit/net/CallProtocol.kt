@@ -1,7 +1,18 @@
 package io.openbit.net
 
 import io.openbit.crypto.CryptoEngine
+import io.openbit.crypto.EciesWrap
 import io.openbit.state.CallSignalEvent
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -14,6 +25,54 @@ import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+object CallRules {
+  const val MAX_GROUP_CALL_PARTICIPANTS = 6 // host + up to 5 remote peers
+  const val MAX_GROUP_INVITEES = MAX_GROUP_CALL_PARTICIPANTS - 1
+  const val CALL_OFFER_TTL_SEC = 45
+  const val CALL_OFFER_MAX_AGE_MS = 45_000L
+  const val CALL_OFFER_MAX_FUTURE_SKEW_MS = 60_000L
+  const val CALL_CONNECT_TIMEOUT_MS = 20_000L
+  const val CALL_DECLINE_MUTE_MS = 30_000L
+  const val CALL_SOCKET_HELLO_TIMEOUT_MS = 10_000L
+  const val CALL_ONION_VIRTUAL_PORT = 8788
+  const val MAX_HANDLED_SIGNAL_IDS = 512
+  const val MAX_COMPLETED_CALL_IDS = 128
+  const val MAX_TRACKED_DECLINED_PEERS = 128
+  const val SPEAKING_HANGOVER_MS = 600L
+}
+
+enum class CallKind(val wireValue: String) {
+  DIRECT("direct"),
+  GROUP("group");
+
+  companion object {
+    fun fromWire(raw: String?): CallKind =
+      if (raw.equals("group", ignoreCase = true)) GROUP else DIRECT
+  }
+}
+
+@Serializable
+enum class CallParticipantState {
+  RINGING,
+  CONNECTING,
+  CONNECTED,
+  DECLINED,
+  LEFT,
+}
+
+@Serializable
+data class CallParticipantUi(
+  val pubFp: String,
+  val alias: String,
+  val safetyNumber: String = "",
+  val verified: Boolean = false,
+  val state: CallParticipantState = CallParticipantState.RINGING,
+  val isHost: Boolean = false,
+  val transmitting: Boolean = false,
+)
 
 enum class CallTransportMode(val wireValue: String, val label: String) {
   TOR_ONION("tor_onion", "TOR .ONION"),
@@ -36,12 +95,19 @@ sealed interface CallUiState {
     val peerVerified: Boolean,
     val mode: CallTransportMode,
     val startedAtMs: Long,
+    val callKind: CallKind = CallKind.DIRECT,
+    val participants: List<CallParticipantUi> = emptyList(),
   ) : CallUiState
 
   data class IncomingRinging(
     val offer: CallSignalEvent,
     val mode: CallTransportMode,
     val peerVerified: Boolean,
+    val callKind: CallKind = CallKind.fromWire(offer.callKind),
+    val invitedCount: Int = if (offer.targetPubFps.isNotEmpty()) offer.targetPubFps.size else 1,
+    val resolvedOnionHost: String? = null,
+    val resolvedLanHost: String? = null,
+    val resolvedPort: Int = 0,
   ) : CallUiState
 
   data class Connecting(
@@ -51,6 +117,8 @@ sealed interface CallUiState {
     val safetyNumber: String,
     val peerVerified: Boolean,
     val mode: CallTransportMode,
+    val callKind: CallKind = CallKind.DIRECT,
+    val participants: List<CallParticipantUi> = emptyList(),
   ) : CallUiState
 
   data class Active(
@@ -61,6 +129,9 @@ sealed interface CallUiState {
     val peerVerified: Boolean,
     val mode: CallTransportMode,
     val connectedAtMs: Long,
+    val callKind: CallKind = CallKind.DIRECT,
+    val isHost: Boolean = false,
+    val participants: List<CallParticipantUi> = emptyList(),
     val muted: Boolean = false,
     val speakerOn: Boolean = false,
     val pttMode: Boolean = false,
@@ -77,6 +148,8 @@ object CallFrameType {
   const val PTT_END: Byte = 0x03
   const val KEEPALIVE: Byte = 0x04
   const val HANGUP: Byte = 0x05
+  const val HELLO: Byte = 0x06
+  const val PARTICIPANTS: Byte = 0x07
 }
 
 data class DecryptedCallFrame(
@@ -428,5 +501,355 @@ object CallNetworkUtils {
     val buf = ByteArray(len)
     dis.readFully(buf)
     return buf
+  }
+}
+
+data class CallEndpointBox(
+  val onionHost: String? = null,
+  val lanHost: String? = null,
+  val port: Int = 0,
+)
+
+/**
+ * Pairwise E2EE wrapper for call endpoints (especially LAN IPv4 + port) so uninvited
+ * members of a room cannot decrypt who is being called or read the caller's Wi-Fi IP.
+ */
+object CallEndpointCrypto {
+  private val SALT = "openbit:call-ep:v1".toByteArray(Charsets.UTF_8)
+  private val json = Json { ignoreUnknownKeys = true }
+
+  private fun aad(roomFp: String, callIdHex: String, senderFp: String, recipientFp: String): ByteArray =
+    "openbit:call-ep|${roomFp.lowercase(Locale.US)}|${callIdHex.lowercase(Locale.US)}|${senderFp.lowercase(Locale.US)}|${recipientFp.lowercase(Locale.US)}"
+      .toByteArray(Charsets.UTF_8)
+
+  fun sealEndpoint(
+    endpoint: CallEndpointBox,
+    recipientEncPubB64: String,
+    senderPubFp: String,
+    recipientPubFp: String,
+    callIdHex: String,
+    roomFp: String,
+  ): EciesWrap {
+    val recPub = CryptoEngine.unb64(recipientEncPubB64)
+    require(recPub.size == 32) { "Invalid recipient X25519 encPub" }
+    val eph = CryptoEngine.generateX25519Keypair()
+    val shared = CryptoEngine.x25519SharedSecret(eph.privBytes, recPub)
+    val info = aad(roomFp, callIdHex, senderPubFp, recipientPubFp)
+    val aesKey = CryptoEngine.hkdfSha256(SALT, shared, info)
+    return try {
+      val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+      val plain = json.encodeToString(
+        JsonObject.serializer(),
+        buildJsonObject {
+          if (!endpoint.onionHost.isNullOrBlank()) put("onionHost", JsonPrimitive(endpoint.onionHost.trim().lowercase(Locale.US)))
+          if (!endpoint.lanHost.isNullOrBlank()) put("lanHost", JsonPrimitive(endpoint.lanHost.trim()))
+          put("port", JsonPrimitive(endpoint.port))
+        },
+      ).toByteArray(Charsets.UTF_8)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, iv))
+      cipher.updateAAD(info)
+      val ct = cipher.doFinal(plain)
+      EciesWrap(
+        epk = eph.pubB64,
+        iv = CryptoEngine.b64(iv),
+        ct = CryptoEngine.b64(ct),
+      )
+    } finally {
+      Arrays.fill(aesKey, 0)
+      Arrays.fill(shared, 0)
+      eph.wipe()
+    }
+  }
+
+  fun openEndpoint(
+    wrap: EciesWrap,
+    myEncPrivBytes: ByteArray,
+    senderPubFp: String,
+    recipientPubFp: String,
+    callIdHex: String,
+    roomFp: String,
+  ): CallEndpointBox? {
+    if (myEncPrivBytes.size != 32) return null
+    val epkBytes = try {
+      CryptoEngine.unb64(wrap.epk)
+    } catch (_: Exception) {
+      return null
+    }
+    if (epkBytes.size != 32) return null
+    val iv = try {
+      CryptoEngine.unb64(wrap.iv)
+    } catch (_: Exception) {
+      return null
+    }
+    val ct = try {
+      CryptoEngine.unb64(wrap.ct)
+    } catch (_: Exception) {
+      return null
+    }
+    if (iv.size != 12 || ct.size <= 16 || ct.size > 1024) return null
+    val shared = try {
+      CryptoEngine.x25519SharedSecret(myEncPrivBytes, epkBytes)
+    } catch (_: Exception) {
+      return null
+    }
+    val info = aad(roomFp, callIdHex, senderPubFp, recipientPubFp)
+    val aesKey = CryptoEngine.hkdfSha256(SALT, shared, info)
+    return try {
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKey, "AES"), GCMParameterSpec(128, iv))
+      cipher.updateAAD(info)
+      val plain = cipher.doFinal(ct)
+      val obj = json.parseToJsonElement(String(plain, Charsets.UTF_8)).jsonObject
+      val port = obj["port"]?.jsonPrimitive?.intOrNull ?: 0
+      if (port !in 1..65535) return null
+      CallEndpointBox(
+        onionHost = obj["onionHost"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() },
+        lanHost = obj["lanHost"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+        port = port,
+      )
+    } catch (_: Exception) {
+      null
+    } finally {
+      Arrays.fill(aesKey, 0)
+      Arrays.fill(shared, 0)
+    }
+  }
+}
+
+/**
+ * Pure-Kotlin calling policy validator shared by CallSessionManager and JVM unit tests.
+ */
+object CallSignalValidator {
+  private val HEX64_RE = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
+
+  fun isValidOfferTimestamp(createdAtMs: Long, nowMs: Long): Boolean {
+    if (createdAtMs <= 0L) return false
+    if (createdAtMs > nowMs && createdAtMs - nowMs > CallRules.CALL_OFFER_MAX_FUTURE_SKEW_MS) return false
+    if (nowMs >= createdAtMs && nowMs - createdAtMs > CallRules.CALL_OFFER_MAX_AGE_MS) return false
+    return true
+  }
+
+  fun isValidControlTimestamp(createdAtMs: Long, nowMs: Long): Boolean {
+    if (createdAtMs <= 0L) return false
+    if (createdAtMs > nowMs && createdAtMs - nowMs > CallRules.CALL_OFFER_MAX_FUTURE_SKEW_MS) return false
+    return true
+  }
+
+  fun isOfferTargetedTo(offer: CallSignalEvent, selfFp: String): Boolean {
+    val normSelf = selfFp.trim().lowercase(Locale.US)
+    if (!HEX64_RE.matches(normSelf)) return false
+    val normSender = offer.senderPubFp.trim().lowercase(Locale.US)
+    if (normSender == normSelf) return false
+    val singleTarget = offer.targetPubFp?.trim()?.lowercase(Locale.US).orEmpty()
+    val groupTargets = offer.targetPubFps
+      .map { it.trim().lowercase(Locale.US) }
+      .filter { HEX64_RE.matches(it) }
+      .distinct()
+    // Never accept untargeted broadcast offers.
+    if (singleTarget.isEmpty() && groupTargets.isEmpty()) return false
+    if (groupTargets.isNotEmpty()) {
+      if (groupTargets.size > CallRules.MAX_GROUP_INVITEES) return false
+      if (groupTargets.contains(normSender)) return false
+      return groupTargets.contains(normSelf)
+    }
+    return singleTarget == normSelf
+  }
+
+  /**
+   * Ensures targeted control signals (especially group "taken" cancellations for unanswered
+   * invitees) never tear down other live participants in the same call.
+   */
+  fun isControlTargetedTo(sig: CallSignalEvent, selfFp: String): Boolean {
+    val normSelf = selfFp.trim().lowercase(Locale.US)
+    if (!HEX64_RE.matches(normSelf)) return false
+    val groupTargets = sig.targetPubFps
+      .map { it.trim().lowercase(Locale.US) }
+      .filter { HEX64_RE.matches(it) }
+      .distinct()
+    val singleTarget = sig.targetPubFp?.trim()?.lowercase(Locale.US)?.takeIf { HEX64_RE.matches(it) }
+    if (groupTargets.isNotEmpty()) {
+      return groupTargets.contains(normSelf)
+    }
+    if (singleTarget != null) {
+      return singleTarget == normSelf
+    }
+    // Group "taken" must always be explicitly targeted; legacy 1-to-1 controls may omit targetPubFp
+    // and rely on strict senderPubFp == expectedPeerFp binding.
+    return sig.action != "taken"
+  }
+
+  fun canAcceptControlSignal(
+    action: String,
+    senderFp: String,
+    expectedPeerFp: String,
+    isGroupHost: Boolean,
+    invitedPeerFps: Set<String> = emptySet(),
+    connectedPeerFps: Set<String> = emptySet(),
+  ): Boolean {
+    val sender = senderFp.trim().lowercase(Locale.US)
+    if (!HEX64_RE.matches(sender)) return false
+    return if (isGroupHost) {
+      when (action) {
+        "accept" -> invitedPeerFps.contains(sender) && !connectedPeerFps.contains(sender)
+        "reject" -> invitedPeerFps.contains(sender) && !connectedPeerFps.contains(sender)
+        "hangup", "leave" -> invitedPeerFps.contains(sender) || connectedPeerFps.contains(sender)
+        else -> false
+      }
+    } else {
+      val expected = expectedPeerFp.trim().lowercase(Locale.US)
+      if (!HEX64_RE.matches(expected) || sender != expected) return false
+      action in setOf("accept", "reject", "hangup", "leave", "taken")
+    }
+  }
+
+  fun shouldGroupHostEndAfterPeerChange(
+    connectedCount: Int,
+    connectingCount: Int,
+    ringingCount: Int,
+  ): Boolean = connectedCount <= 0 && connectingCount <= 0 && ringingCount <= 0
+}
+
+/**
+ * Bounded per-peer mute tracker so declining a spammer suppresses repeat offers for 30s.
+ */
+class PeerDeclineMuter(
+  private val muteDurationMs: Long = CallRules.CALL_DECLINE_MUTE_MS,
+  private val maxTrackedPeers: Int = CallRules.MAX_TRACKED_DECLINED_PEERS,
+) {
+  private val mutedUntil = LinkedHashMap<String, Long>()
+
+  @Synchronized
+  fun recordDecline(peerFp: String, nowMs: Long = System.currentTimeMillis()) {
+    val key = peerFp.trim().lowercase(Locale.US)
+    if (key.isEmpty()) return
+    pruneExpired(nowMs)
+    mutedUntil.remove(key)
+    while (mutedUntil.size >= maxTrackedPeers) {
+      val iter = mutedUntil.entries.iterator()
+      if (iter.hasNext()) {
+        iter.next()
+        iter.remove()
+      } else {
+        break
+      }
+    }
+    mutedUntil[key] = nowMs + muteDurationMs
+  }
+
+  @Synchronized
+  fun isMuted(peerFp: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+    val key = peerFp.trim().lowercase(Locale.US)
+    if (key.isEmpty()) return false
+    val until = mutedUntil[key] ?: return false
+    if (nowMs >= until) {
+      mutedUntil.remove(key)
+      return false
+    }
+    return true
+  }
+
+  @Synchronized
+  fun clear() {
+    mutedUntil.clear()
+  }
+
+  private fun pruneExpired(nowMs: Long) {
+    val iter = mutedUntil.entries.iterator()
+    while (iter.hasNext()) {
+      if (nowMs >= iter.next().value) {
+        iter.remove()
+      }
+    }
+  }
+}
+
+/**
+ * Multi-party 16-bit linear PCM mixer with soft-knee limiting so 3-6 simultaneous speakers
+ * sound crisp with zero integer overflow or harsh wrap-around distortion.
+ */
+object AudioMixer {
+  const val SPEAKING_RMS_THRESHOLD = 450.0
+  private const val KNEE = 24_000.0
+  private const val MAX_AMP = 32_767.0
+  private const val HEADROOM = MAX_AMP - KNEE
+
+  fun mixFrames(
+    frames: List<ShortArray>,
+    sampleCount: Int = CallAudioEngine.FRAME_SAMPLES,
+  ): ShortArray {
+    if (sampleCount <= 0) return ShortArray(0)
+    val out = ShortArray(sampleCount)
+    if (frames.isEmpty()) return out
+    if (frames.size == 1) {
+      val single = frames[0]
+      System.arraycopy(single, 0, out, 0, minOf(sampleCount, single.size))
+      return out
+    }
+    for (i in 0 until sampleCount) {
+      var sum = 0
+      for (f in frames) {
+        if (i < f.size) sum += f[i].toInt()
+      }
+      out[i] = softLimit(sum)
+    }
+    return out
+  }
+
+  fun softLimit(sample: Int): Short {
+    val absVal = abs(sample.toLong())
+    if (absVal <= KNEE.toLong()) return sample.toShort()
+    val excess = (absVal - KNEE.toLong()).toDouble()
+    val compressed = KNEE + HEADROOM * (excess / (excess + HEADROOM))
+    val clamped = compressed.toInt().coerceIn(0, 32_767)
+    return (if (sample < 0) -clamped else clamped).toShort()
+  }
+
+  fun computeRms(pcm: ShortArray, sampleCount: Int = pcm.size): Double {
+    val n = minOf(sampleCount, pcm.size)
+    if (n <= 0) return 0.0
+    var sumSq = 0.0
+    for (i in 0 until n) {
+      val v = pcm[i].toDouble()
+      sumSq += v * v
+    }
+    return sqrt(sumSq / n.toDouble())
+  }
+}
+
+object ParticipantRosterCodec {
+  private val json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+  }
+  private val HEX64_RE = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
+  const val MAX_ROSTER_BYTES = 4096
+
+  fun encode(participants: List<CallParticipantUi>): ByteArray {
+    val bounded = participants.take(CallRules.MAX_GROUP_CALL_PARTICIPANTS).map { p ->
+      p.copy(
+        pubFp = p.pubFp.lowercase(Locale.US),
+        alias = p.alias.take(24),
+        safetyNumber = p.safetyNumber.take(16),
+      )
+    }
+    return json.encodeToString(bounded).toByteArray(Charsets.UTF_8)
+  }
+
+  fun decode(payload: ByteArray): List<CallParticipantUi>? {
+    if (payload.isEmpty() || payload.size > MAX_ROSTER_BYTES) return null
+    return try {
+      val raw = json.decodeFromString<List<CallParticipantUi>>(String(payload, Charsets.UTF_8))
+      if (raw.size > CallRules.MAX_GROUP_CALL_PARTICIPANTS) return null
+      raw.filter { HEX64_RE.matches(it.pubFp) }.map { p ->
+        p.copy(
+          pubFp = p.pubFp.lowercase(Locale.US),
+          alias = p.alias.take(24),
+          safetyNumber = p.safetyNumber.take(16),
+        )
+      }
+    } catch (_: Exception) {
+      null
+    }
   }
 }

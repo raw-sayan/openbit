@@ -49,12 +49,14 @@ import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CurrencyBitcoin
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
@@ -65,6 +67,8 @@ import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -124,6 +128,10 @@ import io.openbit.btc.LightningResult
 import io.openbit.btc.SettlementState
 import io.openbit.crypto.CryptoEngine
 import io.openbit.media.VoicePlaybackUiState
+import io.openbit.net.CallKind
+import io.openbit.net.CallParticipantState
+import io.openbit.net.CallParticipantUi
+import io.openbit.net.CallRules
 import io.openbit.net.CallTransportMode
 import io.openbit.net.CallUiState
 import io.openbit.net.TorBridgeMode
@@ -133,6 +141,7 @@ import io.openbit.net.TransportBackend
 import io.openbit.state.ChainEngine
 import io.openbit.state.DecodedBlock
 import io.openbit.state.FoldedChainState
+import io.openbit.state.PeerInfo
 import io.openbit.ui.theme.OpenBitColors
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
@@ -200,7 +209,8 @@ fun ChatScreen(
   onCancelVoiceRecord: () -> Unit = {},
   onTogglePlayVoice: (String) -> Unit = {},
   onToggleVoiceSpeed: () -> Unit = {},
-  onStartCall: (CallTransportMode) -> Unit = {},
+  onStartCall: (CallTransportMode, String?, String) -> Unit = { _, _, _ -> },
+  onStartGroupCall: (CallTransportMode, List<String>) -> Unit = { _, _ -> },
   onAcceptCall: () -> Unit = {},
   onRejectCall: () -> Unit = {},
   onHangupCall: () -> Unit = {},
@@ -230,9 +240,29 @@ fun ChatScreen(
   var showCallMenu by remember { mutableStateOf(false) }
   var showAttachMenu by remember { mutableStateOf(false) }
   var confirmLanCall by remember { mutableStateOf(false) }
+  var pendingCallPickerMode by remember { mutableStateOf<CallTransportMode?>(null) }
   var lightboxMedia by remember { mutableStateOf<DecryptedMediaBlob?>(null) }
   var showNickDialog by remember { mutableStateOf(false) }
   val listState = rememberLazyListState()
+
+  val otherPeers = remember(state.folded.peers, state.pubFp) {
+    state.folded.peers.values
+      .filter { !it.pubFp.equals(state.pubFp, ignoreCase = true) }
+      .sortedBy { it.alias.lowercase(Locale.US) }
+  }
+  val launchCallFlow: (CallTransportMode) -> Unit = { mode ->
+    when {
+      otherPeers.isEmpty() -> onStartCall(mode, null, "")
+      otherPeers.size == 1 -> {
+        if (mode == CallTransportMode.LAN_DIRECT) {
+          confirmLanCall = true
+        } else {
+          onStartCall(mode, otherPeers[0].pubFp, otherPeers[0].alias)
+        }
+      }
+      else -> pendingCallPickerMode = mode
+    }
+  }
 
   val visibleBlocks = state.folded.visibleBlocks
   val hasHiddenInvalidBanner = !state.transportSettings.showInvalid && state.folded.hiddenInvalidCount > 0
@@ -371,7 +401,7 @@ fun ChatScreen(
                 leadingIcon = { Icon(Icons.Filled.Call, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp)) },
                 onClick = {
                   showCallMenu = false
-                  onStartCall(CallTransportMode.TOR_ONION)
+                  launchCallFlow(CallTransportMode.TOR_ONION)
                 },
               )
               DropdownMenuItem(
@@ -384,7 +414,7 @@ fun ChatScreen(
                 leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, tint = OpenBitColors.Amber, modifier = Modifier.size(18.dp)) },
                 onClick = {
                   showCallMenu = false
-                  confirmLanCall = true
+                  launchCallFlow(CallTransportMode.LAN_DIRECT)
                 },
               )
             }
@@ -756,7 +786,7 @@ fun ChatScreen(
                 leadingIcon = { Icon(Icons.Filled.Call, contentDescription = null, tint = OpenBitColors.Green, modifier = Modifier.size(18.dp)) },
                 onClick = {
                   showAttachMenu = false
-                  onStartCall(CallTransportMode.TOR_ONION)
+                  launchCallFlow(CallTransportMode.TOR_ONION)
                 },
               )
               DropdownMenuItem(
@@ -764,7 +794,7 @@ fun ChatScreen(
                 leadingIcon = { Icon(Icons.Filled.Wifi, contentDescription = null, tint = OpenBitColors.Amber, modifier = Modifier.size(18.dp)) },
                 onClick = {
                   showAttachMenu = false
-                  confirmLanCall = true
+                  launchCallFlow(CallTransportMode.LAN_DIRECT)
                 },
               )
             }
@@ -1060,6 +1090,7 @@ fun ChatScreen(
   }
 
   if (confirmLanCall) {
+    val target = otherPeers.firstOrNull()
     AlertDialog(
       onDismissRequest = { confirmLanCall = false },
       containerColor = OpenBitColors.Surface,
@@ -1068,7 +1099,7 @@ fun ChatScreen(
       },
       text = {
         Text(
-          "LAN Direct calls achieve low latency (<100ms) and remain end-to-end encrypted, but share your local Wi-Fi IP address with peers in this room. Use Tor .onion calling for zero IP exposure.",
+          "LAN Direct calls achieve low latency (<100ms) and remain end-to-end encrypted. Your local Wi-Fi IP address is encrypted specifically for ${if (target != null) "@${target.alias}" else "the selected peer"} (other room members cannot read it), though connecting directly exposes your Wi-Fi IP to that peer. Use Tor .onion calling for zero IP exposure.",
           color = OpenBitColors.TextPrimary,
           fontSize = 13.sp,
         )
@@ -1078,7 +1109,7 @@ fun ChatScreen(
           colors = ButtonDefaults.buttonColors(containerColor = OpenBitColors.Amber, contentColor = OpenBitColors.Bg),
           onClick = {
             confirmLanCall = false
-            onStartCall(CallTransportMode.LAN_DIRECT)
+            onStartCall(CallTransportMode.LAN_DIRECT, target?.pubFp, target?.alias.orEmpty())
           },
         ) {
           Text("Start LAN Call", fontWeight = FontWeight.Bold)
@@ -1089,6 +1120,25 @@ fun ChatScreen(
           Text("Cancel", color = OpenBitColors.TextMuted)
         }
       },
+    )
+  }
+
+  val pickerMode = pendingCallPickerMode
+  if (pickerMode != null) {
+    CallPeerPickerDialog(
+      mode = pickerMode,
+      torMode = state.transportSettings.torMode,
+      peers = otherPeers,
+      verifiedPeers = state.folded.verifiedPeers,
+      onCallDirect = { peer ->
+        pendingCallPickerMode = null
+        onStartCall(pickerMode, peer.pubFp, peer.alias)
+      },
+      onCallGroup = { fps ->
+        pendingCallPickerMode = null
+        onStartGroupCall(pickerMode, fps)
+      },
+      onDismiss = { pendingCallPickerMode = null },
     )
   }
 
@@ -2223,6 +2273,247 @@ private fun VoiceRecordingBar(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun CallPeerPickerDialog(
+  mode: CallTransportMode,
+  torMode: TorMode,
+  peers: List<PeerInfo>,
+  verifiedPeers: Set<String>,
+  onCallDirect: (PeerInfo) -> Unit,
+  onCallGroup: (List<String>) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val maxInvitees = CallRules.MAX_GROUP_INVITEES
+  val peerFpKey = remember(peers) { peers.map { it.pubFp.lowercase(Locale.US) }.toSet() }
+  var selectedFps by remember {
+    mutableStateOf(peers.take(maxInvitees).map { it.pubFp.lowercase(Locale.US) }.toSet())
+  }
+  LaunchedEffect(peerFpKey) {
+    selectedFps = selectedFps.intersect(peerFpKey)
+  }
+  val isLan = mode == CallTransportMode.LAN_DIRECT
+  val groupSupported = mode == CallTransportMode.LAN_DIRECT || torMode == TorMode.BUILTIN
+  val groupLabel = if (selectedFps.size == peers.size && peers.size <= maxInvitees) {
+    "Group Call · Everyone (${peers.size + 1})"
+  } else {
+    "Group Call (${selectedFps.size + 1} total)"
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = OpenBitColors.Surface,
+    title = {
+      Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+          text = "Start Encrypted Call",
+          color = OpenBitColors.TextPrimary,
+          fontWeight = FontWeight.Bold,
+          fontSize = 16.sp,
+        )
+        Text(
+          text = if (isLan) "LAN DIRECT · Low latency Wi-Fi" else "TOR .ONION · Zero IP leaks",
+          color = if (isLan) OpenBitColors.Amber else OpenBitColors.Green,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.sp,
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .heightIn(max = 380.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        if (isLan) {
+          Surface(
+            color = OpenBitColors.Amber.copy(alpha = 0.14f),
+            shape = RoundedCornerShape(8.dp),
+          ) {
+            Text(
+              text = "⚠ LAN Direct shares your local Wi-Fi IP only with the peer(s) you call below (pairwise-encrypted, hidden from others in this room). Use Tor .onion for zero IP exposure.",
+              color = OpenBitColors.Amber,
+              fontSize = 11.5.sp,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            )
+          }
+        }
+
+        // Group Call section
+        Surface(
+          color = OpenBitColors.Elevated,
+          shape = RoundedCornerShape(10.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              Icon(Icons.Filled.Groups, contentDescription = null, tint = OpenBitColors.Cyan, modifier = Modifier.size(18.dp))
+              Text(
+                text = "Group Call (up to ${CallRules.MAX_GROUP_CALL_PARTICIPANTS} people)",
+                color = OpenBitColors.TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+              )
+            }
+            if (!groupSupported) {
+              Text(
+                text = if (torMode == TorMode.DIRECT) {
+                  "Tor is off — enable Built-in Tor for .onion group calls, or switch to LAN Direct."
+                } else {
+                  "Group calls over Tor require Built-in Tor so your phone can host the encrypted bridge."
+                },
+                color = OpenBitColors.Alert,
+                fontSize = 11.sp,
+              )
+            } else {
+              if (peers.size > maxInvitees) {
+                Text(
+                  text = "Room has ${peers.size + 1} people — select up to $maxInvitees peers below.",
+                  color = OpenBitColors.TextMuted,
+                  fontSize = 11.sp,
+                )
+              } else {
+                Text(
+                  text = "Check peers to include, or tap to talk with everyone at once.",
+                  color = OpenBitColors.TextMuted,
+                  fontSize = 11.sp,
+                )
+              }
+              Button(
+                enabled = selectedFps.size >= 2,
+                onClick = { onCallGroup(selectedFps.toList()) },
+                colors = ButtonDefaults.buttonColors(
+                  containerColor = if (isLan) OpenBitColors.Amber else OpenBitColors.Cyan,
+                  contentColor = OpenBitColors.Bg,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 8.dp),
+              ) {
+                Text(
+                  text = if (selectedFps.size >= 2) groupLabel else "Select 2+ peers for Group Call",
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 12.5.sp,
+                )
+              }
+            }
+          }
+        }
+
+        Text(
+          text = "Or call 1-to-1 (strictly private to one peer):",
+          color = OpenBitColors.TextMuted,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.sp,
+        )
+
+        for (peer in peers) {
+          val normFp = peer.pubFp.lowercase(Locale.US)
+          val isVerified = verifiedPeers.contains(normFp)
+          val safety = ChainEngine.computePeerSafetyNumber(normFp)
+          val isChecked = selectedFps.contains(normFp)
+          val canCheckMore = isChecked || selectedFps.size < maxInvitees
+
+          Surface(
+            color = OpenBitColors.Elevated,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 2.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Checkbox(
+                checked = isChecked,
+                enabled = groupSupported && canCheckMore,
+                onCheckedChange = { checked ->
+                  selectedFps = if (checked) {
+                    if (selectedFps.size < maxInvitees) selectedFps + normFp else selectedFps
+                  } else {
+                    selectedFps - normFp
+                  }
+                },
+                colors = CheckboxDefaults.colors(checkedColor = OpenBitColors.Cyan, checkmarkColor = OpenBitColors.Bg),
+              )
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "@${peer.alias} #${normFp.take(4)}",
+                  color = OpenBitColors.TextPrimary,
+                  fontWeight = FontWeight.SemiBold,
+                  fontSize = 13.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = "${if (isVerified) "✓ Verified" else "⚠ Unverified"} · $safety",
+                  color = if (isVerified) OpenBitColors.Green else OpenBitColors.Amber,
+                  fontFamily = FontFamily.Monospace,
+                  fontSize = 10.5.sp,
+                )
+              }
+              OutlinedButton(
+                onClick = { onCallDirect(peer) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+              ) {
+                Icon(Icons.Filled.Person, contentDescription = null, tint = if (isLan) OpenBitColors.Amber else OpenBitColors.Green, modifier = Modifier.size(14.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text("1:1", color = if (isLan) OpenBitColors.Amber else OpenBitColors.Green, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+        }
+      }
+    },
+    confirmButton = {},
+    dismissButton = {
+      TextButton(onClick = onDismiss) {
+        Text("Cancel", color = OpenBitColors.TextMuted)
+      }
+    },
+  )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CallParticipantChips(participants: List<CallParticipantUi>) {
+  if (participants.isEmpty()) return
+  FlowRow(
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
+    verticalArrangement = Arrangement.spacedBy(4.dp),
+  ) {
+    for (p in participants) {
+      val (bg, fg, statusTag) = when (p.state) {
+        CallParticipantState.CONNECTED -> if (p.transmitting) {
+          Triple(OpenBitColors.Green.copy(alpha = 0.22f), OpenBitColors.Green, "talking")
+        } else {
+          Triple(OpenBitColors.Surface, OpenBitColors.TextPrimary, if (p.isHost) "host" else "live")
+        }
+        CallParticipantState.CONNECTING -> Triple(OpenBitColors.Cyan.copy(alpha = 0.16f), OpenBitColors.Cyan, "connecting")
+        CallParticipantState.RINGING -> Triple(OpenBitColors.Amber.copy(alpha = 0.16f), OpenBitColors.Amber, "ringing")
+        CallParticipantState.DECLINED -> Triple(OpenBitColors.Alert.copy(alpha = 0.16f), OpenBitColors.Alert, "declined")
+        CallParticipantState.LEFT -> Triple(OpenBitColors.Surface.copy(alpha = 0.5f), OpenBitColors.TextMuted, "left")
+      }
+      Surface(color = bg, shape = RoundedCornerShape(6.dp)) {
+        Text(
+          text = "@${p.alias} · $statusTag",
+          color = fg,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 10.sp,
+          maxLines = 1,
+          softWrap = false,
+          modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun CallSessionBanner(
   callState: CallUiState,
   onAccept: () -> Unit,
@@ -2255,10 +2546,15 @@ private fun CallSessionBanner(
         CallUiState.Idle -> Unit
         is CallUiState.IncomingRinging -> {
           val isLan = callState.mode == CallTransportMode.LAN_DIRECT
+          val isGroup = callState.callKind == CallKind.GROUP
           Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Incoming Encrypted Call · @${callState.offer.senderAlias}",
+                text = if (isGroup) {
+                  "Incoming Group Call (${callState.invitedCount}) · @${callState.offer.senderAlias}"
+                } else {
+                  "Incoming Encrypted Call · @${callState.offer.senderAlias}"
+                },
                 color = OpenBitColors.Green,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.5.sp,
@@ -2305,10 +2601,15 @@ private fun CallSessionBanner(
           }
         }
         is CallUiState.OutgoingRinging -> {
+          val isGroup = callState.callKind == CallKind.GROUP
           Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Ringing @${callState.peerAlias} (${callState.mode.label})…",
+                text = if (isGroup) {
+                  "Ringing ${callState.peerAlias} (${callState.mode.label})…"
+                } else {
+                  "Ringing @${callState.peerAlias} (${callState.mode.label})…"
+                },
                 color = OpenBitColors.Cyan,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp,
@@ -2320,11 +2621,21 @@ private fun CallSessionBanner(
                   fontFamily = FontFamily.Monospace,
                   fontSize = 11.sp,
                 )
+              } else if (isGroup) {
+                Text(
+                  text = "Host bridge · waiting for anyone to join (45s)",
+                  color = OpenBitColors.TextMuted,
+                  fontFamily = FontFamily.Monospace,
+                  fontSize = 10.5.sp,
+                )
               }
             }
             OutlinedButton(onClick = onHangup, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
-              Text("Cancel", color = OpenBitColors.Alert, fontSize = 12.sp)
+              Text(if (isGroup) "Cancel All" else "Cancel", color = OpenBitColors.Alert, fontSize = 12.sp)
             }
+          }
+          if (isGroup) {
+            CallParticipantChips(callState.participants)
           }
         }
         is CallUiState.Connecting -> {
@@ -2332,7 +2643,11 @@ private fun CallSessionBanner(
             CircularProgressIndicator(color = OpenBitColors.Green, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-              text = "Connecting ${callState.mode.label} with @${callState.peerAlias}…",
+              text = if (callState.callKind == CallKind.GROUP) {
+                "Connecting to Group Call via @${callState.peerAlias}…"
+              } else {
+                "Connecting ${callState.mode.label} with @${callState.peerAlias}…"
+              },
               color = OpenBitColors.TextPrimary,
               fontSize = 12.5.sp,
               modifier = Modifier.weight(1f),
@@ -2344,31 +2659,50 @@ private fun CallSessionBanner(
         }
         is CallUiState.Active -> {
           val elapsed = maxOf(0L, nowMs - callState.connectedAtMs)
+          val isGroup = callState.callKind == CallKind.GROUP
+          val liveCount = callState.participants.count { it.state == CallParticipantState.CONNECTED }
+          val activeTotal = callState.participants.count {
+            it.state == CallParticipantState.CONNECTED || it.state == CallParticipantState.CONNECTING || it.state == CallParticipantState.RINGING
+          }
           Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "🔒 @${callState.peerAlias} · ${formatDurationMs(elapsed)} · ${callState.mode.label}",
+                text = if (isGroup) {
+                  "🔒 Group Call${if (liveCount > 0) " ($liveCount/$activeTotal)" else ""} · ${formatDurationMs(elapsed)} · ${callState.mode.label}"
+                } else {
+                  "🔒 @${callState.peerAlias} · ${formatDurationMs(elapsed)} · ${callState.mode.label}"
+                },
                 color = OpenBitColors.Green,
                 fontWeight = FontWeight.Bold,
                 fontSize = 13.sp,
               )
               Text(
-                text = "Safety ${callState.safetyNumber}${if (callState.peerTransmitting) " · 🔊 Peer talking" else ""}",
+                text = if (isGroup) {
+                  "${if (callState.isHost) "Host bridge" else "Joined via @${callState.peerAlias}"}${if (callState.peerTransmitting) " · 🔊 Talking" else ""}"
+                } else {
+                  "Safety ${callState.safetyNumber}${if (callState.peerTransmitting) " · 🔊 Peer talking" else ""}"
+                },
                 color = OpenBitColors.TextMuted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.5.sp,
               )
             }
-            Box(
-              modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(OpenBitColors.Alert)
-                .clickable(onClick = onHangup),
-              contentAlignment = Alignment.Center,
+            OutlinedButton(
+              onClick = onHangup,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             ) {
-              Icon(Icons.Filled.CallEnd, contentDescription = "Hang Up", tint = Color.White, modifier = Modifier.size(18.dp))
+              Icon(Icons.Filled.CallEnd, contentDescription = if (callState.isHost && isGroup) "End for All" else "Hang Up", tint = OpenBitColors.Alert, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text(
+                text = if (isGroup && !callState.isHost) "Leave" else if (isGroup) "End All" else "End",
+                color = OpenBitColors.Alert,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+              )
             }
+          }
+          if (isGroup && callState.participants.isNotEmpty()) {
+            CallParticipantChips(callState.participants)
           }
 
           FlowRow(

@@ -207,6 +207,9 @@ data class CallSignalEvent(
   val port: Int = 0,
   val createdAtMs: Long = 0L,
   val safetyNumber: String = "",
+  val callKind: String = "direct",
+  val targetPubFps: List<String> = emptyList(),
+  val encEndpoints: Map<String, EciesWrap> = emptyMap(),
 )
 
 data class FoldedChainState(
@@ -488,6 +491,35 @@ object ChainEngine {
   )
   private val MEDIA_ID_RE = Regex("^[0-9a-f]{32}$", RegexOption.IGNORE_CASE)
   private val HEX64_RE = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
+
+  const val MAX_PENDING_MEDIA_PER_SENDER = 12
+  const val MAX_PENDING_MEDIA_PER_ROOM = 64
+  const val MAX_RECENT_CALL_SIGNALS = 64
+  const val MAX_MEDIA_WAVEFORM_BARS = 64
+  const val MAX_MEDIA_CHUNK_CT_B64_LEN = 24_000
+  const val MAX_MEDIA_CHUNK_IV_B64_LEN = 64
+  const val MIN_MEDIA_CHUNK_BYTES = 1_024
+  const val MAX_GROUP_TARGET_FPS = 5
+
+  val ALLOWED_IMAGE_MIMES = setOf("image/webp", "image/jpeg")
+  val ALLOWED_VOICE_MIMES = setOf("audio/mp4", "audio/ogg")
+  val VALID_CALL_ACTIONS = setOf("offer", "accept", "reject", "hangup", "leave", "taken", "ptt")
+
+  fun isValidMediaMime(mime: String, kind: String): Boolean {
+    val norm = mime.trim().lowercase(Locale.US)
+    return when (kind) {
+      "image" -> norm in ALLOWED_IMAGE_MIMES
+      "voice" -> norm in ALLOWED_VOICE_MIMES
+      else -> false
+    }
+  }
+
+  fun isValidTotalChunksForBytes(totalBytes: Int, totalChunks: Int): Boolean {
+    if (totalBytes <= 0 || totalChunks !in 1..CryptoEngine.MAX_MEDIA_CHUNKS) return false
+    val minChunks = (totalBytes + CryptoEngine.MAX_MEDIA_CHUNK_BYTES - 1) / CryptoEngine.MAX_MEDIA_CHUNK_BYTES
+    val maxChunks = (totalBytes + MIN_MEDIA_CHUNK_BYTES - 1) / MIN_MEDIA_CHUNK_BYTES
+    return totalChunks in minChunks..maxChunks
+  }
 
   fun decodeRawBlocksWithRatchet(
     rows: List<RawBlock>,
@@ -814,8 +846,42 @@ object ChainEngine {
     val visibleBlocks = ArrayList<DecodedBlock>()
     val mediaManifests = LinkedHashMap<String, MediaManifestInfo>()
     val mediaChunksBySender = LinkedHashMap<String, MutableMap<Int, MediaChunkRef>>()
-    val callSignals = ArrayList<CallSignalEvent>()
+    val pendingMediaOrder = LinkedHashSet<String>()
+    val pendingMediaBySender = LinkedHashMap<String, LinkedHashSet<String>>()
+    val callSignals = ArrayDeque<CallSignalEvent>(MAX_RECENT_CALL_SIGNALS)
+    val pollOptionCounts = LinkedHashMap<Long, Int>()
     var hiddenInvalidCount = 0
+
+    fun isBucketComplete(bucketKey: String): Boolean {
+      val mediaId = bucketKey.substringBefore(':')
+      val senderFp = bucketKey.substringAfter(':')
+      val m = mediaManifests[mediaId] ?: return false
+      if (m.burned || !m.senderPubFp.equals(senderFp, ignoreCase = true)) return false
+      val chunks = mediaChunksBySender[bucketKey] ?: return false
+      return (0 until m.totalChunks).all { idx ->
+        val ref = chunks[idx]
+        ref != null &&
+          ref.senderPubFp.equals(m.senderPubFp, ignoreCase = true) &&
+          ref.totalChunks == m.totalChunks
+      }
+    }
+
+    fun removePendingKey(bucketKey: String) {
+      pendingMediaOrder.remove(bucketKey)
+      val senderFp = bucketKey.substringAfter(':')
+      pendingMediaBySender[senderFp]?.let { set ->
+        set.remove(bucketKey)
+        if (set.isEmpty()) pendingMediaBySender.remove(senderFp)
+      }
+    }
+
+    fun evictOldestIncompleteFrom(senderFp: String?): Boolean {
+      val candidateSet = if (senderFp != null) pendingMediaBySender[senderFp] else pendingMediaOrder
+      val victim = candidateSet?.firstOrNull() ?: return false
+      removePendingKey(victim)
+      mediaChunksBySender.remove(victim)
+      return true
+    }
 
     for (b in blocks) {
       if (!b.shredded && !b.sealed && (!b.sigValid || b.replayAttack)) {
@@ -871,6 +937,13 @@ object ChainEngine {
         continue
       }
 
+      if (!b.sealed && b.kind == "poll" && b.height > 0 && b.height !in burnedHeights && !hasConflict) {
+        val opts = b.meta?.get("options") as? JsonArray
+        if (opts != null && opts.isNotEmpty()) {
+          pollOptionCounts[b.height] = opts.size
+        }
+      }
+
       if (!b.sealed && b.kind in HIDDEN_CONTROL_KINDS) {
         when (b.kind) {
           "media_chunk" -> {
@@ -882,17 +955,34 @@ object ChainEngine {
               val ivB64 = b.meta["iv"]?.jsonPrimitive?.contentOrNull.orEmpty()
               val ctB64 = b.meta["ct"]?.jsonPrimitive?.contentOrNull.orEmpty()
               val cipherSha = b.meta["sha256"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
+              val existingManifest = mediaManifests[mediaId]
+              val isBurnedForSender = existingManifest != null &&
+                existingManifest.burned &&
+                existingManifest.senderPubFp.equals(senderFp, ignoreCase = true)
               if (
+                !isBurnedForSender &&
                 HEX64_RE.matches(senderFp) &&
                 MEDIA_ID_RE.matches(mediaId) &&
                 total in 1..CryptoEngine.MAX_MEDIA_CHUNKS &&
                 idx in 0 until total &&
-                ivB64.isNotEmpty() &&
-                ctB64.isNotEmpty() &&
+                ivB64.length in 1..MAX_MEDIA_CHUNK_IV_B64_LEN &&
+                ctB64.length in 1..MAX_MEDIA_CHUNK_CT_B64_LEN &&
                 HEX64_RE.matches(cipherSha)
               ) {
                 val bucketKey = "$mediaId:$senderFp"
-                mediaChunksBySender.getOrPut(bucketKey) { LinkedHashMap() }[idx] = MediaChunkRef(
+                if (!mediaChunksBySender.containsKey(bucketKey)) {
+                  val senderSet = pendingMediaBySender.getOrPut(senderFp) { LinkedHashSet() }
+                  while (senderSet.size >= MAX_PENDING_MEDIA_PER_SENDER) {
+                    if (!evictOldestIncompleteFrom(senderFp)) break
+                  }
+                  while (pendingMediaOrder.size >= MAX_PENDING_MEDIA_PER_ROOM) {
+                    if (!evictOldestIncompleteFrom(null)) break
+                  }
+                  mediaChunksBySender[bucketKey] = LinkedHashMap()
+                  pendingMediaOrder.add(bucketKey)
+                  pendingMediaBySender.getOrPut(senderFp) { LinkedHashSet() }.add(bucketKey)
+                }
+                mediaChunksBySender[bucketKey]!![idx] = MediaChunkRef(
                   mediaId = mediaId,
                   chunkIndex = idx,
                   totalChunks = total,
@@ -901,6 +991,9 @@ object ChainEngine {
                   cipherSha256 = cipherSha,
                   senderPubFp = senderFp,
                 )
+                if (isBucketComplete(bucketKey)) {
+                  removePendingKey(bucketKey)
+                }
               }
             }
           }
@@ -910,17 +1003,47 @@ object ChainEngine {
               val callId = b.meta["callId"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
               val action = b.meta["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
               val callMode = b.meta["mode"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US) ?: "tor_onion"
+              val callKind = if (b.meta["callKind"]?.jsonPrimitive?.contentOrNull?.equals("group", ignoreCase = true) == true) "group" else "direct"
               val epk = b.meta["epk"]?.jsonPrimitive?.contentOrNull.orEmpty()
               val targetFp = b.meta["targetPubFp"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)
+              val rawTargetFps = (b.meta["targetPubFps"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase(Locale.US) }
+                ?.filter { HEX64_RE.matches(it) }
+                ?.distinct()
+                .orEmpty()
+              // Reject oversized group target lists instead of silently truncating to the first 5.
+              if (rawTargetFps.size > MAX_GROUP_TARGET_FPS) {
+                continue
+              }
+              val targetFps = rawTargetFps
+              val encEndpointsObj = b.meta["encEndpoints"] as? JsonObject
+              val encEndpoints = LinkedHashMap<String, EciesWrap>()
+              if (encEndpointsObj != null) {
+                for ((k, v) in encEndpointsObj.entries) {
+                  if (encEndpoints.size >= MAX_GROUP_TARGET_FPS) break
+                  val normK = k.trim().lowercase(Locale.US)
+                  if (!HEX64_RE.matches(normK)) continue
+                  val wObj = v as? JsonObject ?: continue
+                  val wEpk = wObj["epk"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                  val wIv = wObj["iv"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                  val wCt = wObj["ct"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                  if (wEpk.length in 1..128 && wIv.length in 1..64 && wCt.length in 1..1024) {
+                    encEndpoints[normK] = EciesWrap(epk = wEpk, iv = wIv, ct = wCt)
+                  }
+                }
+              }
               val onionHost = b.meta["onionHost"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)
               val lanHost = b.meta["lanHost"]?.jsonPrimitive?.contentOrNull?.trim()
               val port = b.meta["port"]?.jsonPrimitive?.intOrNull ?: 0
               if (
                 HEX64_RE.matches(senderFp) &&
                 MEDIA_ID_RE.matches(callId) &&
-                action in setOf("offer", "accept", "reject", "hangup", "ptt")
+                action in VALID_CALL_ACTIONS
               ) {
-                callSignals.add(
+                while (callSignals.size >= MAX_RECENT_CALL_SIGNALS) {
+                  callSignals.removeFirst()
+                }
+                callSignals.addLast(
                   CallSignalEvent(
                     signalId = b.blockId ?: b.id,
                     callId = callId,
@@ -935,6 +1058,9 @@ object ChainEngine {
                     port = port,
                     createdAtMs = parseIsoMillis(b.createdAt) ?: 0L,
                     safetyNumber = computePeerSafetyNumber(senderFp),
+                    callKind = callKind,
+                    targetPubFps = targetFps,
+                    encEndpoints = encEndpoints,
                   ),
                 )
               }
@@ -949,7 +1075,7 @@ object ChainEngine {
               if (list.isEmpty()) map.remove(emoji)
             }
           }
-          "vote" -> if (target != null) {
+          "vote" -> if (target != null && b.sigValid && !b.replayAttack && !hasConflict) {
             val opt = b.meta.get("option")?.jsonPrimitive?.intOrNull ?: -1
             if (opt >= 0) {
               pollVotes.getOrPut(target) { LinkedHashMap() }[actor] = opt
@@ -1021,6 +1147,9 @@ object ChainEngine {
         val ownerMatches = existingManifest == null || existingManifest.senderPubFp.equals(senderFp, ignoreCase = true)
         if (MEDIA_ID_RE.matches(mediaId) && HEX64_RE.matches(senderFp) && ownerMatches) {
           if (burned) {
+            val bucketKey = "$mediaId:$senderFp"
+            removePendingKey(bucketKey)
+            mediaChunksBySender.remove(bucketKey)
             mediaManifests[mediaId] = MediaManifestInfo(
               mediaId = mediaId,
               mediaType = b.kind,
@@ -1034,7 +1163,7 @@ object ChainEngine {
               burned = true,
             )
           } else if (b.sigValid && !hasConflict && b.meta != null) {
-            val mime = b.meta["mime"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val mime = b.meta["mime"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
             val fileKeyB64 = b.meta["fileKey"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val totalBytes = b.meta["totalBytes"]?.jsonPrimitive?.intOrNull ?: 0
             val totalChunks = b.meta["totalChunks"]?.jsonPrimitive?.intOrNull ?: 0
@@ -1047,14 +1176,17 @@ object ChainEngine {
             }
             if (
               keyLenOk &&
+              isValidMediaMime(mime, b.kind) &&
               totalBytes in 1..maxBytes &&
-              totalChunks in 1..CryptoEngine.MAX_MEDIA_CHUNKS &&
+              isValidTotalChunksForBytes(totalBytes, totalChunks) &&
               HEX64_RE.matches(plainSha)
             ) {
-              val wf = (b.meta["waveform"] as? JsonArray)
-                ?.mapNotNull { (it as? JsonPrimitive)?.intOrNull?.coerceIn(0, 100) }
-                ?.take(64)
-                .orEmpty()
+              val rawWf = b.meta["waveform"] as? JsonArray
+              val wf = if (rawWf != null && rawWf.size <= MAX_MEDIA_WAVEFORM_BARS) {
+                rawWf.mapNotNull { (it as? JsonPrimitive)?.intOrNull?.coerceIn(0, 100) }
+              } else {
+                emptyList()
+              }
               mediaManifests[mediaId] = MediaManifestInfo(
                 mediaId = mediaId,
                 mediaType = b.kind,
@@ -1073,6 +1205,10 @@ object ChainEngine {
                 blockHeight = b.height,
                 burned = false,
               )
+              val bucketKey = "$mediaId:$senderFp"
+              if (isBucketComplete(bucketKey)) {
+                removePendingKey(bucketKey)
+              }
             }
           }
         }
@@ -1092,6 +1228,20 @@ object ChainEngine {
       }
     }
 
+    val validatedPollVotes = LinkedHashMap<Long, MutableMap<String, Int>>()
+    for ((pollHeight, votesMap) in pollVotes) {
+      val optionCount = pollOptionCounts[pollHeight] ?: continue
+      val kept = LinkedHashMap<String, Int>()
+      for ((actor, optIdx) in votesMap) {
+        if (optIdx in 0 until optionCount) {
+          kept[actor] = optIdx
+        }
+      }
+      if (kept.isNotEmpty()) {
+        validatedPollVotes[pollHeight] = kept
+      }
+    }
+
     val mediaItems = LinkedHashMap<String, MediaAssemblyEntry>()
     for ((mediaId, manifest) in mediaManifests) {
       if (manifest.burned) {
@@ -1108,7 +1258,7 @@ object ChainEngine {
       wallets = wallets,
       verifiedPeers = verifiedPeers.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet(),
       reactions = reactions,
-      pollVotes = pollVotes,
+      pollVotes = validatedPollVotes,
       rsvps = rsvps,
       settlements = settlements,
       acks = acks,
@@ -1120,7 +1270,7 @@ object ChainEngine {
       hiddenInvalidCount = hiddenInvalidCount,
       encPubs = encPubs,
       mediaItems = mediaItems,
-      callSignals = callSignals,
+      callSignals = callSignals.toList(),
     )
   }
 

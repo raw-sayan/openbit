@@ -47,6 +47,7 @@ import io.openbit.net.TorState
 import io.openbit.net.TransportBackend
 import io.openbit.net.TransportClient
 import io.openbit.state.ChainEngine
+import io.openbit.state.ClientRateLimiter
 import io.openbit.state.DagLedger
 import io.openbit.state.DagNode
 import io.openbit.state.DecodedBlock
@@ -54,6 +55,7 @@ import io.openbit.state.FoldedChainState
 import io.openbit.state.GraceKey
 import io.openbit.state.PayloadV2
 import io.openbit.state.PayloadV4
+import io.openbit.state.RateLimitResult
 import io.openbit.state.SettlementEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -299,6 +301,8 @@ class MainViewModel internal constructor(
   private var forgedSigCount = 0
   private var sentSinceRekey = 0
   private var rekeyInFlight = false
+  private var userSetExplicitTtl = false
+  private val rateLimiter = ClientRateLimiter()
   private val dagLedger = DagLedger()
   private val requestedDagParents = LinkedHashMap<String, Long>()
   private val respondedDagRequests = HashSet<String>()
@@ -493,7 +497,17 @@ class MainViewModel internal constructor(
 
   fun setDefaultTtlSeconds(ttlSeconds: Int?) {
     val clean = ttlSeconds?.coerceIn(5, 86400)
+    userSetExplicitTtl = true
     _uiState.update { it.copy(defaultTtlSeconds = clean) }
+  }
+
+  private fun resolveMediaTtlSeconds(explicitTtl: Int? = null): Int {
+    if (explicitTtl != null) return explicitTtl.coerceIn(5, 86400)
+    val configured = _uiState.value.defaultTtlSeconds
+    if (userSetExplicitTtl && configured != null && configured < ClientRateLimiter.DEFAULT_MEDIA_TTL_SECONDS) {
+      return configured.coerceIn(5, 86400)
+    }
+    return ClientRateLimiter.DEFAULT_MEDIA_TTL_SECONDS
   }
 
   fun setAutoRekeyEvery(every: Int) {
@@ -977,6 +991,8 @@ class MainViewModel internal constructor(
     voiceAudioManager.wipeAll()
     mediaTempCache.wipeAll()
     callSessionManager.wipeAll()
+    rateLimiter.reset()
+    userSetExplicitTtl = false
     clearPendingCameraFile()
     try {
       WalletVault.clear(getApplication())
@@ -2303,6 +2319,10 @@ class MainViewModel internal constructor(
       is ParsedCommand.Error -> _uiState.update { it.copy(notice = NoticeBanner(parsed.message, true)) }
       is ParsedCommand.OpenPaySheet -> openPaySheet(parsed.tab)
       is ParsedCommand.Commit -> {
+        if (rateLimiter.tryAcquireMessageSend() is RateLimitResult.Throttled) {
+          _uiState.update { it.copy(notice = NoticeBanner("Sending too fast — wait a moment", true)) }
+          return
+        }
         if (parsed.kind == "pay") {
           val toPubFp = parsed.meta?.get("toPubFp")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US)
           if (
@@ -2471,12 +2491,14 @@ class MainViewModel internal constructor(
           val txt = if (cur != null) "Default burn TTL: ${cur}s (/ttl <5s..24h|off>)" else "Default burn TTL: off"
           _uiState.update { it.copy(notice = NoticeBanner(txt)) }
         } else if (arg == "off" || arg == "0" || arg == "none") {
-          _uiState.update { it.copy(defaultTtlSeconds = null, notice = NoticeBanner("Default message auto-burn disabled")) }
+          userSetExplicitTtl = true
+          _uiState.update { it.copy(defaultTtlSeconds = null, notice = NoticeBanner("Default message auto-burn disabled (media defaults to 1h)")) }
         } else {
           val parsedTtl = BtcEngine.parseTtlSeconds(arg) ?: arg.toIntOrNull()?.coerceIn(5, 86400)
           if (parsedTtl == null || parsedTtl < 5) {
             _uiState.update { it.copy(notice = NoticeBanner("usage: /ttl <5s..24h|off>", true)) }
           } else {
+            userSetExplicitTtl = true
             _uiState.update { it.copy(defaultTtlSeconds = parsedTtl, notice = NoticeBanner("Default burn TTL → ${parsedTtl}s")) }
           }
         }
@@ -2614,6 +2636,7 @@ class MainViewModel internal constructor(
     setNoticeOnError: Boolean = true,
     maxTransientRetries: Int = 0,
     allowCompactFallback: Boolean = false,
+    fixedExpiresAtMs: Long? = null,
   ): String? {
     val active = session ?: return "Session closed"
     val defaultTtl = _uiState.value.defaultTtlSeconds
@@ -2621,10 +2644,19 @@ class MainViewModel internal constructor(
 
     return try {
       val bleEnabled = _uiState.value.transportSettings.bleMeshEnabled
-      val (sealed, createdExpiresAtMs) = withContext(Dispatchers.Default) {
+      val (sealed, createdExpiresAtMs, relayTtlSeconds) = withContext(Dispatchers.Default) {
         val clientSeq = CryptoEngine.randomHex(12)
         val ts = System.currentTimeMillis()
-        val expiresAtMs = if (effectiveTtl != null && effectiveTtl > 0) ts + effectiveTtl.toLong() * 1000L else null
+        if (fixedExpiresAtMs != null && ts >= fixedExpiresAtMs) {
+          throw IllegalStateException("Media burn timer elapsed before upload completed")
+        }
+        val expiresAtMs = fixedExpiresAtMs
+          ?: if (effectiveTtl != null && effectiveTtl > 0) ts + effectiveTtl.toLong() * 1000L else null
+        val remainingTtlSec = if (fixedExpiresAtMs != null) {
+          (((fixedExpiresAtMs - ts) + 999L) / 1000L).toInt().coerceIn(1, 86400)
+        } else {
+          effectiveTtl
+        }
         val parentHashes = dagLedger.getParentHashes(4)
         val canonical = CryptoEngine.canonicalEnvelopeV4(
           version = 4,
@@ -2634,7 +2666,7 @@ class MainViewModel internal constructor(
           clientSeq = clientSeq,
           t = text,
           meta = meta,
-          ttl = effectiveTtl,
+          ttl = remainingTtlSec,
           expiresAtMs = expiresAtMs,
           epoch = active.bundle.epoch,
           parentHashes = parentHashes,
@@ -2658,7 +2690,7 @@ class MainViewModel internal constructor(
           clientPow = pow.hash,
           ts = ts,
           parentHashes = parentHashes,
-          ttl = effectiveTtl,
+          ttl = remainingTtlSec,
           expiresAtMs = expiresAtMs,
           epoch = active.bundle.epoch,
           meta = meta,
@@ -2667,11 +2699,15 @@ class MainViewModel internal constructor(
         val blockId = CryptoEngine.computeBlockIdV4(envObj)
         val fullObj = JsonObject(envObj + ("blockId" to JsonPrimitive(blockId)))
         val envJson = json.encodeToString(JsonObject.serializer(), fullObj)
-        CryptoEngine.sealRaw(
-          keyBytes = active.bundle.aesKeyBytes,
-          jsonString = envJson,
-          aad = CryptoEngine.epochAad(active.bundle),
-        ) to expiresAtMs
+        Triple(
+          CryptoEngine.sealRaw(
+            keyBytes = active.bundle.aesKeyBytes,
+            jsonString = envJson,
+            aad = CryptoEngine.epochAad(active.bundle),
+          ),
+          expiresAtMs,
+          remainingTtlSec,
+        )
       }
 
       if (bleEnabled) {
@@ -2729,7 +2765,7 @@ class MainViewModel internal constructor(
           blindedAlias = CryptoEngine.ephemeralBlockAlias(),
           ciphertext = sealed.ciphertext,
           iv = sealed.iv,
-          ttlSeconds = effectiveTtl,
+          ttlSeconds = relayTtlSeconds,
         )
       }
       if (pullAfter) {
@@ -2751,6 +2787,7 @@ class MainViewModel internal constructor(
       callSessionManager.onSignalsObserved(
         signals = folded.callSignals,
         myPubFp = active.identity.pubFp,
+        myEncPrivBytes = active.identity.encPrivBytes,
         roomFp = active.bundle.fingerprint,
         verifiedPeers = verifiedPeers,
         torMode = settings.torMode,
@@ -2857,15 +2894,31 @@ class MainViewModel internal constructor(
       }
       return
     }
+    val acquiredAt = System.currentTimeMillis()
+    val mediaLimit = rateLimiter.tryAcquireMediaUpload(acquiredAt)
+    if (mediaLimit is RateLimitResult.Throttled) {
+      try {
+        file.delete()
+      } catch (_: Exception) {
+      }
+      _uiState.update {
+        it.copy(notice = NoticeBanner("Upload limit reached (3/min) — wait ${mediaLimit.retryAfterSeconds}s", true))
+      }
+      return
+    }
     _uiState.update { it.copy(sending = true) }
     viewModelScope.launch {
+      var uploadedAttempted = false
       try {
         val compact = _uiState.value.transportSettings.bleMeshEnabled
+        val maxImgBytes = if (compact) ClientRateLimiter.MAX_BLE_IMAGE_BYTES else CryptoEngine.MAX_MEDIA_IMAGE_BYTES
         val processed = withContext(Dispatchers.IO) {
-          MediaProcessor.processImageFileAndWipe(getApplication(), file, compactMode = compact)
+          MediaProcessor.processImageFileAndWipe(getApplication(), file, compactMode = compact, maxBytes = maxImgBytes)
         }
-        sendProcessedImage(processed)
+        uploadedAttempted = true
+        sendProcessedImage(processed, maxBytes = maxImgBytes)
       } catch (e: Exception) {
+        if (!uploadedAttempted) rateLimiter.refundMediaUpload(acquiredAt)
         _uiState.update {
           it.copy(notice = NoticeBanner("Camera photo failed: ${e.message ?: "error"}", true))
         }
@@ -2877,15 +2930,27 @@ class MainViewModel internal constructor(
 
   fun sendImageFromUri(uri: Uri) {
     if (session == null || _uiState.value.sending) return
+    val acquiredAt = System.currentTimeMillis()
+    val mediaLimit = rateLimiter.tryAcquireMediaUpload(acquiredAt)
+    if (mediaLimit is RateLimitResult.Throttled) {
+      _uiState.update {
+        it.copy(notice = NoticeBanner("Upload limit reached (3/min) — wait ${mediaLimit.retryAfterSeconds}s", true))
+      }
+      return
+    }
     _uiState.update { it.copy(sending = true) }
     viewModelScope.launch {
+      var uploadedAttempted = false
       try {
         val compact = _uiState.value.transportSettings.bleMeshEnabled
+        val maxImgBytes = if (compact) ClientRateLimiter.MAX_BLE_IMAGE_BYTES else CryptoEngine.MAX_MEDIA_IMAGE_BYTES
         val processed = withContext(Dispatchers.IO) {
-          MediaProcessor.processImageUri(getApplication(), uri, compactMode = compact)
+          MediaProcessor.processImageUri(getApplication(), uri, compactMode = compact, maxBytes = maxImgBytes)
         }
-        sendProcessedImage(processed)
+        uploadedAttempted = true
+        sendProcessedImage(processed, maxBytes = maxImgBytes)
       } catch (e: Exception) {
+        if (!uploadedAttempted) rateLimiter.refundMediaUpload(acquiredAt)
         _uiState.update {
           it.copy(notice = NoticeBanner("Photo failed: ${e.message ?: "error"}", true))
         }
@@ -2905,6 +2970,8 @@ class MainViewModel internal constructor(
   ) {
     val active = session ?: return
     val useNostrPacing = active.transport.isNostrMesh && !_uiState.value.transportSettings.bleMeshEnabled
+    val mediaTtlSec = resolveMediaTtlSeconds()
+    val synchronizedExpiresAtMs = System.currentTimeMillis() + mediaTtlSec.toLong() * 1000L
     var chunkSize = CryptoEngine.MEDIA_CHUNK_BYTES
     var initialFailure: Pair<Int, String>? = null
     while (true) {
@@ -2942,10 +3009,12 @@ class MainViewModel internal constructor(
               put("ct", JsonPrimitive(box.ct))
               put("sha256", JsonPrimitive(box.cipherSha256))
             },
+            ttl = mediaTtlSec,
             pullAfter = false,
             setNoticeOnError = false,
             maxTransientRetries = 1,
             allowCompactFallback = i == 0 && canFallbackCompact,
+            fixedExpiresAtMs = synchronizedExpiresAtMs,
           )
           if (err != null) {
             if (i == 0 && canFallbackCompact && session === active && MediaUploadPolicy.shouldFallbackToCompact(err)) {
@@ -2986,10 +3055,12 @@ class MainViewModel internal constructor(
               kind = manifestKind,
               text = manifestText(prepared.totalBytes),
               meta = buildManifestMeta(prepared, total),
+              ttl = mediaTtlSec,
               pullAfter = true,
               setNoticeOnError = false,
               maxTransientRetries = 1,
               allowCompactFallback = false,
+              fixedExpiresAtMs = synchronizedExpiresAtMs,
             )
             if (manifestErr == null) {
               sentSinceRekey += 1
@@ -3017,11 +3088,14 @@ class MainViewModel internal constructor(
     }
   }
 
-  private suspend fun sendProcessedImage(processed: io.openbit.media.ProcessedImageResult) {
+  private suspend fun sendProcessedImage(
+    processed: io.openbit.media.ProcessedImageResult,
+    maxBytes: Int = CryptoEngine.MAX_MEDIA_IMAGE_BYTES,
+  ) {
     try {
       uploadChunkedMedia(
         rawBytes = processed.bytes,
-        maxBytes = CryptoEngine.MAX_MEDIA_IMAGE_BYTES,
+        maxBytes = maxBytes,
         label = "Photo",
         manifestKind = "image",
         manifestText = { totalBytes ->
@@ -3084,12 +3158,35 @@ class MainViewModel internal constructor(
       java.util.Arrays.fill(note.bytes, 0)
       return
     }
+    val bleEnabled = _uiState.value.transportSettings.bleMeshEnabled
+    val maxVoiceBytes = if (bleEnabled) ClientRateLimiter.MAX_BLE_VOICE_BYTES else CryptoEngine.MAX_MEDIA_VOICE_BYTES
+    if (note.bytes.size > maxVoiceBytes) {
+      java.util.Arrays.fill(note.bytes, 0)
+      _uiState.update {
+        it.copy(
+          notice = NoticeBanner(
+            if (bleEnabled) "Voice note exceeds 64 KB Bluetooth Mesh limit (max 15s)" else "Voice note exceeds 180 KB limit",
+            true,
+          ),
+        )
+      }
+      return
+    }
+    val acquiredAt = System.currentTimeMillis()
+    val mediaLimit = rateLimiter.tryAcquireMediaUpload(acquiredAt)
+    if (mediaLimit is RateLimitResult.Throttled) {
+      java.util.Arrays.fill(note.bytes, 0)
+      _uiState.update {
+        it.copy(notice = NoticeBanner("Upload limit reached (3/min) — wait ${mediaLimit.retryAfterSeconds}s", true))
+      }
+      return
+    }
     _uiState.update { it.copy(sending = true) }
     viewModelScope.launch {
       try {
         uploadChunkedMedia(
           rawBytes = note.bytes,
-          maxBytes = CryptoEngine.MAX_MEDIA_VOICE_BYTES,
+          maxBytes = maxVoiceBytes,
           label = "Voice",
           manifestKind = "voice",
           manifestText = { totalBytes ->
@@ -3135,27 +3232,97 @@ class MainViewModel internal constructor(
   fun startCall(mode: CallTransportMode, targetPeerFp: String? = null, targetAlias: String = "") {
     val active = session ?: return
     val selfFp = active.identity.pubFp.lowercase(Locale.US)
-    val others = _uiState.value.folded.peers.values.filter { !it.pubFp.equals(selfFp, ignoreCase = true) }
-    val resolvedFp = targetPeerFp?.takeIf { it.isNotBlank() }
-      ?: if (others.size == 1) others[0].pubFp else null
-    val resolvedAlias = targetAlias.ifBlank {
-      others.firstOrNull { it.pubFp.equals(resolvedFp, ignoreCase = true) }?.alias
-        ?: if (others.size == 1) others[0].alias else "room peer"
+    val folded = _uiState.value.folded
+    val others = folded.peers.values.filter { !it.pubFp.equals(selfFp, ignoreCase = true) }
+    val resolvedFp = targetPeerFp?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+      ?: if (others.size == 1) others[0].pubFp.lowercase(Locale.US) else null
+    if (resolvedFp == null) {
+      _uiState.update {
+        it.copy(
+          notice = NoticeBanner(
+            if (others.isEmpty()) "No other peers in this room yet" else "Pick a peer or start a group call",
+            true,
+          ),
+        )
+      }
+      return
     }
+    val acquiredAt = System.currentTimeMillis()
+    val callLimit = rateLimiter.tryAcquireCall(acquiredAt)
+    if (callLimit is RateLimitResult.Throttled) {
+      _uiState.update {
+        it.copy(notice = NoticeBanner("Please wait ${callLimit.retryAfterSeconds}s before placing another call", true))
+      }
+      return
+    }
+    val resolvedAlias = targetAlias.ifBlank {
+      others.firstOrNull { it.pubFp.equals(resolvedFp, ignoreCase = true) }?.alias ?: "peer"
+    }
+    val targetEncPub = folded.encPubs[resolvedFp]
     val settings = _uiState.value.transportSettings
     viewModelScope.launch {
-      callSessionManager.startCall(
+      val started = callSessionManager.startCall(
         mode = mode,
         targetPeerFp = resolvedFp,
         targetAlias = resolvedAlias,
+        targetEncPub = targetEncPub,
         verifiedPeers = verifiedPeers,
         myPubFp = active.identity.pubFp,
+        myAlias = active.alias,
+        roomFp = active.bundle.fingerprint,
         torMode = settings.torMode,
         proxyUrl = settings.proxyUrl,
         sendSignal = { kind, text, meta, ttl ->
           commitEnvelopeSuspend(kind = kind, text = text, meta = meta, ttl = ttl)
         },
       )
+      if (!started) {
+        rateLimiter.refundCall(acquiredAt)
+      }
+    }
+  }
+
+  fun startGroupCall(mode: CallTransportMode, targetPeerFps: List<String>) {
+    val active = session ?: return
+    val selfFp = active.identity.pubFp.lowercase(Locale.US)
+    val folded = _uiState.value.folded
+    val cleanTargets = targetPeerFps
+      .map { it.trim().lowercase(Locale.US) }
+      .filter { it.isNotEmpty() && it != selfFp }
+      .distinct()
+    if (cleanTargets.isEmpty()) {
+      _uiState.update { it.copy(notice = NoticeBanner("Select at least 1 peer for the group call", true)) }
+      return
+    }
+    val acquiredAt = System.currentTimeMillis()
+    val callLimit = rateLimiter.tryAcquireCall(acquiredAt)
+    if (callLimit is RateLimitResult.Throttled) {
+      _uiState.update {
+        it.copy(notice = NoticeBanner("Please wait ${callLimit.retryAfterSeconds}s before placing another call", true))
+      }
+      return
+    }
+    val aliasMap = folded.peers.values.associate { it.pubFp.lowercase(Locale.US) to it.alias }
+    val settings = _uiState.value.transportSettings
+    viewModelScope.launch {
+      val started = callSessionManager.startGroupCall(
+        mode = mode,
+        targetPeerFps = cleanTargets,
+        peerAliases = aliasMap,
+        peerEncPubs = folded.encPubs,
+        verifiedPeers = verifiedPeers,
+        myPubFp = active.identity.pubFp,
+        myAlias = active.alias,
+        roomFp = active.bundle.fingerprint,
+        torMode = settings.torMode,
+        proxyUrl = settings.proxyUrl,
+        sendSignal = { kind, text, meta, ttl ->
+          commitEnvelopeSuspend(kind = kind, text = text, meta = meta, ttl = ttl)
+        },
+      )
+      if (!started) {
+        rateLimiter.refundCall(acquiredAt)
+      }
     }
   }
 
@@ -3166,6 +3333,7 @@ class MainViewModel internal constructor(
       callSessionManager.acceptIncomingCall(
         roomFp = active.bundle.fingerprint,
         myPubFp = active.identity.pubFp,
+        myAlias = active.alias,
         torMode = settings.torMode,
         proxyUrl = settings.proxyUrl,
         sendSignal = { kind, text, meta, ttl ->
@@ -3252,6 +3420,15 @@ class MainViewModel internal constructor(
 
   fun triggerRekey(reason: String = "manual", forceMode: String = "auto") {
     if (session == null || rekeyInFlight) return
+    if (reason == "manual") {
+      val rekeyLimit = rateLimiter.tryAcquireManualRekey()
+      if (rekeyLimit is RateLimitResult.Throttled) {
+        _uiState.update {
+          it.copy(notice = NoticeBanner("Wait ${rekeyLimit.retryAfterSeconds}s before rotating keys again", true))
+        }
+        return
+      }
+    }
     rekeyInFlight = true
     viewModelScope.launch {
       try {
@@ -3681,6 +3858,7 @@ class MainViewModel internal constructor(
     voiceAudioManager.wipeAll()
     mediaTempCache.wipeAll()
     callSessionManager.wipeAll()
+    userSetExplicitTtl = false
     clearPendingCameraFile()
     synchronized(mediaDecryptLock) {
       decryptedMediaCache.values.forEach { java.util.Arrays.fill(it.bytes, 0) }

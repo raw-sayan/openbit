@@ -37,8 +37,19 @@ class CallAudioEngine(context: Context) {
   @Volatile var speakerOn: Boolean = false
     private set
 
-  @SuppressLint("MissingPermission")
   fun start(onEncodedAudioFrame: (ByteArray) -> Unit) {
+    startInternal(onEncodedAudioFrame = onEncodedAudioFrame, onRawPcmFrame = null)
+  }
+
+  fun startRawPcmCapture(onRawPcmFrame: (ShortArray) -> Unit) {
+    startInternal(onEncodedAudioFrame = null, onRawPcmFrame = onRawPcmFrame)
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun startInternal(
+    onEncodedAudioFrame: ((ByteArray) -> Unit)?,
+    onRawPcmFrame: ((ShortArray) -> Unit)?,
+  ) {
     if (!running.compareAndSet(false, true)) return
 
     try {
@@ -141,7 +152,15 @@ class CallAudioEngine(context: Context) {
           continue
         }
         val shouldTransmit = !muted && (!pttMode || pttPressed)
-        if (shouldTransmit) {
+        if (onRawPcmFrame != null) {
+          if (shouldTransmit && read > 0) {
+            val copy = ShortArray(FRAME_SAMPLES)
+            System.arraycopy(pcm, 0, copy, 0, minOf(read, FRAME_SAMPLES))
+            onRawPcmFrame(copy)
+          } else {
+            onRawPcmFrame(ShortArray(FRAME_SAMPLES))
+          }
+        } else if (shouldTransmit && onEncodedAudioFrame != null) {
           val encoded = ImaAdpcmCodec.encode(pcm, read)
           if (encoded.isNotEmpty()) {
             onEncodedAudioFrame(encoded)
@@ -157,6 +176,15 @@ class CallAudioEngine(context: Context) {
     val track = audioTrack ?: return
     val pcm = ImaAdpcmCodec.decode(adpcmBytes)
     if (pcm.isEmpty()) return
+    try {
+      track.write(pcm, 0, pcm.size)
+    } catch (_: Exception) {
+    }
+  }
+
+  fun playPcmFrame(pcm: ShortArray) {
+    if (!running.get() || pcm.isEmpty()) return
+    val track = audioTrack ?: return
     try {
       track.write(pcm, 0, pcm.size)
     } catch (_: Exception) {

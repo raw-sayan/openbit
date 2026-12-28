@@ -641,6 +641,11 @@ fun AboutSettingsSheet(
                 fontSize = 14.5.sp,
               )
               Text("Default Burn Timer (/ttl)", color = OpenBitColors.TextMuted, fontSize = 12.5.sp)
+              Text(
+                text = "Photos & voice notes default to 1h unless a shorter /ttl or /drop timer is set.",
+                color = OpenBitColors.TextMuted.copy(alpha = 0.8f),
+                fontSize = 11.sp,
+              )
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(null to "Off", 60 to "60s", 300 to "5m", 3600 to "1h").forEach { (sec, lbl) ->
                   SegmentPill(
