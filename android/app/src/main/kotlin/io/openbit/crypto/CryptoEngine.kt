@@ -262,9 +262,11 @@ object CryptoEngine {
     val prefix = "0".repeat(difficulty)
     val digest = MessageDigest.getInstance("SHA-256")
     val baseNonce = random.nextInt(0x3fffffff).toLong()
+    val head = "openbit:pow:v1|$op|$cleanTarget|$tsSec|"
     for (i in 0 until 5_000_000) {
       val nonce = baseNonce + i.toLong()
-      val input = "openbit:pow:v1|$op|$cleanTarget|$tsSec|$nonce".toByteArray(Charsets.UTF_8)
+      val input = "$head$nonce".toByteArray(Charsets.UTF_8)
+      digest.reset()
       val hash = toHex(digest.digest(input))
       if (hash.startsWith(prefix)) {
         return tsSec to nonce
@@ -1392,12 +1394,16 @@ object CryptoEngine {
 
   fun mineClientCommitment(seed: String, difficulty: Int = 2, maxIterations: Int = 24_000): PowResult {
     val prefix = "0".repeat(difficulty)
+    val digest = MessageDigest.getInstance("SHA-256")
+    val base = "$seed|"
     var nonce = 0
     while (nonce < maxIterations) {
-      val h = sha256Hex("$seed|$nonce")
+      digest.reset()
+      val h = toHex(digest.digest("$base$nonce".toByteArray(Charsets.UTF_8)))
       if (h.startsWith(prefix)) return PowResult(nonce, h)
       nonce++
     }
-    return PowResult(nonce, sha256Hex("$seed|$nonce"))
+    digest.reset()
+    return PowResult(nonce, toHex(digest.digest("$base$nonce".toByteArray(Charsets.UTF_8))))
   }
 }

@@ -209,19 +209,71 @@ fun TorStatusPill(
 fun generateQrImageBitmap(content: String, px: Int = 512): ImageBitmap? {
   return try {
     val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, px, px)
-    val bmp = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565)
-    for (x in 0 until matrix.width) {
-      for (y in 0 until matrix.height) {
-        bmp.setPixel(
-          x,
-          y,
-          if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE,
-        )
+    val w = matrix.width
+    val h = matrix.height
+    val pixels = IntArray(w * h)
+    var idx = 0
+    for (y in 0 until h) {
+      for (x in 0 until w) {
+        pixels[idx++] = if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
       }
     }
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+    bmp.setPixels(pixels, 0, w, 0, 0, w, h)
     bmp.asImageBitmap()
   } catch (_: Exception) {
     null
+  }
+}
+
+@Composable
+fun ConnectivityStatusStrip(
+  banner: String?,
+  isWarning: Boolean,
+  onRetry: (() -> Unit)? = null,
+) {
+  if (banner.isNullOrBlank()) return
+  val accent = if (isWarning) OpenBitColors.Amber else OpenBitColors.Cyan
+  Surface(
+    color = accent.copy(alpha = 0.14f),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 12.dp, vertical = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Box(
+        modifier = Modifier
+          .size(7.dp)
+          .clip(CircleShape)
+          .background(accent),
+      )
+      Text(
+        text = banner,
+        color = accent,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        modifier = Modifier.weight(1f),
+      )
+      if (onRetry != null) {
+        Text(
+          text = "Retry",
+          color = OpenBitColors.TextPrimary,
+          fontFamily = FontFamily.Monospace,
+          fontWeight = FontWeight.Bold,
+          fontSize = 11.sp,
+          modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(OpenBitColors.Elevated)
+            .clickable(onClick = onRetry)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+      }
+    }
   }
 }
 

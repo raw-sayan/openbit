@@ -3,6 +3,7 @@ package io.openbit.media
 import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.MediaChunkBox
 import io.openbit.state.MediaAssemblyEntry
+import io.openbit.state.UploadPhase
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Arrays
@@ -21,12 +22,79 @@ data class PreparedMediaUpload(
   }
 }
 
+data class UploadProgressUiState(
+  val uploadId: String = "",
+  val label: String = "Media",
+  val phase: UploadPhase = UploadPhase.PREPARING,
+  val uploadedChunks: Int = 0,
+  val totalChunks: Int = 0,
+  val uploadedBytes: Int = 0,
+  val totalBytes: Int = 0,
+  val bytesPerSec: Long = 0L,
+  val errorMessage: String? = null,
+  val resumable: Boolean = false,
+) {
+  val fraction: Float
+    get() = when {
+      phase == UploadPhase.COMPLETED -> 1f
+      totalBytes > 0 -> (uploadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f)
+      totalChunks > 0 -> (uploadedChunks.toFloat() / totalChunks.toFloat()).coerceIn(0f, 0.99f)
+      else -> 0f
+    }
+}
+
+class MediaUploadSpeedTracker(private val windowMs: Long = 5_000L) {
+  private val samples = ArrayDeque<Pair<Long, Long>>()
+
+  @Synchronized
+  fun record(bytes: Long, nowMs: Long = System.currentTimeMillis()): Long {
+    if (bytes > 0L) {
+      samples.addLast(nowMs to bytes)
+    }
+    val cutoff = nowMs - windowMs
+    while (samples.size > 1 && samples.first().first < cutoff) {
+      samples.removeFirst()
+    }
+    if (samples.isEmpty()) return 0L
+    val totalBytes = samples.sumOf { it.second }
+    val oldest = samples.first().first
+    val spanMs = maxOf(250L, nowMs - oldest)
+    return (totalBytes * 1_000L) / spanMs
+  }
+
+  @Synchronized
+  fun reset() {
+    samples.clear()
+  }
+}
+
 object MediaUploadPolicy {
   // Fits worst-case PayloadV4 media_chunk JSON inside the 4,096-byte padding bucket
   // (5,484 Base64 ciphertext chars / 5,523 Nostr content chars).
   const val COMPACT_MEDIA_CHUNK_BYTES = 2_048
   const val MAX_COMPACT_MEDIA_BYTES = COMPACT_MEDIA_CHUNK_BYTES * CryptoEngine.MAX_MEDIA_CHUNKS
   const val COMPACT_CHUNK_PACING_MS = 150L
+  const val DIRECT_CHUNK_CONCURRENCY = 3
+  const val TOR_CHUNK_CONCURRENCY = 2
+
+  fun chooseChunkConcurrency(isTorMode: Boolean, isCompactMode: Boolean): Int = when {
+    isCompactMode -> 1
+    isTorMode -> TOR_CHUNK_CONCURRENCY
+    else -> DIRECT_CHUNK_CONCURRENCY
+  }
+
+  fun formatBytes(bytes: Int): String = when {
+    bytes >= 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f))
+    bytes >= 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024f)
+    else -> "$bytes B"
+  }
+
+  fun formatSpeed(bytesPerSec: Long): String = when {
+    bytesPerSec <= 0L -> ""
+    bytesPerSec >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024f * 1024f))
+    bytesPerSec >= 1024L -> String.format(Locale.US, "%.1f KB/s", bytesPerSec / 1024f)
+    else -> "$bytesPerSec B/s"
+  }
 
   private val SIZE_REJECTION_RE = Regex(
     "too\\s+(big|large|long)|content.{0,20}\\b(long|large|size\\s+limit|length\\s+limit)\\b|event.{0,20}\\b(large|big|size\\s+limit|oversized?)\\b|\\b(?:event|content|msg|message|payload|frame)\\s+(?:size|len|length)\\b.{0,12}(?:>|limit|cap|maximum|exceed)|\\bmax(?:imum)?[_\\s-]*(?:message|msg|event|content|payload)?[_\\s-]*(?:size|len|length|bytes?)\\b|\\bpayload\\s+limit\\b|\\b(?:size|length|content|bytes?)\\b.{0,20}\\bexceed(?:s|ed)?\\b|\\bevent\\s+exceed(?:s|ed)?\\b|\\bexceed(?:s|ed)?\\s+(?:the\\s+)?(?:max|size|length|byte|\\d)|\\b(?:close|code|status)\\s+1009\\b|\\binvalid payload\\b",
@@ -40,7 +108,7 @@ object MediaUploadPolicy {
     RegexOption.IGNORE_CASE,
   )
   private val RATE_LIMIT_RE = Regex(
-    "rate[\\s_-]*limit|too many (?:requests|events|messages)|slow down|throttl",
+    "\\b429\\b|rate[\\s_-]*limit|too\\s+many\\s+(?:requests|events|messages)|slow\\s*down|throttl",
     RegexOption.IGNORE_CASE,
   )
   private val TRANSIENT_RETRY_RE = Regex(
@@ -54,6 +122,8 @@ object MediaUploadPolicy {
   private val QUORUM_ENTRY_SPLIT_RE = Regex(";\\s+(?=wss?://)", RegexOption.IGNORE_CASE)
 
   fun isSizeRejection(error: String): Boolean = SIZE_REJECTION_RE.containsMatchIn(error)
+
+  fun isRateLimitError(error: String): Boolean = RATE_LIMIT_RE.containsMatchIn(error)
 
   fun shouldFallbackToCompact(error: String): Boolean {
     if (PERMANENT_ABORT_RE.containsMatchIn(error)) return false
@@ -88,6 +158,44 @@ object MediaUploadPolicy {
   fun summarizeError(error: String, maxChars: Int = 200): String {
     val clean = error.trim().replace(Regex("\\s+"), " ")
     return if (clean.length <= maxChars) clean else clean.take(maxChars - 1) + "…"
+  }
+
+  data class EnvelopeTiming(
+    val tsMs: Long,
+    val ttlSec: Int?,
+    val expiresAtMs: Long?,
+  )
+
+  /**
+   * Aligns envelope `ts` and `ttl` so that shared-expiry media chunks and their manifest
+   * strictly satisfy the v4 protocol invariant: `expiresAtMs == ts + ttl * 1000L`.
+   */
+  fun resolveEnvelopeTiming(
+    nowMs: Long,
+    effectiveTtlSec: Int?,
+    fixedExpiresAtMs: Long?,
+  ): EnvelopeTiming {
+    if (fixedExpiresAtMs != null) {
+      check(nowMs < fixedExpiresAtMs) { "Media burn timer elapsed before upload completed" }
+      val remainingTtlSec = (((fixedExpiresAtMs - nowMs) + 999L) / 1000L).toInt().coerceIn(1, 86_400)
+      val alignedTsMs = fixedExpiresAtMs - remainingTtlSec.toLong() * 1000L
+      check(alignedTsMs > 0L) { "Invalid media burn timestamp" }
+      return EnvelopeTiming(
+        tsMs = alignedTsMs,
+        ttlSec = remainingTtlSec,
+        expiresAtMs = fixedExpiresAtMs,
+      )
+    }
+    val expiresAtMs = if (effectiveTtlSec != null && effectiveTtlSec > 0) {
+      nowMs + effectiveTtlSec.toLong() * 1000L
+    } else {
+      null
+    }
+    return EnvelopeTiming(
+      tsMs = nowMs,
+      ttlSec = effectiveTtlSec,
+      expiresAtMs = expiresAtMs,
+    )
   }
 }
 

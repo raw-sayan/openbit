@@ -3,7 +3,6 @@ package io.openbit.ui
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.view.WindowManager
@@ -91,8 +90,16 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import io.openbit.media.MediaUploadPolicy
+import io.openbit.state.DeliveryState
+import io.openbit.state.PendingEnvelopeRecord
+import io.openbit.state.UploadPhase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -115,8 +122,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import io.openbit.ChatStyle
 import io.openbit.DecryptedMediaBlob
 import io.openbit.MainUiState
@@ -218,6 +223,11 @@ fun ChatScreen(
   onToggleCallSpeaker: () -> Unit = {},
   onToggleCallPttMode: () -> Unit = {},
   onSetCallPttPressed: (Boolean) -> Unit = {},
+  onRetryOutboxItem: (String) -> Unit = {},
+  onCancelOutboxItem: (String) -> Unit = {},
+  onRetryPending: () -> Unit = {},
+  onResumeUpload: (String) -> Unit = {},
+  onCancelUpload: (String?) -> Unit = {},
 ) {
   val context = LocalContext.current
   val activity = context as? Activity
@@ -265,11 +275,34 @@ fun ChatScreen(
   }
 
   val visibleBlocks = state.folded.visibleBlocks
+  val outboxByBlockKey = remember(state.outboxItems) {
+    val map = HashMap<String, PendingEnvelopeRecord>(state.outboxItems.size * 2)
+    for (rec in state.outboxItems) {
+      map[rec.innerHash] = rec
+      if (!rec.blockId.isNullOrEmpty()) map[rec.blockId] = rec
+      map[rec.clientSeq] = rec
+    }
+    map
+  }
+  val pendingUnEchoed = remember(state.pendingCustomRelayBlocks, visibleBlocks) {
+    if (state.pendingCustomRelayBlocks.isEmpty()) {
+      emptyList()
+    } else {
+      val visibleSeqs = visibleBlocks.mapNotNull { it.clientSeq }.toHashSet()
+      state.pendingCustomRelayBlocks.filter { pb -> pb.clientSeq == null || pb.clientSeq !in visibleSeqs }
+    }
+  }
   val hasHiddenInvalidBanner = !state.transportSettings.showInvalid && state.folded.hiddenInvalidCount > 0
-  LaunchedEffect(visibleBlocks.size, hasHiddenInvalidBanner) {
-    if (visibleBlocks.isNotEmpty()) {
-      val lastIdx = (visibleBlocks.size - 1) + (if (hasHiddenInvalidBanner) 1 else 0)
-      listState.animateScrollToItem(lastIdx)
+  LaunchedEffect(visibleBlocks.size, pendingUnEchoed.size, hasHiddenInvalidBanner) {
+    val totalItems = visibleBlocks.size + pendingUnEchoed.size
+    if (totalItems > 0) {
+      val lastIdx = (totalItems - 1) + (if (hasHiddenInvalidBanner) 1 else 0)
+      val firstVisible = listState.firstVisibleItemIndex
+      if (lastIdx - firstVisible > 12) {
+        listState.scrollToItem(lastIdx)
+      } else {
+        listState.animateScrollToItem(lastIdx)
+      }
     }
   }
 
@@ -474,6 +507,19 @@ fun ChatScreen(
 
     HorizontalDivider(color = OpenBitColors.Border)
 
+    // Connectivity / Offline / Relay Status Banner
+    if (!state.connectivityBanner.isNullOrBlank()) {
+      val showRetry = state.networkSnapshot.isOfflineOrUnvalidated ||
+        state.relaysUnreachable ||
+        state.torState is TorState.Error
+      ConnectivityStatusStrip(
+        banner = state.connectivityBanner,
+        isWarning = state.networkSnapshot.isOfflineOrUnvalidated || state.relaysUnreachable || state.torState is TorState.Error,
+        onRetry = if (showRetry) onRetryPending else null,
+      )
+      HorizontalDivider(color = OpenBitColors.Border)
+    }
+
     // Active / Ringing Call Banner
     if (state.callState !is CallUiState.Idle) {
       CallSessionBanner(
@@ -589,7 +635,18 @@ fun ChatScreen(
         }
       }
 
-      items(visibleBlocks, key = { it.id }) { block ->
+      items(
+        items = visibleBlocks,
+        key = { it.id },
+        contentType = { it.kind },
+      ) { block ->
+        val outboxRec = if (block.mine) {
+          outboxByBlockKey[block.blockId]
+            ?: outboxByBlockKey[block.id]
+            ?: block.clientSeq?.let { outboxByBlockKey[it] }
+        } else {
+          null
+        }
         BlockCard(
           block = block,
           state = state.folded,
@@ -600,6 +657,9 @@ fun ChatScreen(
           nwcPayingHeight = state.nwc.payingBlockHeight,
           decryptedMedia = state.decryptedMedia,
           voicePlayback = state.voicePlayback,
+          outboxRecord = outboxRec,
+          onRetryOutboxItem = onRetryOutboxItem,
+          onCancelOutboxItem = onCancelOutboxItem,
           onOpenImage = { blob -> lightboxMedia = blob },
           onTogglePlayVoice = onTogglePlayVoice,
           onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -654,6 +714,44 @@ fun ChatScreen(
           },
         )
       }
+
+      if (pendingUnEchoed.isNotEmpty()) {
+        items(
+          items = pendingUnEchoed,
+          key = { "pending_${it.id}" },
+          contentType = { it.kind },
+        ) { block ->
+          val outboxRec = outboxByBlockKey[block.blockId]
+            ?: outboxByBlockKey[block.id]
+            ?: block.clientSeq?.let { outboxByBlockKey[it] }
+          BlockCard(
+            block = block,
+            state = state.folded,
+            chatStyle = state.transportSettings.chatStyle,
+            btcUsd = state.btcUsd,
+            myPubFp = state.pubFp,
+            nwcConnected = false,
+            nwcPayingHeight = null,
+            decryptedMedia = state.decryptedMedia,
+            voicePlayback = state.voicePlayback,
+            outboxRecord = outboxRec,
+            onRetryOutboxItem = onRetryOutboxItem,
+            onCancelOutboxItem = onCancelOutboxItem,
+            onOpenImage = { blob -> lightboxMedia = blob },
+            onTogglePlayVoice = onTogglePlayVoice,
+            onToggleVoiceSpeed = onToggleVoiceSpeed,
+            onOpenWallet = {},
+            onPayNwc = {},
+            onShowQr = { uri -> qrUri = uri },
+            onVerifyPeerClick = { _, _ -> },
+            onVerifyTxClick = {},
+            onSettleLightning = {},
+            onVote = { _, _ -> },
+            onRsvp = { _, _ -> },
+            onAckPanic = {},
+          )
+        }
+      }
     }
 
     // Slash Command Popup
@@ -707,24 +805,119 @@ fun ChatScreen(
       }
     }
 
-    // Media chunk upload progress
-    val uploadProg = state.mediaUploadProgress
+    // Media upload progress & resumable paused uploads
+    val uploadProg = state.uploadProgress
     if (uploadProg != null) {
-      val (sentChunks, totalChunks) = uploadProg
+      val speedTxt = MediaUploadPolicy.formatSpeed(uploadProg.bytesPerSec)
+      val sizeTxt = if (uploadProg.totalBytes > 0) {
+        "${MediaUploadPolicy.formatBytes(uploadProg.uploadedBytes)} / ${MediaUploadPolicy.formatBytes(uploadProg.totalBytes)}"
+      } else {
+        ""
+      }
+      val chunkTxt = if (uploadProg.totalChunks > 0) "${uploadProg.uploadedChunks}/${uploadProg.totalChunks}" else ""
+      val isPausedOrFailed = uploadProg.phase == UploadPhase.PAUSED_OFFLINE || uploadProg.phase == UploadPhase.FAILED
+      val barColor = if (uploadProg.phase == UploadPhase.FAILED) OpenBitColors.Alert else if (uploadProg.phase == UploadPhase.PAUSED_OFFLINE) OpenBitColors.Amber else OpenBitColors.Green
       Surface(color = OpenBitColors.Elevated, modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              text = buildString {
+                append("${uploadProg.label}: ${uploadProg.phase.label}")
+                if (chunkTxt.isNotEmpty()) append(" ($chunkTxt)")
+                if (sizeTxt.isNotEmpty()) append(" · $sizeTxt")
+                if (speedTxt.isNotEmpty() && !isPausedOrFailed) append(" · $speedTxt")
+              },
+              color = if (uploadProg.phase == UploadPhase.FAILED) OpenBitColors.Alert else OpenBitColors.Cyan,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 11.sp,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            if (isPausedOrFailed && uploadProg.resumable && uploadProg.uploadId.isNotEmpty()) {
+              Text(
+                text = if (uploadProg.phase == UploadPhase.FAILED) "Retry" else "Resume",
+                color = OpenBitColors.Green,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                modifier = Modifier
+                  .clip(RoundedCornerShape(6.dp))
+                  .background(OpenBitColors.Surface)
+                  .clickable { onResumeUpload(uploadProg.uploadId) }
+                  .padding(horizontal = 7.dp, vertical = 3.dp),
+              )
+            }
+            Text(
+              text = "Cancel",
+              color = OpenBitColors.Alert,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 11.sp,
+              modifier = Modifier
+                .clickable { onCancelUpload(uploadProg.uploadId.ifEmpty { null }) }
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+          }
+          if (!uploadProg.errorMessage.isNullOrBlank() && isPausedOrFailed) {
+            Text(
+              text = uploadProg.errorMessage,
+              color = OpenBitColors.TextMuted,
+              fontFamily = FontFamily.Monospace,
+              fontSize = 10.sp,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          Spacer(modifier = Modifier.height(4.dp))
+          if (uploadProg.phase == UploadPhase.PREPARING) {
+            LinearProgressIndicator(
+              color = barColor,
+              trackColor = OpenBitColors.Bg,
+              modifier = Modifier.fillMaxWidth().height(3.dp),
+            )
+          } else {
+            LinearProgressIndicator(
+              progress = { uploadProg.fraction },
+              color = barColor,
+              trackColor = OpenBitColors.Bg,
+              modifier = Modifier.fillMaxWidth().height(3.dp),
+            )
+          }
+        }
+      }
+    } else if (state.resumableUploads.isNotEmpty()) {
+      val paused = state.resumableUploads.first()
+      Surface(color = OpenBitColors.Elevated, modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
           Text(
-            text = "Encrypting & sealing media chunks ($sentChunks/$totalChunks)…",
-            color = OpenBitColors.Cyan,
+            text = "${paused.label} paused (${paused.uploadedChunkIndices.size}/${paused.totalChunks} chunks · ${MediaUploadPolicy.formatBytes(paused.ackedBytes)}/${MediaUploadPolicy.formatBytes(paused.totalBytes)})",
+            color = OpenBitColors.Amber,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.5.sp,
+            modifier = Modifier.weight(1f),
+          )
+          Text(
+            text = "Resume",
+            color = OpenBitColors.Green,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            modifier = Modifier
+              .clip(RoundedCornerShape(6.dp))
+              .background(OpenBitColors.Surface)
+              .clickable { onResumeUpload(paused.uploadId) }
+              .padding(horizontal = 7.dp, vertical = 3.dp),
+          )
+          Text(
+            text = "Drop",
+            color = OpenBitColors.Alert,
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
-          )
-          Spacer(modifier = Modifier.height(4.dp))
-          LinearProgressIndicator(
-            progress = { if (totalChunks > 0) sentChunks.toFloat() / totalChunks.toFloat() else 0f },
-            color = OpenBitColors.Green,
-            trackColor = OpenBitColors.Bg,
-            modifier = Modifier.fillMaxWidth().height(3.dp),
+            modifier = Modifier.clickable { onCancelUpload(paused.uploadId) },
           )
         }
       }
@@ -834,8 +1027,8 @@ fun ChatScreen(
               modifier = Modifier
                 .size(46.dp)
                 .clip(sendShape)
-                .background(if (!state.sending) OpenBitColors.Green else OpenBitColors.Elevated)
-                .clickable(enabled = !state.sending) {
+                .background(OpenBitColors.Green)
+                .clickable {
                   val text = composerText
                   composerText = ""
                   onSubmitInput(text)
@@ -845,7 +1038,7 @@ fun ChatScreen(
               Icon(
                 imageVector = Icons.AutoMirrored.Filled.Send,
                 contentDescription = "Send",
-                tint = if (!state.sending) OpenBitColors.Bg else OpenBitColors.TextMuted,
+                tint = OpenBitColors.Bg,
                 modifier = Modifier.size(20.dp),
               )
             }
@@ -1201,6 +1394,9 @@ private fun BlockCard(
   nwcPayingHeight: Long?,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
   voicePlayback: VoicePlaybackUiState,
+  outboxRecord: PendingEnvelopeRecord? = null,
+  onRetryOutboxItem: (String) -> Unit = {},
+  onCancelOutboxItem: (String) -> Unit = {},
   onOpenImage: (DecryptedMediaBlob) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
@@ -1224,6 +1420,9 @@ private fun BlockCard(
       nwcPayingHeight = nwcPayingHeight,
       decryptedMedia = decryptedMedia,
       voicePlayback = voicePlayback,
+      outboxRecord = outboxRecord,
+      onRetryOutboxItem = onRetryOutboxItem,
+      onCancelOutboxItem = onCancelOutboxItem,
       onOpenImage = onOpenImage,
       onTogglePlayVoice = onTogglePlayVoice,
       onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -1247,6 +1446,9 @@ private fun BlockCard(
       nwcPayingHeight = nwcPayingHeight,
       decryptedMedia = decryptedMedia,
       voicePlayback = voicePlayback,
+      outboxRecord = outboxRecord,
+      onRetryOutboxItem = onRetryOutboxItem,
+      onCancelOutboxItem = onCancelOutboxItem,
       onOpenImage = onOpenImage,
       onTogglePlayVoice = onTogglePlayVoice,
       onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -1264,6 +1466,60 @@ private fun BlockCard(
 }
 
 @Composable
+private fun OutboxStatusBadge(
+  record: PendingEnvelopeRecord,
+  onRetry: (String) -> Unit,
+  onCancel: (String) -> Unit,
+) {
+  val (label, color) = when (record.state) {
+    DeliveryState.PENDING -> "Pending" to OpenBitColors.Amber
+    DeliveryState.SENDING -> "Sending…" to OpenBitColors.Cyan
+    DeliveryState.RETRYING -> "Retrying…" to OpenBitColors.Amber
+    DeliveryState.SENT -> "Sent" to OpenBitColors.TextMuted
+    DeliveryState.DELIVERED -> "Delivered" to OpenBitColors.Green
+    DeliveryState.FAILED -> "Failed" to OpenBitColors.Alert
+  }
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Text(
+      text = label + if (record.state == DeliveryState.FAILED && !record.lastError.isNullOrBlank()) {
+        " · ${record.lastError.take(80)}"
+      } else {
+        ""
+      },
+      color = color,
+      fontFamily = FontFamily.Monospace,
+      fontSize = 10.sp,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f, fill = false),
+    )
+    if (record.state == DeliveryState.FAILED || record.state == DeliveryState.PENDING) {
+      if (record.state == DeliveryState.FAILED) {
+        Text(
+          text = "Retry",
+          color = OpenBitColors.Green,
+          fontFamily = FontFamily.Monospace,
+          fontWeight = FontWeight.Bold,
+          fontSize = 10.sp,
+          modifier = Modifier.clickable { onRetry(record.queueId) },
+        )
+      }
+      Text(
+        text = "Cancel",
+        color = OpenBitColors.TextMuted,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 10.sp,
+        modifier = Modifier.clickable { onCancel(record.queueId) },
+      )
+    }
+  }
+}
+
+@Composable
 private fun TerminalBlockRow(
   block: DecodedBlock,
   state: FoldedChainState,
@@ -1273,6 +1529,9 @@ private fun TerminalBlockRow(
   nwcPayingHeight: Long?,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
   voicePlayback: VoicePlaybackUiState,
+  outboxRecord: PendingEnvelopeRecord? = null,
+  onRetryOutboxItem: (String) -> Unit = {},
+  onCancelOutboxItem: (String) -> Unit = {},
   onOpenImage: (DecryptedMediaBlob) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
@@ -1353,6 +1612,11 @@ private fun TerminalBlockRow(
         .fillMaxWidth()
         .padding(horizontal = 4.dp, vertical = 2.dp),
     )
+    if (outboxRecord != null) {
+      Box(modifier = Modifier.padding(start = 6.dp, bottom = 2.dp)) {
+        OutboxStatusBadge(outboxRecord, onRetryOutboxItem, onCancelOutboxItem)
+      }
+    }
     return
   }
 
@@ -1456,6 +1720,9 @@ private fun BubbleBlockRow(
   nwcPayingHeight: Long?,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
   voicePlayback: VoicePlaybackUiState,
+  outboxRecord: PendingEnvelopeRecord? = null,
+  onRetryOutboxItem: (String) -> Unit = {},
+  onCancelOutboxItem: (String) -> Unit = {},
   onOpenImage: (DecryptedMediaBlob) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
@@ -1618,6 +1885,9 @@ private fun BubbleBlockRow(
           onRsvp = onRsvp,
           onAckPanic = onAckPanic,
         )
+        if (outboxRecord != null) {
+          OutboxStatusBadge(outboxRecord, onRetryOutboxItem, onCancelOutboxItem)
+        }
       }
     }
   }
@@ -1992,22 +2262,26 @@ private fun ImageBlockBody(
   val mediaId = block.meta?.get("mediaId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
   val entry = state.mediaItems[mediaId]
   val blob = decryptedMedia[mediaId]
-  val fullBitmap = remember(mediaId, blob?.plainSha256) {
-    blob?.let {
-      try {
-        BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size)?.asImageBitmap()
-      } catch (_: Exception) {
-        null
+  val fullBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = mediaId, key2 = blob?.plainSha256) {
+    value = blob?.let {
+      withContext(Dispatchers.Default) {
+        try {
+          BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size)?.asImageBitmap()
+        } catch (_: Exception) {
+          null
+        }
       }
     }
   }
-  val thumbBitmap = remember(mediaId, entry?.manifest?.thumbB64) {
-    entry?.manifest?.thumbB64?.let { b64 ->
-      try {
-        val raw = CryptoEngine.unb64(b64)
-        BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
-      } catch (_: Exception) {
-        null
+  val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = mediaId, key2 = entry?.manifest?.thumbB64) {
+    value = entry?.manifest?.thumbB64?.let { b64 ->
+      withContext(Dispatchers.Default) {
+        try {
+          val raw = CryptoEngine.unb64(b64)
+          BitmapFactory.decodeByteArray(raw, 0, raw.size)?.asImageBitmap()
+        } catch (_: Exception) {
+          null
+        }
       }
     }
   }
@@ -2015,7 +2289,7 @@ private fun ImageBlockBody(
   Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
     if (fullBitmap != null && blob != null) {
       Image(
-        bitmap = fullBitmap,
+        bitmap = fullBitmap!!,
         contentDescription = "Encrypted Photo",
         contentScale = ContentScale.Crop,
         modifier = Modifier
@@ -2043,7 +2317,7 @@ private fun ImageBlockBody(
       ) {
         if (thumbBitmap != null) {
           Image(
-            bitmap = thumbBitmap,
+            bitmap = thumbBitmap!!,
             contentDescription = "Encrypted Preview",
             contentScale = ContentScale.Crop,
             alpha = 0.35f,
@@ -2786,11 +3060,13 @@ private fun ImageLightboxDialog(
   blob: DecryptedMediaBlob,
   onDismiss: () -> Unit,
 ) {
-  val bitmap = remember(blob.mediaId, blob.plainSha256) {
-    try {
-      BitmapFactory.decodeByteArray(blob.bytes, 0, blob.bytes.size)?.asImageBitmap()
-    } catch (_: Exception) {
-      null
+  val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = blob.mediaId, key2 = blob.plainSha256) {
+    value = withContext(Dispatchers.Default) {
+      try {
+        BitmapFactory.decodeByteArray(blob.bytes, 0, blob.bytes.size)?.asImageBitmap()
+      } catch (_: Exception) {
+        null
+      }
     }
   }
   var scale by remember { mutableFloatStateOf(1f) }
@@ -2809,7 +3085,7 @@ private fun ImageLightboxDialog(
     ) {
       if (bitmap != null) {
         Image(
-          bitmap = bitmap,
+          bitmap = bitmap!!,
           contentDescription = "Zoomed Encrypted Photo",
           contentScale = ContentScale.Fit,
           modifier = Modifier
@@ -2875,19 +3151,8 @@ private fun AddressEdgesText(address: String) {
 
 @Composable
 private fun QrCodeDialog(uri: String, onDismiss: () -> Unit) {
-  val bitmap = remember(uri) {
-    try {
-      val matrix = QRCodeWriter().encode(uri, BarcodeFormat.QR_CODE, 512, 512)
-      val bmp = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565)
-      for (x in 0 until matrix.width) {
-        for (y in 0 until matrix.height) {
-          bmp.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
-        }
-      }
-      bmp.asImageBitmap()
-    } catch (_: Exception) {
-      null
-    }
+  val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = uri) {
+    value = withContext(Dispatchers.Default) { generateQrImageBitmap(uri, 512) }
   }
 
   AlertDialog(
@@ -2898,7 +3163,7 @@ private fun QrCodeDialog(uri: String, onDismiss: () -> Unit) {
       Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (bitmap != null) {
           Image(
-            bitmap = bitmap,
+            bitmap = bitmap!!,
             contentDescription = "Bitcoin QR Code",
             modifier = Modifier
               .size(220.dp)

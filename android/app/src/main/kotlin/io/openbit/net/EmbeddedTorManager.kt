@@ -146,7 +146,7 @@ interface TorRuntime {
   fun start()
   fun stop()
   fun wipeCache()
-  suspend fun awaitReady(timeoutMs: Long = 45_000L): TorState
+  suspend fun awaitReady(timeoutMs: Long = 25_000L): TorState
   fun configureBridges(config: TorBridgeConfig) {}
   suspend fun startOnionRendezvous(localPort: Int, virtualPort: Int = 8787): OnionRendezvousState =
     OnionRendezvousState.Error("Onion rendezvous unsupported")

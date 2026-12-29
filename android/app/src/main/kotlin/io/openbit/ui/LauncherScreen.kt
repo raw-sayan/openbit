@@ -51,6 +51,7 @@ import io.openbit.ChatStyle
 import io.openbit.MainUiState
 import io.openbit.net.TorBridgeMode
 import io.openbit.net.TorMode
+import io.openbit.net.TorState
 import io.openbit.net.TransportBackend
 import io.openbit.ui.theme.OpenBitColors
 
@@ -85,6 +86,7 @@ fun LauncherScreen(
   onToggleAllowLegacyV2: (Boolean) -> Unit,
   onToggleShowInvalid: (Boolean) -> Unit,
   onToggleAllowUnverifiedPay: (Boolean) -> Unit,
+  onRetryPending: () -> Unit = {},
   onPanicLock: () -> Unit,
   onNukeAll: () -> Unit,
 ) {
@@ -156,6 +158,43 @@ fun LauncherScreen(
         modifier = Modifier.size(38.dp),
       ) {
         Icon(Icons.Filled.Tune, contentDescription = "Preferences", tint = OpenBitColors.TextMuted, modifier = Modifier.size(20.dp))
+      }
+    }
+
+    if (!state.connectivityBanner.isNullOrBlank()) {
+      Spacer(modifier = Modifier.height(6.dp))
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = OpenBitColors.Surface,
+        modifier = Modifier
+          .fillMaxWidth()
+          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(10.dp)),
+      ) {
+        val showRetry = state.networkSnapshot.isOfflineOrUnvalidated ||
+          state.relaysUnreachable ||
+          state.torState is TorState.Error
+        ConnectivityStatusStrip(
+          banner = state.connectivityBanner,
+          isWarning = showRetry,
+          onRetry = if (showRetry) onRetryPending else null,
+        )
+      }
+    }
+
+    if (state.outboxPendingCount > 0) {
+      Spacer(modifier = Modifier.height(6.dp))
+      Surface(
+        color = OpenBitColors.Elevated,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = "${state.outboxPendingCount} encrypted item(s) waiting in local outbox — enter room to sync",
+          color = OpenBitColors.Amber,
+          fontFamily = FontFamily.Monospace,
+          fontSize = 11.sp,
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+        )
       }
     }
 

@@ -29,6 +29,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -322,30 +323,29 @@ object NostrMeshProtocol {
       if (powBits > 0) {
         var nonce = 0L
         val targetStr = powBits.toString()
+        val encodedContent = json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(content))
+        val prefixBytes = "[0,\"$pubkey\",$createdAt,$kind,[[\"d\",\"$blindedTag\"],[\"nonce\",\"".toByteArray(Charsets.UTF_8)
+        val suffixBytes = "\",\"$targetStr\"]],$encodedContent]".toByteArray(Charsets.UTF_8)
+        val digest = MessageDigest.getInstance("SHA-256")
         while (true) {
-          val candidateTags = buildJsonArray {
-            add(buildJsonArray { add(JsonPrimitive("d")); add(JsonPrimitive(blindedTag)) })
-            add(
-              buildJsonArray {
-                add(JsonPrimitive("nonce"))
-                add(JsonPrimitive(nonce.toString()))
-                add(JsonPrimitive(targetStr))
-              },
-            )
-          }
-          val arr = buildJsonArray {
-            add(JsonPrimitive(0))
-            add(JsonPrimitive(pubkey))
-            add(JsonPrimitive(createdAt))
-            add(JsonPrimitive(kind))
-            add(candidateTags)
-            add(JsonPrimitive(content))
-          }
-          val serialized = json.encodeToString(JsonElement.serializer(), arr)
-          val digest = CryptoEngine.sha256Bytes(serialized)
-          if (countLeadingZeroBits(digest) >= powBits) {
-            finalTags = candidateTags
-            idBytes = digest
+          val nonceBytes = nonce.toString().toByteArray(Charsets.US_ASCII)
+          digest.reset()
+          digest.update(prefixBytes)
+          digest.update(nonceBytes)
+          digest.update(suffixBytes)
+          val idCandidate = digest.digest()
+          if (countLeadingZeroBits(idCandidate) >= powBits) {
+            finalTags = buildJsonArray {
+              add(buildJsonArray { add(JsonPrimitive("d")); add(JsonPrimitive(blindedTag)) })
+              add(
+                buildJsonArray {
+                  add(JsonPrimitive("nonce"))
+                  add(JsonPrimitive(nonce.toString()))
+                  add(JsonPrimitive(targetStr))
+                },
+              )
+            }
+            idBytes = idCandidate
             break
           }
           nonce += 1L
@@ -775,7 +775,8 @@ class NostrMeshTransport(
   private val fanout: Int = NostrMeshProtocol.DEFAULT_FANOUT,
   private val powBits: Int = NostrMeshProtocol.DEFAULT_POW_BITS,
   private val jitterWindowSec: Int = NostrMeshProtocol.DEFAULT_JITTER_SEC,
-  private val opTimeoutMs: Long = 10_000L,
+  private val opTimeoutMs: Long = 8_000L,
+  private val onlineCheck: (() -> Boolean)? = null,
 ) {
   private val proxyEndpoint: ProxyEndpoint? = Socks5HttpClient.parseProxyUrl(proxyUrl)
   val hasProxy: Boolean = proxyEndpoint != null
@@ -855,7 +856,7 @@ class NostrMeshTransport(
     var rawWs: MeshWebSocket? = null
     try {
       val conn = withContext(Dispatchers.IO) {
-        val handshakeTimeoutMs = if (hasProxy) maxOf(opTimeoutMs.toInt(), 20_000) else opTimeoutMs.toInt()
+        val handshakeTimeoutMs = if (hasProxy) maxOf(opTimeoutMs.toInt(), 14_000) else opTimeoutMs.toInt()
         val ws = openWebSocket(url, handshakeTimeoutMs)
         rawWs = ws
         if (transportClosed.get()) {
@@ -908,19 +909,22 @@ class NostrMeshTransport(
     }
   }
 
-  private fun openWebSocket(relayUrl: String, soTimeoutMs: Int = 15_000): MeshWebSocket {
+  private fun openWebSocket(relayUrl: String, soTimeoutMs: Int = 12_000): MeshWebSocket {
     assertRoutingAllowed(relayUrl)
+    if (!NostrMeshProtocol.isLoopbackUrl(relayUrl) && onlineCheck?.invoke() == false) {
+      throw OfflineException("Offline — no validated internet connection")
+    }
     val uri = URI(relayUrl)
     val isWss = uri.scheme.equals("wss", ignoreCase = true)
     val host = uri.host ?: throw IllegalArgumentException("Invalid relay host: $relayUrl")
     val port = if (uri.port > 0) uri.port else if (isWss) 443 else 80
     val proxy = proxyEndpoint
     val socket: Socket = if (proxy != null && !NostrMeshProtocol.isLoopbackUrl(relayUrl)) {
-      Socks5HttpClient.openSocks5Socket(proxy, host, port, isWss, soTimeoutMs)
+      Socks5HttpClient.openSocks5Socket(proxy, host, port, isWss, soTimeoutMs, connectTimeoutMs = 10_000)
     } else {
       val raw = Socket()
       try {
-        raw.connect(InetSocketAddress(host, port), 12_000)
+        raw.connect(InetSocketAddress(host, port), 8_000)
         raw.soTimeout = soTimeoutMs
       } catch (e: Exception) {
         try {
@@ -973,25 +977,27 @@ class NostrMeshTransport(
       append("Sec-WebSocket-Version: 13\r\n\r\n")
     }
     val out = socket.getOutputStream()
-    val inp = socket.getInputStream()
+    val inp = BufferedInputStream(socket.getInputStream(), 16_384)
     try {
       out.write(handshakeReq.toByteArray(Charsets.ISO_8859_1))
       out.flush()
 
-      val headBuf = ByteArrayOutputStream()
+      val headBuf = ByteArrayOutputStream(512)
       var foundEnd = false
+      var h0 = -1
+      var h1 = -1
+      var h2 = -1
       while (headBuf.size() < 16_384) {
         val b = inp.read()
         if (b == -1) throw EOFException("Relay closed during WebSocket handshake")
         headBuf.write(b)
-        val arr = headBuf.toByteArray()
-        val n = arr.size
-        if (n >= 4 && arr[n - 4] == '\r'.code.toByte() && arr[n - 3] == '\n'.code.toByte() &&
-          arr[n - 2] == '\r'.code.toByte() && arr[n - 1] == '\n'.code.toByte()
-        ) {
+        if (h0 == '\r'.code && h1 == '\n'.code && h2 == '\r'.code && b == '\n'.code) {
           foundEnd = true
           break
         }
+        h0 = h1
+        h1 = h2
+        h2 = b
       }
       if (!foundEnd) {
         throw IllegalStateException("WebSocket handshake headers too large")
@@ -1024,7 +1030,7 @@ class NostrMeshTransport(
   private suspend fun publishToSingleRelay(url: String, event: JsonObject, eventId: String): String =
     withContext(Dispatchers.IO) {
       val startedAt = System.currentTimeMillis()
-      val publishTimeoutMs = if (hasProxy) maxOf(opTimeoutMs, 18_000L) else opTimeoutMs
+      val publishTimeoutMs = if (hasProxy) maxOf(opTimeoutMs, 15_000L) else opTimeoutMs
       var attempt = 0
       while (true) {
         attempt += 1
@@ -1033,14 +1039,15 @@ class NostrMeshTransport(
         var wasReused = false
         var noticeSeqAtStart = 0
         try {
-          val (conn, reused) = getConnection(url)
-          activeConn = conn
-          wasReused = reused
-          noticeSeqAtStart = conn.currentNoticeSeq()
-          val okDeferred = conn.registerOkWaiter(eventId)
-            ?: throw EOFException(conn.closeReasonOrNull() ?: "Relay $url closed")
-          waiter = okDeferred
+          wasReused = false
           withTimeout(publishTimeoutMs) {
+            val (conn, reused) = getConnection(url)
+            activeConn = conn
+            wasReused = reused
+            noticeSeqAtStart = conn.currentNoticeSeq()
+            val okDeferred = conn.registerOkWaiter(eventId)
+              ?: throw EOFException(conn.closeReasonOrNull() ?: "Relay $url closed")
+            waiter = okDeferred
             conn.sendText(
               json.encodeToString(
                 JsonArray.serializer(),
@@ -1068,6 +1075,7 @@ class NostrMeshTransport(
             throw e
           }
           if (e is CancellationException) throw e
+          if (e is OfflineException) throw e
           val errMsg = e.message.orEmpty()
           val isRejection = isDeterministicPublishRejection(errMsg)
           if (wasReused && attempt == 1 && !isRejection && !transportClosed.get()) {
@@ -1102,13 +1110,14 @@ class NostrMeshTransport(
       var sentReq = false
       var serverClosedSub = false
       try {
-        val (conn, reused) = getConnection(url)
-        activeConn = conn
-        wasReused = reused
-        val ch = conn.registerSubWaiter(subId)
-          ?: throw EOFException("Relay $url closed")
-        subChannel = ch
+        wasReused = false
         withTimeout(opTimeoutMs) {
+          val (conn, reused) = getConnection(url)
+          activeConn = conn
+          wasReused = reused
+          val ch = conn.registerSubWaiter(subId)
+            ?: throw EOFException("Relay $url closed")
+          subChannel = ch
           val filter = buildJsonObject {
             put(
               "kinds",
@@ -1165,6 +1174,7 @@ class NostrMeshTransport(
         return@withContext collected
       } catch (e: Exception) {
         if (e is CancellationException && e !is TimeoutCancellationException) throw e
+        if (e is OfflineException) throw e
         if (collected.isNotEmpty()) {
           health.recordSuccess(url, System.currentTimeMillis() - startedAt)
           return@withContext collected
@@ -1216,6 +1226,9 @@ class NostrMeshTransport(
     nowMs: Long = System.currentTimeMillis(),
   ): NostrPublishResult {
     if (transportClosed.get()) throw IllegalStateException("NostrMeshTransport closed")
+    if (relays.none { NostrMeshProtocol.isLoopbackUrl(it) } && onlineCheck?.invoke() == false) {
+      throw OfflineException("Offline — no validated internet connection")
+    }
     val event = withContext(Dispatchers.Default) {
       NostrMeshProtocol.createEphemeralNostrEvent(
         ciphertext = ciphertext,
@@ -1306,6 +1319,9 @@ class NostrMeshTransport(
     nowMs: Long = System.currentTimeMillis(),
   ): NostrFetchResult = coroutineScope {
     if (transportClosed.get()) throw IllegalStateException("NostrMeshTransport closed")
+    if (relays.none { NostrMeshProtocol.isLoopbackUrl(it) } && onlineCheck?.invoke() == false) {
+      throw OfflineException("Offline — no validated internet connection")
+    }
     val blindedTags = NostrMeshProtocol.getSubscriptionDayTags(tagKeyBytes, nowMs)
     val targets = health.selectRelays(
       relays,

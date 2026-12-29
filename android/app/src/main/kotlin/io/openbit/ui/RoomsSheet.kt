@@ -42,8 +42,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -183,10 +187,12 @@ fun RoomsSheet(
                   }
                 }
                 if (showInviteQr) {
-                  val qrBitmap = remember(secret) { generateQrImageBitmap(secret, 420) }
+                  val qrBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = secret) {
+                    value = withContext(Dispatchers.Default) { generateQrImageBitmap(secret, 420) }
+                  }
                   if (qrBitmap != null) {
                     Image(
-                      bitmap = qrBitmap,
+                      bitmap = qrBitmap!!,
                       contentDescription = "Room Invite QR",
                       modifier = Modifier
                         .size(190.dp)

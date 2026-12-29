@@ -184,6 +184,7 @@ class MainActivity : ComponentActivity() {
               onToggleAllowLegacyV2 = vm::setAllowLegacyV2,
               onToggleShowInvalid = vm::setShowInvalid,
               onToggleAllowUnverifiedPay = vm::setAllowUnverifiedPay,
+              onRetryPending = vm::retryAllPending,
               onPanicLock = vm::panicLock,
               onNukeAll = vm::nukeAll,
             )
@@ -239,6 +240,11 @@ class MainActivity : ComponentActivity() {
               onToggleCallSpeaker = vm::toggleCallSpeaker,
               onToggleCallPttMode = vm::toggleCallPttMode,
               onSetCallPttPressed = vm::setCallPttPressed,
+              onRetryOutboxItem = vm::retryOutboxItem,
+              onCancelOutboxItem = vm::cancelOutboxItem,
+              onRetryPending = vm::retryAllPending,
+              onResumeUpload = vm::resumeUpload,
+              onCancelUpload = vm::cancelActiveUpload,
             )
           }
         }

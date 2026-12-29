@@ -1324,4 +1324,155 @@ class MediaAndCallingTest {
     sender.wipe()
     assertEquals(64, roomFp.length)
   }
+
+  @Test
+  fun synchronizedMediaChunksPassV4EnvelopeVerificationWithoutUnauthenticatedBlocks() {
+    val sender = CryptoEngine.createIdentity()
+    val roomFp = CryptoEngine.sha256Hex("sync-media-expiry-room")
+    val baseNowMs = 1_767_000_000_000L
+    val mediaTtlSec = ClientRateLimiter.DEFAULT_MEDIA_TTL_SECONDS
+    val synchronizedExpiresAtMs = baseNowMs + mediaTtlSec.toLong() * 1000L
+    val payload = ByteArray(40_000) { idx -> (idx * 31).toByte() } // 5 chunks @ 9216 B + 1 manifest = 6 blocks
+    val prepared = MediaAssembler.prepareEncryptedChunks(payload, roomFp, CryptoEngine.MAX_MEDIA_IMAGE_BYTES)
+    assertEquals(5, prepared.chunks.size)
+
+    val commitOffsetsMs = listOf(37L, 1_450L, 3_100L, 5_020L, 8_200L, 9_750L)
+    val decodedRows = ArrayList<DecodedBlock>()
+    val json = kotlinx.serialization.json.Json { encodeDefaults = true; explicitNulls = false }
+
+    // 5 chunks + 1 manifest = 6 blocks sharing the exact same expiresAtMs
+    for (step in 0..5) {
+      val timing = MediaUploadPolicy.resolveEnvelopeTiming(
+        nowMs = baseNowMs + commitOffsetsMs[step],
+        effectiveTtlSec = mediaTtlSec,
+        fixedExpiresAtMs = synchronizedExpiresAtMs,
+      )
+      assertEquals(synchronizedExpiresAtMs, timing.expiresAtMs)
+      assertEquals(synchronizedExpiresAtMs, timing.tsMs + timing.ttlSec!!.toLong() * 1000L)
+
+      val isManifest = step == 5
+      val kind = if (isManifest) "image" else "media_chunk"
+      val meta = if (isManifest) {
+        buildJsonObject {
+          put("mediaId", JsonPrimitive(prepared.mediaId))
+          put("mediaType", JsonPrimitive("image"))
+          put("mime", JsonPrimitive("image/webp"))
+          put("fileKey", JsonPrimitive(prepared.fileKeyB64))
+          put("totalBytes", JsonPrimitive(prepared.totalBytes))
+          put("totalChunks", JsonPrimitive(prepared.chunks.size))
+          put("plainSha256", JsonPrimitive(prepared.plainSha256))
+          put("width", JsonPrimitive(800))
+          put("height", JsonPrimitive(600))
+        }
+      } else {
+        val box = prepared.chunks[step]
+        buildJsonObject {
+          put("mediaId", JsonPrimitive(prepared.mediaId))
+          put("idx", JsonPrimitive(step))
+          put("total", JsonPrimitive(prepared.chunks.size))
+          put("iv", JsonPrimitive(box.iv))
+          put("ct", JsonPrimitive(box.ct))
+          put("sha256", JsonPrimitive(box.cipherSha256))
+        }
+      }
+      val clientSeq = CryptoEngine.randomHex(12)
+      val canonical = CryptoEngine.canonicalEnvelopeV4(
+        version = 4,
+        kind = kind,
+        alias = "alice",
+        pubFp = sender.pubFp,
+        clientSeq = clientSeq,
+        t = if (isManifest) "photo" else "",
+        meta = meta,
+        ttl = timing.ttlSec,
+        expiresAtMs = timing.expiresAtMs,
+        epoch = 0,
+        parentHashes = emptyList(),
+        ts = timing.tsMs,
+        encPub = sender.encPub,
+        roomFp = roomFp,
+      )
+      val sig = CryptoEngine.signEnvelope(sender.privateKey, canonical)
+      val envObj = buildJsonObject {
+        put("v", JsonPrimitive(4))
+        put("kind", JsonPrimitive(kind))
+        put("t", JsonPrimitive(if (isManifest) "photo" else ""))
+        put("alias", JsonPrimitive("alice"))
+        put("pub", JsonPrimitive(sender.pub))
+        put("pubFp", JsonPrimitive(sender.pubFp))
+        put("encPub", JsonPrimitive(sender.encPub))
+        put("sig", JsonPrimitive(sig))
+        put("clientSeq", JsonPrimitive(clientSeq))
+        put("ts", JsonPrimitive(timing.tsMs))
+        put("parentHashes", buildJsonArray {})
+        put("ttl", JsonPrimitive(timing.ttlSec))
+        put("expiresAtMs", JsonPrimitive(timing.expiresAtMs!!))
+        put("epoch", JsonPrimitive(0))
+        put("meta", meta)
+      }
+      val check = CryptoEngine.verifyPayloadEnvelope(envObj, roomFp, roomKdfVersion = 4)
+      assertTrue("Block $step rejected: ${check.reason}", check.valid)
+      assertEquals(synchronizedExpiresAtMs, check.expiresAtMs)
+
+      decodedRows.add(
+        DecodedBlock(
+          id = check.blockId!!,
+          height = (step + 1).toLong(),
+          alias = "alice",
+          pubFp = check.derivedPubFp,
+          kind = kind,
+          text = if (isManifest) "photo" else "",
+          meta = meta,
+          ttl = timing.ttlSec,
+          expiresAtMs = check.expiresAtMs,
+          hash = "h$step",
+          prevHash = "g",
+          nonce = 1L,
+          createdAt = java.time.Instant.ofEpochMilli(timing.tsMs).toString(),
+          mine = true,
+          sigValid = check.valid,
+          blockId = check.blockId,
+        ),
+      )
+    }
+
+    val folded = ChainEngine.foldBlocks(
+      decodedRows,
+      sender.pubFp,
+      "alice",
+      nowMs = baseNowMs + 10_000L,
+    )
+    assertEquals(0, folded.hiddenInvalidCount)
+    val assembledEntry = folded.mediaItems[prepared.mediaId]
+    assertNotNull(assembledEntry)
+    assertTrue(assembledEntry!!.isComplete)
+    assertArrayEquals(payload, MediaAssembler.reassembleMedia(assembledEntry, roomFp))
+
+    // Edge case: < 1s remaining still aligns strictly
+    val lastMoment = MediaUploadPolicy.resolveEnvelopeTiming(
+      nowMs = synchronizedExpiresAtMs - 500L,
+      effectiveTtlSec = mediaTtlSec,
+      fixedExpiresAtMs = synchronizedExpiresAtMs,
+    )
+    assertEquals(1, lastMoment.ttlSec)
+    assertEquals(synchronizedExpiresAtMs, lastMoment.tsMs + 1_000L)
+
+    // Edge case: elapsed burn timer throws cleanly
+    var elapsedThrew = false
+    try {
+      MediaUploadPolicy.resolveEnvelopeTiming(
+        nowMs = synchronizedExpiresAtMs,
+        effectiveTtlSec = mediaTtlSec,
+        fixedExpiresAtMs = synchronizedExpiresAtMs,
+      )
+    } catch (_: IllegalStateException) {
+      elapsedThrew = true
+    }
+    assertTrue(elapsedThrew)
+
+    // Suppress unused local warning cleanly
+    assertNotNull(json)
+    prepared.wipe()
+    sender.wipe()
+  }
 }

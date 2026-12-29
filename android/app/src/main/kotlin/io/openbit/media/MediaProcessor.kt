@@ -34,44 +34,19 @@ object MediaProcessor {
     compactMode: Boolean = false,
     maxBytes: Int = CryptoEngine.MAX_MEDIA_IMAGE_BYTES,
   ): ProcessedImageResult {
-    val orientation = readExifOrientation(context, uri)
     val targetMaxEdge = if (compactMode) COMPACT_MAX_EDGE else STANDARD_MAX_EDGE
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    val boundsStream = context.contentResolver.openInputStream(uri)
-      ?: throw IllegalArgumentException("Unable to read selected image")
-    boundsStream.use { inp ->
-      // Note: BitmapFactory.decodeStream always returns null when inJustDecodeBounds = true.
-      BitmapFactory.decodeStream(inp, null, bounds)
-    }
+    val decoded: Bitmap = decodeSinglePass(context, uri, targetMaxEdge)
+      ?: throw IllegalArgumentException("Unsupported or corrupt image file")
 
-    val rawW = bounds.outWidth
-    val rawH = bounds.outHeight
-    val decoded: Bitmap = if (rawW > 0 && rawH > 0) {
-      val sampleSize = computeInSampleSize(rawW, rawH, targetMaxEdge)
-      val decodeOpts = BitmapFactory.Options().apply {
-        inSampleSize = sampleSize
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-      }
-      val pixelStream = context.contentResolver.openInputStream(uri)
-        ?: throw IllegalArgumentException("Unable to read selected image")
-      val bmp = pixelStream.use { inp ->
-        BitmapFactory.decodeStream(inp, null, decodeOpts)
-      }
-      bmp ?: decodeWithImageDecoder(context, uri, targetMaxEdge)
-        ?: throw IllegalArgumentException("Failed to decode image pixels")
-    } else {
-      decodeWithImageDecoder(context, uri, targetMaxEdge)
-        ?: throw IllegalArgumentException("Unsupported or corrupt image file")
-    }
-
-    var oriented: Bitmap = decoded
     try {
-      oriented = applyExifOrientation(decoded, orientation)
-      if (oriented !== decoded) {
-        decoded.recycle()
+      val (encoded, thumbSource) = encodeBoundedCleanBitmap(decoded, targetMaxEdge, maxBytes)
+      val thumbB64 = try {
+        generateThumbnailB64(thumbSource)
+      } finally {
+        if (thumbSource !== decoded && !thumbSource.isRecycled) {
+          thumbSource.recycle()
+        }
       }
-      val encoded = encodeBoundedCleanBitmap(oriented, targetMaxEdge, maxBytes)
-      val thumbB64 = generateThumbnailB64(oriented)
       return ProcessedImageResult(
         bytes = encoded.first,
         mime = encoded.second,
@@ -80,10 +55,46 @@ object MediaProcessor {
         thumbB64 = thumbB64,
       )
     } finally {
-      if (!oriented.isRecycled) {
-        oriented.recycle()
+      if (!decoded.isRecycled) {
+        decoded.recycle()
       }
     }
+  }
+
+  /**
+   * Uses ImageDecoder on API 28+ to read, EXIF-orient, and downsample the URI in a single pass.
+   * Falls back to BitmapFactory on API 26-27 or if ImageDecoder declines the source.
+   */
+  private fun decodeSinglePass(context: Context, uri: Uri, targetMaxEdge: Int): Bitmap? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val single = decodeWithImageDecoder(context, uri, targetMaxEdge)
+      if (single != null) return single
+    }
+    val orientation = readExifOrientation(context, uri)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    val boundsStream = context.contentResolver.openInputStream(uri)
+      ?: throw IllegalArgumentException("Unable to read selected image")
+    boundsStream.use { inp ->
+      BitmapFactory.decodeStream(inp, null, bounds)
+    }
+    val rawW = bounds.outWidth
+    val rawH = bounds.outHeight
+    if (rawW <= 0 || rawH <= 0) return null
+    val sampleSize = computeInSampleSize(rawW, rawH, targetMaxEdge)
+    val decodeOpts = BitmapFactory.Options().apply {
+      inSampleSize = sampleSize
+      inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    val pixelStream = context.contentResolver.openInputStream(uri)
+      ?: throw IllegalArgumentException("Unable to read selected image")
+    val bmp = pixelStream.use { inp ->
+      BitmapFactory.decodeStream(inp, null, decodeOpts)
+    } ?: return null
+    val oriented = applyExifOrientation(bmp, orientation)
+    if (oriented !== bmp) {
+      bmp.recycle()
+    }
+    return oriented
   }
 
   internal fun computeInSampleSize(rawW: Int, rawH: Int, targetMaxEdge: Int): Int {
@@ -125,8 +136,18 @@ object MediaProcessor {
     } finally {
       try {
         if (tempFile.exists()) {
-          val len = tempFile.length().toInt().coerceIn(0, 1024 * 1024)
-          if (len > 0) tempFile.writeBytes(ByteArray(len))
+          val len = tempFile.length().coerceAtMost(32L * 1024L * 1024L)
+          if (len > 0L) {
+            val zeros = ByteArray(minOf(len, 65_536L).toInt())
+            tempFile.outputStream().use { out ->
+              var remaining = len
+              while (remaining > 0L) {
+                val n = minOf(remaining, zeros.size.toLong()).toInt()
+                out.write(zeros, 0, n)
+                remaining -= n.toLong()
+              }
+            }
+          }
           tempFile.delete()
         }
       } catch (_: Exception) {
@@ -176,33 +197,55 @@ object MediaProcessor {
       Bitmap.CompressFormat.WEBP
     }
 
+  /**
+   * Adaptive size-targeted WebP compression that avoids brute-forcing up to 25 encodes.
+   * Preserves strict zero-EXIF/XMP verification on the final output bytes.
+   */
   private fun encodeBoundedCleanBitmap(
     source: Bitmap,
     initialMaxEdge: Int,
     maxBytes: Int,
-  ): Triple<ByteArray, String, Pair<Int, Int>> {
+  ): Pair<Triple<ByteArray, String, Pair<Int, Int>>, Bitmap> {
     val edges = listOf(initialMaxEdge, minOf(initialMaxEdge, 960), minOf(initialMaxEdge, 720), 512, 360)
       .distinct()
-    val qualities = listOf(82, 70, 58, 44, 32)
     val format = webpFormat()
+    val baos = ByteArrayOutputStream(minOf(maxBytes, 65_536))
 
-    for (edge in edges) {
+    var edgeIdx = 0
+    while (edgeIdx < edges.size) {
+      val edge = edges[edgeIdx]
       val scaled = downscaleToEdge(source, edge)
+      var keptForThumb = false
       try {
-        for (q in qualities) {
-          val baos = ByteArrayOutputStream()
-          // Bitmap.compress writes pure pixel-encoded WebP/JPEG with zero EXIF/GPS/XMP headers.
+        val qualities = intArrayOf(78, 58, 38)
+        for (qIdx in qualities.indices) {
+          val q = qualities[qIdx]
+          baos.reset()
+          // Bitmap.compress writes pure pixel-encoded WebP with zero EXIF/GPS/XMP headers.
           scaled.compress(format, q, baos)
           val bytes = baos.toByteArray()
           if (bytes.size <= maxBytes && !MediaAssembler.containsExifOrXmpMarkers(bytes)) {
-            return Triple(bytes, "image/webp", scaled.width to scaled.height)
+            keptForThumb = true
+            return Triple(bytes, "image/webp", scaled.width to scaled.height) to scaled
+          }
+          // Jump directly to a smaller edge when way over budget instead of burning CPU on low qualities.
+          if (qIdx == 0 && bytes.size > maxBytes * 2 && edgeIdx + 1 < edges.size) {
+            val ratio = kotlin.math.sqrt(maxBytes.toDouble() / bytes.size.toDouble())
+            val estEdge = (max(scaled.width, scaled.height) * ratio * 1.15).roundToInt()
+            var nextIdx = edgeIdx + 1
+            while (nextIdx + 1 < edges.size && edges[nextIdx] > estEdge) {
+              nextIdx += 1
+            }
+            edgeIdx = nextIdx - 1
+            break
           }
         }
       } finally {
-        if (scaled !== source && !scaled.isRecycled) {
+        if (!keptForThumb && scaled !== source && !scaled.isRecycled) {
           scaled.recycle()
         }
       }
+      edgeIdx += 1
     }
     throw IllegalArgumentException("Image exceeds ${maxBytes / 1024} KB limit after compression")
   }

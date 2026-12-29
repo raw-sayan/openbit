@@ -21,7 +21,9 @@ import io.openbit.media.MediaAssembler
 import io.openbit.media.MediaProcessor
 import io.openbit.media.MediaTempCache
 import io.openbit.media.MediaUploadPolicy
+import io.openbit.media.MediaUploadSpeedTracker
 import io.openbit.media.PreparedMediaUpload
+import io.openbit.media.UploadProgressUiState
 import io.openbit.media.VoiceAudioManager
 import io.openbit.media.VoicePlaybackUiState
 import io.openbit.media.VoiceRecordingUiState
@@ -32,9 +34,13 @@ import io.openbit.net.BleMeshTransport
 import io.openbit.net.CallSessionManager
 import io.openbit.net.CallTransportMode
 import io.openbit.net.CallUiState
+import io.openbit.net.ConnectivityClassifier
 import io.openbit.net.EmbeddedTorManager
+import io.openbit.net.NetworkMonitor
+import io.openbit.net.NetworkSnapshot
 import io.openbit.net.NostrMeshProtocol
 import io.openbit.net.NostrWrappedBlock
+import io.openbit.net.OfflineException
 import io.openbit.net.OnionRendezvousServer
 import io.openbit.net.OnionRendezvousState
 import io.openbit.net.RawBlock
@@ -46,19 +52,31 @@ import io.openbit.net.TorRuntime
 import io.openbit.net.TorState
 import io.openbit.net.TransportBackend
 import io.openbit.net.TransportClient
+import io.openbit.state.CachedSealedBlock
 import io.openbit.state.ChainEngine
 import io.openbit.state.ClientRateLimiter
 import io.openbit.state.DagLedger
 import io.openbit.state.DagNode
 import io.openbit.state.DecodedBlock
+import io.openbit.state.DeliveryState
 import io.openbit.state.FoldedChainState
 import io.openbit.state.GraceKey
+import io.openbit.state.OutboxManager
 import io.openbit.state.PayloadV2
 import io.openbit.state.PayloadV4
+import io.openbit.state.PendingEnvelopeRecord
 import io.openbit.state.RateLimitResult
+import io.openbit.state.ResumableUploadRecord
+import io.openbit.state.SealedUploadChunk
 import io.openbit.state.SettlementEntry
+import io.openbit.state.UploadPhase
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,7 +85,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -123,7 +143,8 @@ data class VaultSession(
   val bundle: RoomBundle,
   val identity: IdentityKeys,
   val alias: String,
-  val transport: TransportClient,
+  val transport: TransportClient?,
+  val backend: TransportBackend = TransportBackend.NOSTR_MESH,
 )
 
 data class NoticeBanner(
@@ -202,6 +223,14 @@ data class MainUiState(
   val onionRendezvousState: OnionRendezvousState = OnionRendezvousState.Idle,
   val decryptedMedia: Map<String, DecryptedMediaBlob> = emptyMap(),
   val mediaUploadProgress: Pair<Int, Int>? = null,
+  val uploadProgress: UploadProgressUiState? = null,
+  val networkSnapshot: NetworkSnapshot = NetworkSnapshot(),
+  val connectivityBanner: String? = null,
+  val relaysUnreachable: Boolean = false,
+  val outboxItems: List<PendingEnvelopeRecord> = emptyList(),
+  val outboxPendingCount: Int = 0,
+  val pendingCustomRelayBlocks: List<DecodedBlock> = emptyList(),
+  val resumableUploads: List<ResumableUploadRecord> = emptyList(),
   val voiceRecording: VoiceRecordingUiState = VoiceRecordingUiState(),
   val voicePlayback: VoicePlaybackUiState = VoicePlaybackUiState(),
   val callState: CallUiState = CallUiState.Idle,
@@ -309,7 +338,23 @@ class MainViewModel internal constructor(
   private var backgroundedAtMs: Long? = null
   private var pollJob: Job? = null
   private var ttlJob: Job? = null
+  private var outboxDrainJob: Job? = null
+  private var outboxRetryJob: Job? = null
+  private var activeUploadJob: Job? = null
+  private var activeUploadId: String? = null
+  private val cancelledUploadIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+  private val customRelayPendingLock = Any()
+  private val customRelayPendingByQueueId = LinkedHashMap<String, DecodedBlock>()
+  private var syncWakeSignal: CompletableDeferred<Unit> = CompletableDeferred()
+  private var consecutiveRelayFailures = 0
+  private var lastOnlineState = false
   private val syncMutex = Mutex()
+  private val transportInitMutex = Mutex()
+  private val outboxDrainMutex = Mutex()
+  private val networkMonitor = NetworkMonitor(application)
+  private val outboxManager = OutboxManager.createAndroidDefault(application, autoLoad = false)
+  private val outboxLoaded = CompletableDeferred<Unit>()
+  private val uploadSpeedTracker = MediaUploadSpeedTracker()
   private var onionRendezvousServer: OnionRendezvousServer? = null
   private val bleMeshTransport = BleMeshTransport(application) { assembled ->
     handleBleAssembledBlock(assembled)
@@ -324,14 +369,129 @@ class MainViewModel internal constructor(
   companion object {
     private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack", "dag_sync")
     private const val BACKGROUND_AUTO_LOCK_MS = 30_000L
-    private const val TOR_BOOTSTRAP_TIMEOUT_MS = 45_000L
+    private const val TOR_BOOTSTRAP_TIMEOUT_MS = 25_000L
+    private const val ACTIVE_POLL_INTERVAL_MS = 2_500L
+    private const val MAX_BACKOFF_POLL_MS = 30_000L
+    private const val OFFLINE_POLL_IDLE_MS = 10_000L
+  }
+
+  private fun recomputeConnectivityBanner(state: MainUiState): String? =
+    ConnectivityClassifier.describeStatus(
+      snapshot = state.networkSnapshot,
+      bleMeshEnabled = state.transportSettings.bleMeshEnabled,
+      bleStatus = state.bleStatus,
+      torMode = state.transportSettings.torMode,
+      torState = state.torState,
+      relaysUnreachable = state.relaysUnreachable,
+      healthyRelays = state.nostrHealthyRelays,
+      totalRelays = state.nostrTotalRelays,
+      isNostrBackend = state.transportSettings.effectiveBackend == TransportBackend.NOSTR_MESH,
+    )
+
+  private fun updateUiWithBanner(transform: (MainUiState) -> MainUiState) {
+    _uiState.update { cur ->
+      val next = transform(cur)
+      next.copy(connectivityBanner = recomputeConnectivityBanner(next))
+    }
+  }
+
+  private fun wakeSyncLoop() {
+    val sig = syncWakeSignal
+    syncWakeSignal = CompletableDeferred()
+    sig.complete(Unit)
+  }
+
+  private fun refreshOutboxUi(roomFp: String? = session?.bundle?.fingerprint) {
+    val roomItems = if (roomFp != null) outboxManager.getEnvelopesForRoom(roomFp) else emptyList()
+    val roomUploads = if (roomFp != null) outboxManager.getResumableUploadsForRoom(roomFp) else emptyList()
+    val totalPending = outboxManager.getPendingCountAllRooms()
+    val pendingCustom = synchronized(customRelayPendingLock) {
+      if (roomFp == null) {
+        emptyList()
+      } else {
+        val activeIds = roomItems
+          .filter { it.state != DeliveryState.SENT && it.state != DeliveryState.DELIVERED }
+          .mapTo(HashSet()) { it.queueId }
+        val iter = customRelayPendingByQueueId.entries.iterator()
+        while (iter.hasNext()) {
+          if (iter.next().key !in activeIds) iter.remove()
+        }
+        customRelayPendingByQueueId.values.toList()
+      }
+    }
+    _uiState.update {
+      it.copy(
+        outboxItems = roomItems,
+        outboxPendingCount = totalPending,
+        pendingCustomRelayBlocks = pendingCustom,
+        resumableUploads = roomUploads,
+      )
+    }
   }
 
   init {
-    mediaTempCache.wipeAll()
+    networkMonitor.start()
+    val initialSnap = networkMonitor.snapshot.value
+    lastOnlineState = initialSnap.hasValidatedInternet
+    updateUiWithBanner { it.copy(networkSnapshot = initialSnap) }
+
+    // Keep cold startup free of blocking disk I/O on the main thread; do not gate
+    // room entry behind temp-cache cleanup.
+    viewModelScope.launch(Dispatchers.IO) {
+      outboxManager.reloadAndRecover()
+      outboxLoaded.complete(Unit)
+      refreshOutboxUi(session?.bundle?.fingerprint)
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      mediaTempCache.wipeAll()
+    }
+
+    viewModelScope.launch {
+      networkMonitor.snapshot.collect { snap ->
+        val wasOnline = lastOnlineState
+        lastOnlineState = snap.hasValidatedInternet
+        updateUiWithBanner { st ->
+          st.copy(
+            networkSnapshot = snap,
+            relaysUnreachable = if (!snap.hasValidatedInternet) false else st.relaysUnreachable,
+          )
+        }
+        val settings = _uiState.value.transportSettings
+        if (snap.hasValidatedInternet && !wasOnline) {
+          consecutiveRelayFailures = 0
+          if (settings.torMode == TorMode.BUILTIN &&
+            (torRuntime.state.value is TorState.Stopped || torRuntime.state.value is TorState.Error)
+          ) {
+            if (settings.torBridgeMode != TorBridgeMode.OFF) {
+              torRuntime.configureBridges(settings.torBridgeConfig)
+            }
+            torRuntime.start()
+          }
+          val active = session
+          if (active != null) {
+            outboxManager.resetRetryableForOnline(active.bundle.fingerprint)
+            refreshOutboxUi(active.bundle.fingerprint)
+            wakeSyncLoop()
+            scheduleOutboxDrain()
+            autoResumePausedUploads()
+          }
+        } else if (!snap.hasValidatedInternet && wasOnline) {
+          val upId = activeUploadId
+          if (upId != null) {
+            activeUploadJob?.cancel(CancellationException("Offline"))
+          }
+        }
+      }
+    }
+
     viewModelScope.launch {
       torRuntime.state.collect { st ->
-        _uiState.update { it.copy(torState = st) }
+        updateUiWithBanner { it.copy(torState = st) }
+        if (st is TorState.Ready && session != null && networkMonitor.hasValidatedInternet()) {
+          wakeSyncLoop()
+          scheduleOutboxDrain()
+          autoResumePausedUploads()
+        }
       }
     }
     viewModelScope.launch {
@@ -341,7 +501,7 @@ class MainViewModel internal constructor(
     }
     viewModelScope.launch {
       bleMeshTransport.status.collect { st ->
-        _uiState.update { it.copy(bleStatus = st) }
+        updateUiWithBanner { it.copy(bleStatus = st) }
       }
     }
     viewModelScope.launch {
@@ -372,7 +532,9 @@ class MainViewModel internal constructor(
       if (initialSettings.torBridgeMode != TorBridgeMode.OFF) {
         torRuntime.configureBridges(initialSettings.torBridgeConfig)
       }
-      torRuntime.start()
+      if (initialSnap.hasValidatedInternet) {
+        torRuntime.start()
+      }
     }
     refreshBlePrerequisiteStatus()
   }
@@ -387,12 +549,39 @@ class MainViewModel internal constructor(
     }
   }
 
+  private fun isNetworkReadyForSettings(settings: TransportSettings): Boolean {
+    if (isLoopbackRelay(settings.relayUrl)) return true
+    if (settings.torMode == TorMode.DIRECT && settings.relayUrl.isNotBlank() &&
+      TransportClient.isPrivateLanUrl(settings.relayUrl)
+    ) {
+      val snap = networkMonitor.snapshot.value
+      if (snap.hasNetwork && (
+          snap.transport == io.openbit.net.NetworkTransportType.WIFI ||
+            snap.transport == io.openbit.net.NetworkTransportType.ETHERNET
+          )
+      ) {
+        return true
+      }
+    }
+    if (settings.effectiveBackend == TransportBackend.NOSTR_MESH &&
+      settings.nostrRelays.any { NostrMeshProtocol.isLoopbackUrl(it) }
+    ) {
+      return true
+    }
+    return networkMonitor.hasValidatedInternet()
+  }
+
   private suspend fun resolveActiveProxy(
     settings: TransportSettings = _uiState.value.transportSettings,
     onWaiting: ((String) -> Unit)? = null,
   ): String {
     if (isLoopbackRelay(settings.relayUrl) && settings.torMode != TorMode.EXTERNAL_PROXY) {
       return ""
+    }
+    if (!isNetworkReadyForSettings(settings)) {
+      throw OfflineException(
+        _uiState.value.connectivityBanner ?: "Offline — no validated internet connection",
+      )
     }
     return when (settings.torMode) {
       TorMode.DIRECT -> ""
@@ -428,6 +617,38 @@ class MainViewModel internal constructor(
     }
   }
 
+  private suspend fun ensureActiveTransportReady(active: VaultSession): TransportClient? {
+    active.transport?.let { return it }
+    return transportInitMutex.withLock {
+      val cur = session ?: return@withLock null
+      if (cur.bundle.fingerprint != active.bundle.fingerprint) return@withLock cur.transport
+      cur.transport?.let { return@withLock it }
+      val settings = _uiState.value.transportSettings
+      val proxy = try {
+        resolveActiveProxy(settings)
+      } catch (_: Exception) {
+        return@withLock null
+      }
+      val built = buildTransportClient(settings, proxy)
+      val latest = session ?: run {
+        built.close()
+        return@withLock null
+      }
+      if (latest.bundle.fingerprint != active.bundle.fingerprint) {
+        built.close()
+        return@withLock null
+      }
+      session = latest.copy(transport = built)
+      updateUiWithBanner {
+        it.copy(
+          modeLabel = built.modeLabel,
+          nostrTotalRelays = built.nostrMesh?.relays?.size ?: it.nostrTotalRelays,
+        )
+      }
+      built
+    }
+  }
+
   @Volatile private var externalPickerLaunchedAtMs: Long = 0L
 
   fun markExternalPickerLaunched() {
@@ -439,12 +660,22 @@ class MainViewModel internal constructor(
   }
 
   fun onAppForegrounded() {
+    val snap = networkMonitor.refresh()
+    lastOnlineState = snap.hasValidatedInternet
+    updateUiWithBanner { it.copy(networkSnapshot = snap) }
     if (_uiState.value.transportSettings.torMode == TorMode.BUILTIN &&
+      snap.hasValidatedInternet &&
       torRuntime.state.value is TorState.Stopped
     ) {
       torRuntime.start()
     }
     refreshBlePrerequisiteStatus()
+    if (session != null && snap.hasValidatedInternet) {
+      consecutiveRelayFailures = 0
+      wakeSyncLoop()
+      scheduleOutboxDrain()
+      autoResumePausedUploads()
+    }
     val bgAt = backgroundedAtMs ?: return
     backgroundedAtMs = null
     val pickerMs = externalPickerLaunchedAtMs
@@ -543,6 +774,7 @@ class MainViewModel internal constructor(
       esploraMirrors = settings.esploraMirrors,
       electrumUrl = settings.electrumUrl,
       btcRpcUrl = settings.btcRpcUrl,
+      onlineCheck = { isNetworkReadyForSettings(settings) },
     )
 
   private fun refreshBlePrerequisiteStatus() {
@@ -985,12 +1217,23 @@ class MainViewModel internal constructor(
   }
 
   fun nukeAll() {
+    activeUploadJob?.cancel()
+    activeUploadJob = null
+    activeUploadId = null
+    cancelledUploadIds.clear()
+    outboxRetryJob?.cancel()
+    outboxRetryJob = null
+    outboxDrainJob?.cancel()
+    outboxDrainJob = null
+    synchronized(customRelayPendingLock) { customRelayPendingByQueueId.clear() }
     bleMeshTransport.stop()
     onionRendezvousServer?.stop()
     onionRendezvousServer = null
     voiceAudioManager.wipeAll()
     mediaTempCache.wipeAll()
     callSessionManager.wipeAll()
+    outboxManager.wipeAll()
+    outboxLoaded.complete(Unit)
     rateLimiter.reset()
     userSetExplicitTtl = false
     clearPendingCameraFile()
@@ -1000,7 +1243,7 @@ class MainViewModel internal constructor(
     }
     torRuntime.wipeCache()
     prefs.edit().clear().commit()
-    _uiState.update { it.copy(transportSettings = TransportSettings(), onboardingDone = false) }
+    _uiState.update { it.copy(transportSettings = TransportSettings(), onboardingDone = false, outboxItems = emptyList(), outboxPendingCount = 0, pendingCustomRelayBlocks = emptyList(), resumableUploads = emptyList(), uploadProgress = null) }
     panicLock()
   }
 
@@ -1056,7 +1299,9 @@ class MainViewModel internal constructor(
       if (nextSettings.torBridgeMode != TorBridgeMode.OFF) {
         torRuntime.configureBridges(nextSettings.torBridgeConfig)
       }
-      torRuntime.start()
+      if (networkMonitor.hasValidatedInternet()) {
+        torRuntime.start()
+      }
     } else {
       torRuntime.stop()
     }
@@ -1095,6 +1340,22 @@ class MainViewModel internal constructor(
 
   private fun applyTorModeToActiveSession(settings: TransportSettings) {
     val active = session ?: return
+    // Fail-closed: immediately drop any existing DIRECT transport before waiting for Tor/proxy,
+    // so an offline switch or failed bootstrap can never keep leaking over clearnet.
+    if (settings.torMode != TorMode.DIRECT) {
+      val prev = active.transport
+      if (prev != null && prev.proxyUrl.isEmpty() && !isLoopbackRelay(prev.relayUrl)) {
+        prev.close()
+        session = active.copy(transport = null)
+        updateUiWithBanner {
+          it.copy(
+            modeLabel = if (settings.torMode == TorMode.BUILTIN) "nostr+tor" else "nostr+proxy",
+            nostrHealthyRelays = 0,
+            relaysUnreachable = false,
+          )
+        }
+      }
+    }
     viewModelScope.launch {
       try {
         if (settings.torMode == TorMode.BUILTIN) {
@@ -1108,12 +1369,14 @@ class MainViewModel internal constructor(
           newTransport.close()
           return@launch
         }
-        cur.transport.close()
+        cur.transport?.close()
         session = cur.copy(transport = newTransport)
-        _uiState.update {
+        consecutiveRelayFailures = 0
+        updateUiWithBanner {
           it.copy(
             modeLabel = newTransport.modeLabel,
             nostrTotalRelays = newTransport.nostrMesh?.relays?.size ?: 0,
+            relaysUnreachable = false,
             notice = NoticeBanner(
               if (newTransport.proxyUrl.isEmpty() && !isLoopbackRelay(newTransport.relayUrl)) {
                 "Tor OFF (Direct mode — IP visible to relays/Mempool)"
@@ -1124,6 +1387,9 @@ class MainViewModel internal constructor(
             ),
           )
         }
+        wakeSyncLoop()
+        scheduleOutboxDrain()
+        autoResumePausedUploads()
       } catch (e: Exception) {
         _uiState.update {
           it.copy(notice = NoticeBanner(e.message ?: "Tor switch failed", true))
@@ -1310,10 +1576,10 @@ class MainViewModel internal constructor(
     _uiState.update {
       it.copy(
         connecting = true,
-        dialStatus = if (settings.torMode == TorMode.BUILTIN && torRuntime.state.value !is TorState.Ready) {
+        dialStatus = if (isNostrBackend) {
+          "Opening encrypted room…"
+        } else if (settings.torMode == TorMode.BUILTIN && torRuntime.state.value !is TorState.Ready) {
           "Connecting privately via Tor…"
-        } else if (isNostrBackend) {
-          "Connecting to Nostr mesh…"
         } else {
           "Checking channel…"
         },
@@ -1323,16 +1589,10 @@ class MainViewModel internal constructor(
     viewModelScope.launch {
       var client: TransportClient? = null
       try {
-        val activeProxy = resolveActiveProxy(settings) { statusMsg ->
-          _uiState.update { it.copy(dialStatus = statusMsg) }
-        }
-        client = buildTransportClient(settings, activeProxy)
-
-        if (client.isNostrMesh) {
+        if (isNostrBackend) {
           val isHighEntropy = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE).matches(phrase.trim()) ||
             phrase.trim().split(Regex("\\s+")).size >= 12
           if (cleanPrefill.isEmpty() && !isHighEntropy) {
-            client.close()
             _uiState.update {
               it.copy(
                 connecting = false,
@@ -1346,13 +1606,32 @@ class MainViewModel internal constructor(
                   gateSupported = false,
                   kdfVersion = 4,
                   kdfSalt = kdfSalt.ifEmpty { null },
+                  shareableSecret = shareableSecret,
                 ),
               )
             }
             return@launch
           }
+          // Offline-first & fail-closed: only build Tor/Nostr client immediately if ready now.
+          // Otherwise enter room locally (cache + outbox + BLE mesh) with transport = null.
+          val readyClient = when (settings.torMode) {
+            TorMode.DIRECT -> buildTransportClient(settings, "")
+            TorMode.EXTERNAL_PROXY -> if (isNetworkReadyForSettings(settings)) {
+              buildTransportClient(settings, settings.proxyUrl)
+            } else {
+              null
+            }
+            TorMode.BUILTIN -> {
+              val ts = torRuntime.state.value
+              if (ts is TorState.Ready && isNetworkReadyForSettings(settings)) {
+                buildTransportClient(settings, ts.proxyUrl)
+              } else {
+                null
+              }
+            }
+          }
           enterNostrMeshRoom(
-            client = client,
+            client = readyClient,
             phrase = phrase,
             label = label,
             passcode = cleanPrefill,
@@ -1362,6 +1641,11 @@ class MainViewModel internal constructor(
           )
           return@launch
         }
+
+        val activeProxy = resolveActiveProxy(settings) { statusMsg ->
+          _uiState.update { it.copy(dialStatus = statusMsg) }
+        }
+        client = buildTransportClient(settings, activeProxy)
 
         _uiState.update { it.copy(dialStatus = "Checking channel…") }
         val gateId = CryptoEngine.computeGateId(phrase)
@@ -1425,7 +1709,7 @@ class MainViewModel internal constructor(
   }
 
   private suspend fun enterNostrMeshRoom(
-    client: TransportClient,
+    client: TransportClient?,
     phrase: String,
     label: String,
     passcode: String,
@@ -1433,6 +1717,7 @@ class MainViewModel internal constructor(
     shareableSecret: String?,
     kdfSalt: String = "",
   ) {
+    outboxLoaded.await()
     val bundle = withContext(Dispatchers.Default) {
       CryptoEngine.deriveRoomBundle(phrase, pin = passcode, version = "v4", saltHex = kdfSalt)
     }
@@ -1449,6 +1734,12 @@ class MainViewModel internal constructor(
       height = 0L,
     )
 
+    activeUploadJob?.cancel()
+    activeUploadJob = null
+    activeUploadId = null
+    outboxRetryJob?.cancel()
+    outboxRetryJob = null
+    synchronized(customRelayPendingLock) { customRelayPendingByQueueId.clear() }
     session?.transport?.close()
     session?.bundle?.wipe()
     session?.identity?.wipe()
@@ -1461,11 +1752,10 @@ class MainViewModel internal constructor(
     dagLedger.wipe()
     requestedDagParents.clear()
     respondedDagRequests.clear()
-    session = VaultSession(room, bundle, identity, alias, client)
+    session = VaultSession(room, bundle, identity, alias, client, TransportBackend.NOSTR_MESH)
     graceKey = null
     decodedHistory.clear()
     seenIds.clear()
-    failedDecryptEpoch.clear()
     failedDecryptEpoch.clear()
     lastHeight = 0L
     nostrSinceSec = 0L
@@ -1477,6 +1767,7 @@ class MainViewModel internal constructor(
     forgedSigCount = 0
     sentSinceRekey = 0
     rekeyInFlight = false
+    consecutiveRelayFailures = 0
 
     val loadedNwc = withContext(Dispatchers.IO) {
       try {
@@ -1486,9 +1777,16 @@ class MainViewModel internal constructor(
       }
     }
     nwcConfig = loadedNwc
-    val relayCount = client.nostrMesh?.relays?.size ?: 0
+    val settings = _uiState.value.transportSettings
+    val relayCount = client?.nostrMesh?.relays?.size ?: settings.nostrRelays.size
+    val onlineNow = isNetworkReadyForSettings(settings)
+    val initialModeLabel = client?.modeLabel ?: when (settings.torMode) {
+      TorMode.BUILTIN -> "nostr+tor"
+      TorMode.EXTERNAL_PROXY -> "nostr+proxy"
+      TorMode.DIRECT -> "nostr-mesh"
+    }
 
-    _uiState.update {
+    updateUiWithBanner {
       it.copy(
         unlocked = true,
         connecting = false,
@@ -1501,11 +1799,16 @@ class MainViewModel internal constructor(
         epoch = bundle.epoch,
         alias = alias,
         pubFp = identity.pubFp,
-        modeLabel = client.modeLabel,
+        modeLabel = initialModeLabel,
         nostrTotalRelays = relayCount,
-        nostrHealthyRelays = relayCount,
+        nostrHealthyRelays = 0,
+        relaysUnreachable = false,
         totalHeight = 0L,
         folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias, verifiedPeers = verifiedPeers),
+        decryptedMedia = emptyMap(),
+        mediaUploadProgress = null,
+        uploadProgress = null,
+        pendingCustomRelayBlocks = emptyList(),
         nwc = if (loadedNwc != null) {
           NwcUiState(
             connected = true,
@@ -1515,27 +1818,118 @@ class MainViewModel internal constructor(
         } else {
           NwcUiState()
         },
-        notice = NoticeBanner(
-          if (client.proxyUrl.isEmpty()) {
-            "Connected via ${client.modeLabel} ($relayCount relays · DIRECT — IP visible)"
-          } else {
-            "Connected via ${client.modeLabel} ($relayCount relays · AES-256-GCM · P-256)"
-          },
-          isError = client.proxyUrl.isEmpty(),
-        ),
+        notice = when {
+          !onlineNow -> NoticeBanner(
+            ConnectivityClassifier.describeStatus(
+              snapshot = networkMonitor.snapshot.value,
+              bleMeshEnabled = settings.bleMeshEnabled,
+              bleStatus = it.bleStatus,
+              torMode = settings.torMode,
+              torState = it.torState,
+              isNostrBackend = true,
+            ) ?: "Opened offline — messages will queue until internet returns",
+            isError = true,
+          )
+          client != null && client.proxyUrl.isEmpty() -> NoticeBanner(
+            "Connected via ${client.modeLabel} ($relayCount relays · DIRECT — IP visible)",
+            isError = true,
+          )
+          client != null -> NoticeBanner(
+            "Room ready via ${client.modeLabel} ($relayCount relays · AES-256-GCM · P-256)",
+          )
+          else -> NoticeBanner(
+            "Room ready locally · connecting via Tor in background…",
+          )
+        },
       )
     }
 
-    startLoops()
-    maybeStartBleMeshForActiveSession()
-    viewModelScope.launch {
-      val price = client.fetchBtcPriceUsd()
-      if (price != null) {
-        _uiState.update { it.copy(btcUsd = price) }
+    // Immediately load encrypted cached blocks & persistent outbox for offline-first rendering.
+    val cachedBlocks = withContext(Dispatchers.IO) {
+      outboxManager.loadCachedSealedBlocks(bundle.fingerprint)
+    }
+    val pendingForRoom = withContext(Dispatchers.IO) {
+      outboxManager.getEnvelopesForRoom(bundle.fingerprint)
+    }
+    val knownFromNet = ArrayList<NostrWrappedBlock>(cachedBlocks.size + pendingForRoom.size)
+    val unsentLocal = ArrayList<NostrWrappedBlock>()
+    val seenHydrate = HashSet<String>()
+    for (c in cachedBlocks) {
+      if (seenHydrate.add(c.innerHash)) {
+        knownFromNet.add(
+          NostrWrappedBlock(
+            innerHash = c.innerHash,
+            ciphertext = c.ciphertext,
+            iv = c.iv,
+            createdAtSec = c.createdAtSec,
+            eventId = c.innerHash,
+            outerPubkey = "",
+          ),
+        )
       }
     }
-    if (loadedNwc != null) {
-      refreshNwcBalance()
+    for (p in pendingForRoom) {
+      if (seenHydrate.add(p.innerHash)) {
+        val wrapped = NostrWrappedBlock(
+          innerHash = p.innerHash,
+          ciphertext = p.ciphertext,
+          iv = p.iv,
+          createdAtSec = p.createdAtMs / 1000L,
+          eventId = p.innerHash,
+          outerPubkey = "",
+        )
+        if (p.state == DeliveryState.SENT || p.state == DeliveryState.DELIVERED) {
+          knownFromNet.add(wrapped)
+        } else {
+          unsentLocal.add(wrapped)
+        }
+      }
+    }
+    if (knownFromNet.isNotEmpty() && session?.bundle?.fingerprint == bundle.fingerprint) {
+      syncMutex.withLock {
+        processNostrWrappedBlocks(
+          knownFromNet,
+          fromBle = false,
+          persistToCache = false,
+          markKnownOnBle = true,
+          allowBleBroadcast = false,
+        )
+      }
+    }
+    if (unsentLocal.isNotEmpty() && session?.bundle?.fingerprint == bundle.fingerprint) {
+      syncMutex.withLock {
+        processNostrWrappedBlocks(
+          unsentLocal,
+          fromBle = false,
+          persistToCache = false,
+          markKnownOnBle = false,
+          allowBleBroadcast = false,
+        )
+      }
+    }
+    session?.let { cur ->
+      withContext(Dispatchers.IO) {
+        outboxManager.failStaleEpochItems(cur.bundle.fingerprint, cur.bundle.epoch)
+      }
+    }
+    refreshOutboxUi(bundle.fingerprint)
+
+    startLoops()
+    maybeStartBleMeshForActiveSession()
+    if (onlineNow) {
+      scheduleOutboxDrain()
+      autoResumePausedUploads()
+      viewModelScope.launch {
+        val active = session ?: return@launch
+        val ready = ensureActiveTransportReady(active) ?: return@launch
+        val price = ready.fetchBtcPriceUsd()
+        if (price != null) {
+          _uiState.update { it.copy(btcUsd = price) }
+        }
+      }
+      if (loadedNwc != null) {
+        refreshNwcBalance()
+      }
     }
   }
 
@@ -1580,19 +1974,26 @@ class MainViewModel internal constructor(
     _uiState.update { it.copy(gatePrompt = prompt.copy(submitting = true, error = null)) }
 
     viewModelScope.launch {
-      val client = try {
-        val activeProxy = resolveActiveProxy(settings)
-        buildTransportClient(settings, activeProxy)
-      } catch (e: Exception) {
-        _uiState.update {
-          it.copy(gatePrompt = prompt.copy(submitting = false, error = e.message ?: "Invalid transport"))
+      if (settings.effectiveBackend == TransportBackend.NOSTR_MESH) {
+        val readyClient = when (settings.torMode) {
+          TorMode.DIRECT -> buildTransportClient(settings, "")
+          TorMode.EXTERNAL_PROXY -> if (isNetworkReadyForSettings(settings)) {
+            buildTransportClient(settings, settings.proxyUrl)
+          } else {
+            null
+          }
+          TorMode.BUILTIN -> {
+            val ts = torRuntime.state.value
+            if (ts is TorState.Ready && isNetworkReadyForSettings(settings)) {
+              buildTransportClient(settings, ts.proxyUrl)
+            } else {
+              null
+            }
+          }
         }
-        return@launch
-      }
-      if (client.isNostrMesh) {
         try {
           enterNostrMeshRoom(
-            client = client,
+            client = readyClient,
             phrase = prompt.phrase,
             label = prompt.label,
             passcode = cleanPass,
@@ -1601,10 +2002,19 @@ class MainViewModel internal constructor(
             kdfSalt = prompt.kdfSalt.orEmpty(),
           )
         } catch (e: Exception) {
-          client.close()
+          readyClient?.close()
           _uiState.update {
             it.copy(gatePrompt = it.gatePrompt?.copy(submitting = false, error = e.message ?: "Connection failed"))
           }
+        }
+        return@launch
+      }
+      val client = try {
+        val activeProxy = resolveActiveProxy(settings)
+        buildTransportClient(settings, activeProxy)
+      } catch (e: Exception) {
+        _uiState.update {
+          it.copy(gatePrompt = prompt.copy(submitting = false, error = e.message ?: "Invalid transport"))
         }
         return@launch
       }
@@ -1722,7 +2132,31 @@ class MainViewModel internal constructor(
       dagLedger.wipe()
       requestedDagParents.clear()
       respondedDagRequests.clear()
-      session = VaultSession(room, creds.bundle, identity, alias, client)
+      activeUploadJob?.cancel()
+      activeUploadJob = null
+      activeUploadId = null
+      outboxRetryJob?.cancel()
+      outboxRetryJob = null
+      synchronized(customRelayPendingLock) { customRelayPendingByQueueId.clear() }
+      session = VaultSession(room, creds.bundle, identity, alias, client, client.effectiveBackend)
+      outboxLoaded.await()
+      val customPending = withContext(Dispatchers.IO) {
+        outboxManager.getEnvelopesForRoom(creds.bundle.fingerprint)
+          .filter { it.state != DeliveryState.SENT && it.state != DeliveryState.DELIVERED }
+      }
+      if (customPending.isNotEmpty()) {
+        val activeCustom = session
+        if (activeCustom != null) {
+          for (rec in customPending) {
+            decryptCustomRelayPreview(activeCustom, rec)?.let { preview ->
+              synchronized(customRelayPendingLock) {
+                customRelayPendingByQueueId[rec.queueId] = preview
+              }
+            }
+          }
+        }
+      }
+      refreshOutboxUi(creds.bundle.fingerprint)
       graceKey = null
       decodedHistory.clear()
       seenIds.clear()
@@ -1734,6 +2168,7 @@ class MainViewModel internal constructor(
       forgedSigCount = 0
       sentSinceRekey = 0
       rekeyInFlight = false
+      consecutiveRelayFailures = 0
 
       val loadedNwc = withContext(Dispatchers.IO) {
         try {
@@ -1744,7 +2179,7 @@ class MainViewModel internal constructor(
       }
       nwcConfig = loadedNwc
 
-      _uiState.update {
+      updateUiWithBanner {
         it.copy(
           unlocked = true,
           connecting = false,
@@ -1758,10 +2193,12 @@ class MainViewModel internal constructor(
           alias = alias,
           pubFp = identity.pubFp,
           modeLabel = client.modeLabel,
+          relaysUnreachable = false,
           totalHeight = room.height,
           folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias, verifiedPeers = verifiedPeers),
           decryptedMedia = emptyMap(),
           mediaUploadProgress = null,
+          uploadProgress = null,
           nwc = if (loadedNwc != null) {
             NwcUiState(
               connected = true,
@@ -1783,6 +2220,10 @@ class MainViewModel internal constructor(
 
       startLoops()
       maybeStartBleMeshForActiveSession()
+      if (isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+        scheduleOutboxDrain()
+        autoResumePausedUploads()
+      }
       viewModelScope.launch {
         val price = client.fetchBtcPriceUsd()
         if (price != null) {
@@ -1822,17 +2263,36 @@ class MainViewModel internal constructor(
 
     pollJob = viewModelScope.launch {
       while (isActive && session != null) {
-        pullOnce()
-        delay(2000L)
+        val settings = _uiState.value.transportSettings
+        val ready = isNetworkReadyForSettings(settings)
+        if (ready) {
+          pullOnce()
+        }
+        val waitMs = when {
+          !isNetworkReadyForSettings(_uiState.value.transportSettings) -> OFFLINE_POLL_IDLE_MS
+          consecutiveRelayFailures > 0 -> minOf(
+            MAX_BACKOFF_POLL_MS,
+            ACTIVE_POLL_INTERVAL_MS shl minOf(consecutiveRelayFailures, 4),
+          )
+          else -> ACTIVE_POLL_INTERVAL_MS
+        }
+        val wake = syncWakeSignal
+        kotlinx.coroutines.withTimeoutOrNull(waitMs) { wake.await() }
       }
     }
 
     ttlJob = viewModelScope.launch {
       while (isActive && session != null) {
         delay(1000L)
+        val now = System.currentTimeMillis()
+        val expiredOutbox = withContext(Dispatchers.IO) {
+          outboxManager.purgeExpired(now)
+        }
+        if (expiredOutbox > 0) {
+          refreshOutboxUi(session?.bundle?.fingerprint)
+        }
         syncMutex.withLock {
           val s = session ?: return@withLock
-          val now = System.currentTimeMillis()
           val hasActiveDrop = decodedHistory.any { b ->
             val ttl = b.ttl ?: 0
             ttl > 0 && !b.burnedLocally
@@ -1881,8 +2341,9 @@ class MainViewModel internal constructor(
       } ?: return@launch
 
       val (active, item) = openedItem
-      if (active.transport.isNostrMesh) {
-        val mesh = active.transport.nostrMesh
+      val transport = active.transport
+      if (transport != null && transport.isNostrMesh) {
+        val mesh = transport.nostrMesh
         var bridged = false
         if (mesh != null) {
           try {
@@ -1894,6 +2355,8 @@ class MainViewModel internal constructor(
         if (!bridged) {
           bleMeshTransport.queuePendingBridge(item.ciphertext, item.iv, assembled.expiresAtMs)
         }
+      } else {
+        bleMeshTransport.queuePendingBridge(item.ciphertext, item.iv, assembled.expiresAtMs)
       }
     }
   }
@@ -1901,6 +2364,9 @@ class MainViewModel internal constructor(
   private suspend fun processNostrWrappedBlocks(
     blocks: List<NostrWrappedBlock>,
     fromBle: Boolean = false,
+    persistToCache: Boolean = true,
+    markKnownOnBle: Boolean = true,
+    allowBleBroadcast: Boolean = true,
   ): List<NostrWrappedBlock> {
     val active = session ?: return emptyList()
     val nowMs = System.currentTimeMillis()
@@ -2015,7 +2481,8 @@ class MainViewModel internal constructor(
         }
       }
       val selfFpLower = curSession.identity.pubFp.lowercase(Locale.US)
-      val mesh = curSession.transport.nostrMesh
+      val mesh = curSession.transport?.nostrMesh
+      val cacheBatch = if (persistToCache) ArrayList<CachedSealedBlock>() else null
       for (b in decoded.blocks) {
         if (!b.sigValid) forgedSigCount += 1
         seenIds.add(b.id)
@@ -2041,9 +2508,21 @@ class MainViewModel internal constructor(
           if (rawRow != null) {
             val isNotExpired = b.expiresAtMs == null || nowMs < b.expiresAtMs
             if (isNotExpired) {
+              cacheBatch?.add(
+                CachedSealedBlock(
+                  roomFp = curSession.bundle.fingerprint,
+                  innerHash = b.id,
+                  ciphertext = rawRow.ciphertext,
+                  iv = rawRow.iv,
+                  createdAtSec = (ChainEngine.parseIsoMillis(b.createdAt) ?: nowMs) / 1000L,
+                  expiresAtMs = b.expiresAtMs,
+                ),
+              )
               if (!fromBle) {
-                bleMeshTransport.markKnownFromInternet(rawRow.ciphertext, rawRow.iv)
-                if (_uiState.value.transportSettings.bleMeshEnabled) {
+                if (markKnownOnBle) {
+                  bleMeshTransport.markKnownFromInternet(rawRow.ciphertext, rawRow.iv)
+                }
+                if (allowBleBroadcast && _uiState.value.transportSettings.bleMeshEnabled) {
                   bleMeshTransport.broadcastSealedBlock(rawRow.ciphertext, rawRow.iv, b.expiresAtMs)
                 }
               } else {
@@ -2097,6 +2576,13 @@ class MainViewModel internal constructor(
         curSession.bundle.wipe()
         sentSinceRekey = 0
         maybeStartBleMeshForActiveSession()
+        val rotatedFp = decoded.bundle.fingerprint
+        val rotatedEpoch = decoded.bundle.epoch
+        viewModelScope.launch(Dispatchers.IO) {
+          if (outboxManager.failStaleEpochItems(rotatedFp, rotatedEpoch) > 0) {
+            refreshOutboxUi(rotatedFp)
+          }
+        }
       }
       val s = session ?: return validOpenedForBridge
       val folded = ChainEngine.foldBlocks(
@@ -2115,6 +2601,12 @@ class MainViewModel internal constructor(
         )
       }
       onFoldedUpdated(folded, s)
+      if (!cacheBatch.isNullOrEmpty()) {
+        val roomFp = s.bundle.fingerprint
+        viewModelScope.launch(Dispatchers.IO) {
+          outboxManager.cacheSealedBlocks(roomFp, cacheBatch)
+        }
+      }
       remaining = stillLocked
       if (!decoded.ratcheted) break
     }
@@ -2126,61 +2618,79 @@ class MainViewModel internal constructor(
   }
 
   private suspend fun pullOnce() {
-    syncMutex.withLock {
-      val active = session ?: return@withLock
+    val active = session ?: return
+    val transport = ensureActiveTransportReady(active) ?: return
     val nowMs = System.currentTimeMillis()
-    dagLedger.purgeExpired(nowMs)
+    syncMutex.withLock {
+      dagLedger.purgeExpired(nowMs)
+    }
     try {
-      if (active.transport.isNostrMesh) {
-        val mesh = active.transport.nostrMesh ?: return@withLock
-        // Drain any offline BLE blocks queued for Tor/Nostr relay bridge
+      if (transport.isNostrMesh) {
+        val mesh = transport.nostrMesh ?: return
+        // Drain any offline BLE blocks queued for Tor/Nostr relay bridge outside syncMutex.
         val pendingBridge = bleMeshTransport.getPendingBridgeItems()
         for (item in pendingBridge) {
           try {
             mesh.publishSealedBlock(item.ciphertext, item.iv, active.bundle.tagKeyBytes)
             bleMeshTransport.markBridged(item.innerHash)
+          } catch (_: OfflineException) {
+            return
           } catch (_: Exception) {
             break
           }
         }
         val fetchRes = mesh.fetchSealedBlocks(active.bundle.tagKeyBytes, nostrSinceSec)
+        if (session !== active && session?.bundle?.fingerprint != active.bundle.fingerprint) return
         if (fetchRes.healthyRelays > 0) {
+          consecutiveRelayFailures = 0
           nostrSinceSec = maxOf(0L, (System.currentTimeMillis() / 1000L) - 900L)
+        } else {
+          consecutiveRelayFailures += 1
         }
-        _uiState.update {
+        updateUiWithBanner {
           it.copy(
             nostrHealthyRelays = fetchRes.healthyRelays,
             nostrTotalRelays = fetchRes.queriedRelays,
+            relaysUnreachable = fetchRes.healthyRelays == 0 && isNetworkReadyForSettings(it.transportSettings),
           )
         }
-        processNostrWrappedBlocks(fetchRes.blocks, fromBle = false)
-        val missing = dagLedger.getOrderedState().missingParents
-        val nowReq = System.currentTimeMillis()
-        val need = missing.filter { h -> nowReq - (requestedDagParents[h] ?: 0L) > 60_000L }.take(4)
-        if (need.isNotEmpty() && session != null) {
-          need.forEach { requestedDagParents[it] = nowReq }
-          viewModelScope.launch {
-            commitEnvelopeSuspend(
-              kind = "dag_sync",
-              text = "dag backfill request",
-              meta = buildJsonObject {
-                put("want", buildJsonArray { need.forEach { add(JsonPrimitive(it)) } })
-              },
-              ttl = 30,
-            )
+        val missing = syncMutex.withLock {
+          processNostrWrappedBlocks(fetchRes.blocks, fromBle = false)
+          dagLedger.getOrderedState().missingParents
+        }
+        if (fetchRes.healthyRelays > 0 && missing.isNotEmpty() && session != null) {
+          val nowReq = System.currentTimeMillis()
+          val need = missing.filter { h -> nowReq - (requestedDagParents[h] ?: 0L) > 60_000L }.take(4)
+          if (need.isNotEmpty()) {
+            need.forEach { requestedDagParents[it] = nowReq }
+            viewModelScope.launch {
+              commitEnvelopeSuspend(
+                kind = "dag_sync",
+                text = "dag backfill request",
+                meta = buildJsonObject {
+                  put("want", buildJsonArray { need.forEach { add(JsonPrimitive(it)) } })
+                },
+                ttl = 30,
+              )
+            }
           }
         }
         return
       }
 
       for (batch in 0 until 10) {
-        val rows: List<RawBlock> = active.transport.fetchBlocks(active.bundle.fingerprint, lastHeight)
+        val currentFp = session?.bundle?.fingerprint ?: return
+        val rows: List<RawBlock> = transport.fetchBlocks(currentFp, lastHeight)
+        consecutiveRelayFailures = 0
+        if (_uiState.value.relaysUnreachable) {
+          updateUiWithBanner { it.copy(relaysUnreachable = false) }
+        }
         if (rows.isEmpty()) break
         val ordered = rows.sortedBy { it.height }
-        val fresh = ordered.filter { !seenIds.contains(it.id) }
-
-        if (fresh.isNotEmpty()) {
-          val curActive = session ?: return
+        val hitDeferred = syncMutex.withLock {
+          val fresh = ordered.filter { !seenIds.contains(it.id) }
+          if (fresh.isEmpty()) return@withLock false
+          val curActive = session ?: return@withLock false
           val decoded = withContext(Dispatchers.Default) {
             ChainEngine.decodeRawBlocksWithRatchet(
               rows = fresh,
@@ -2196,14 +2706,13 @@ class MainViewModel internal constructor(
               burnedHashes = dagLedger.burnedHashes,
             )
           }
-          if (session == null) return@withLock
+          if (session == null) return@withLock false
           val decodedById = decoded.blocks.associateBy { it.id }
-          var hitDeferred = false
+          var deferred = false
           for (r in fresh) {
             val b = decodedById[r.id]
-            val defer = b != null && decoded.ratcheted && b.sealed && !b.shredded
-            if (defer) {
-              hitDeferred = true
+            if (b != null && decoded.ratcheted && b.sealed && !b.shredded) {
+              deferred = true
               break
             }
             if (r.height != expectedNextHeight && localBrokenAt == null) {
@@ -2265,8 +2774,33 @@ class MainViewModel internal constructor(
             session = curActive.copy(bundle = decoded.bundle)
             curActive.bundle.wipe()
             sentSinceRekey = 0
+            val rotatedFp = decoded.bundle.fingerprint
+            val rotatedEpoch = decoded.bundle.epoch
+            viewModelScope.launch(Dispatchers.IO) {
+              if (outboxManager.failStaleEpochItems(rotatedFp, rotatedEpoch) > 0) {
+                refreshOutboxUi(rotatedFp)
+              }
+            }
           }
-          val s = session ?: return@withLock
+          val s = session ?: return@withLock false
+          val arrivedSeqs = decoded.blocks.mapNotNullTo(HashSet()) { it.clientSeq }
+          if (arrivedSeqs.isNotEmpty()) {
+            val removedPending = synchronized(customRelayPendingLock) {
+              val iter = customRelayPendingByQueueId.entries.iterator()
+              var any = false
+              while (iter.hasNext()) {
+                val seq = iter.next().value.clientSeq
+                if (seq != null && seq in arrivedSeqs) {
+                  iter.remove()
+                  any = true
+                }
+              }
+              any
+            }
+            if (removedPending) {
+              refreshOutboxUi(s.bundle.fingerprint)
+            }
+          }
           val folded = ChainEngine.foldBlocks(
             decodedHistory,
             s.identity.pubFp,
@@ -2283,13 +2817,22 @@ class MainViewModel internal constructor(
             )
           }
           onFoldedUpdated(folded, s)
-          if (hitDeferred) break
+          deferred
         }
-        if (rows.size < 500) break
+        if (hitDeferred || rows.size < 500) break
       }
+    } catch (_: OfflineException) {
+      // Connectivity monitor drives UI status; avoid relay failure backoff while offline.
     } catch (_: Exception) {
-      // Silent retry on next poll tick
-    }
+      consecutiveRelayFailures += 1
+      if (isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+        updateUiWithBanner {
+          it.copy(
+            relaysUnreachable = true,
+            nostrHealthyRelays = 0,
+          )
+        }
+      }
     }
   }
 
@@ -2610,6 +3153,168 @@ class MainViewModel internal constructor(
     )
   }
 
+  private data class SealedEnvelopeBundle(
+    val ciphertext: String,
+    val iv: String,
+    val clientSeq: String,
+    val blockId: String,
+    val innerHash: String,
+    val expiresAtMs: Long?,
+    val relayTtlSeconds: Int?,
+    val epoch: Int,
+  )
+
+  private suspend fun sealEnvelopeBundle(
+    active: VaultSession,
+    kind: String,
+    text: String,
+    meta: JsonObject? = null,
+    ttl: Int? = null,
+    fixedExpiresAtMs: Long? = null,
+  ): SealedEnvelopeBundle {
+    val defaultTtl = _uiState.value.defaultTtlSeconds
+    val effectiveTtl = ttl ?: if (kind !in PERSISTENT_KINDS) defaultTtl else null
+    val parentHashes = syncMutex.withLock { dagLedger.getParentHashes(4) }
+    val epochSnapshot = active.bundle.epoch
+    val aadSnapshot = CryptoEngine.epochAad(active.bundle)
+    val aesKeySnapshot = active.bundle.aesKeyBytes.copyOf()
+    return withContext(Dispatchers.Default) {
+      try {
+        val clientSeq = CryptoEngine.randomHex(12)
+        val timing = MediaUploadPolicy.resolveEnvelopeTiming(
+          nowMs = System.currentTimeMillis(),
+          effectiveTtlSec = effectiveTtl,
+          fixedExpiresAtMs = fixedExpiresAtMs,
+        )
+        val ts = timing.tsMs
+        val expiresAtMs = timing.expiresAtMs
+        val remainingTtlSec = timing.ttlSec
+        val canonical = CryptoEngine.canonicalEnvelopeV4(
+          version = 4,
+          kind = kind,
+          alias = active.alias,
+          pubFp = active.identity.pubFp,
+          clientSeq = clientSeq,
+          t = text,
+          meta = meta,
+          ttl = remainingTtlSec,
+          expiresAtMs = expiresAtMs,
+          epoch = epochSnapshot,
+          parentHashes = parentHashes,
+          ts = ts,
+          encPub = active.identity.encPub,
+          roomFp = active.bundle.fingerprint,
+        )
+        val sig = CryptoEngine.signEnvelope(active.identity.privateKey, canonical)
+        val pow = CryptoEngine.mineClientCommitment(clientSeq, 2)
+        val env = PayloadV4(
+          v = 4,
+          kind = kind,
+          t = text,
+          alias = active.alias,
+          pub = active.identity.pub,
+          pubFp = active.identity.pubFp,
+          encPub = active.identity.encPub,
+          sig = sig,
+          clientSeq = clientSeq,
+          clientNonce = pow.nonce,
+          clientPow = pow.hash,
+          ts = ts,
+          parentHashes = parentHashes,
+          ttl = remainingTtlSec,
+          expiresAtMs = expiresAtMs,
+          epoch = epochSnapshot,
+          meta = meta,
+        )
+        val envObj = json.parseToJsonElement(json.encodeToString(env)).jsonObject
+        val blockId = CryptoEngine.computeBlockIdV4(envObj)
+        val fullObj = JsonObject(envObj + ("blockId" to JsonPrimitive(blockId)))
+        val envJson = json.encodeToString(JsonObject.serializer(), fullObj)
+        val sealed = CryptoEngine.sealRaw(
+          keyBytes = aesKeySnapshot,
+          jsonString = envJson,
+          aad = aadSnapshot,
+        )
+        SealedEnvelopeBundle(
+          ciphertext = sealed.ciphertext,
+          iv = sealed.iv,
+          clientSeq = clientSeq,
+          blockId = blockId,
+          innerHash = NostrMeshProtocol.computeInnerPayloadHash(sealed.ciphertext, sealed.iv),
+          expiresAtMs = expiresAtMs,
+          relayTtlSeconds = remainingTtlSec,
+          epoch = epochSnapshot,
+        )
+      } finally {
+        java.util.Arrays.fill(aesKeySnapshot, 0.toByte())
+      }
+    }
+  }
+
+  private suspend fun publishSealedBundle(
+    active: VaultSession,
+    bundle: SealedEnvelopeBundle,
+    maxTransientRetries: Int = 0,
+    allowCompactFallback: Boolean = false,
+  ): Pair<List<String>, String?> {
+    val transport = ensureActiveTransportReady(active)
+      ?: return Pair(
+        emptyList(),
+        if (!isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+          _uiState.value.connectivityBanner ?: "Offline — waiting for internet"
+        } else {
+          "Connecting privately via Tor…"
+        },
+      )
+    try {
+      if (transport.isNostrMesh) {
+        var attempt = 0
+        while (true) {
+          try {
+            val res = transport.nostrMesh!!.publishSealedBlock(
+              ciphertext = bundle.ciphertext,
+              iv = bundle.iv,
+              tagKeyBytes = active.bundle.tagKeyBytes,
+            )
+            return Pair(res.ackedRelays, null)
+          } catch (pubErr: Exception) {
+            if (pubErr is CancellationException) throw pubErr
+            if (pubErr is OfflineException) {
+              return Pair(emptyList(), pubErr.message ?: "Offline — waiting for internet")
+            }
+            val msg = pubErr.message ?: "error"
+            if (
+              attempt < maxTransientRetries &&
+              session === active &&
+              MediaUploadPolicy.shouldRetryTransient(msg, allowCompactFallback = allowCompactFallback)
+            ) {
+              attempt += 1
+              delay(400L * attempt)
+              if (session?.bundle?.fingerprint != active.bundle.fingerprint) {
+                return Pair(emptyList(), "Session closed")
+              }
+              continue
+            }
+            throw pubErr
+          }
+        }
+      } else {
+        transport.commitBlock(
+          codeHash = active.bundle.fingerprint,
+          blindedAlias = CryptoEngine.ephemeralBlockAlias(),
+          ciphertext = bundle.ciphertext,
+          iv = bundle.iv,
+          ttlSeconds = bundle.relayTtlSeconds,
+        )
+        return Pair(listOf(transport.modeLabel), null)
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      return Pair(emptyList(), e.message ?: "error")
+    }
+  }
+
   private suspend fun commitEnvelopeSuspend(
     kind: String,
     text: String,
@@ -2639,145 +3344,335 @@ class MainViewModel internal constructor(
     fixedExpiresAtMs: Long? = null,
   ): String? {
     val active = session ?: return "Session closed"
-    val defaultTtl = _uiState.value.defaultTtlSeconds
-    val effectiveTtl = ttl ?: if (kind !in PERSISTENT_KINDS) defaultTtl else null
-
     return try {
       val bleEnabled = _uiState.value.transportSettings.bleMeshEnabled
-      val (sealed, createdExpiresAtMs, relayTtlSeconds) = withContext(Dispatchers.Default) {
-        val clientSeq = CryptoEngine.randomHex(12)
-        val ts = System.currentTimeMillis()
-        if (fixedExpiresAtMs != null && ts >= fixedExpiresAtMs) {
-          throw IllegalStateException("Media burn timer elapsed before upload completed")
-        }
-        val expiresAtMs = fixedExpiresAtMs
-          ?: if (effectiveTtl != null && effectiveTtl > 0) ts + effectiveTtl.toLong() * 1000L else null
-        val remainingTtlSec = if (fixedExpiresAtMs != null) {
-          (((fixedExpiresAtMs - ts) + 999L) / 1000L).toInt().coerceIn(1, 86400)
-        } else {
-          effectiveTtl
-        }
-        val parentHashes = dagLedger.getParentHashes(4)
-        val canonical = CryptoEngine.canonicalEnvelopeV4(
-          version = 4,
-          kind = kind,
-          alias = active.alias,
-          pubFp = active.identity.pubFp,
-          clientSeq = clientSeq,
-          t = text,
-          meta = meta,
-          ttl = remainingTtlSec,
-          expiresAtMs = expiresAtMs,
-          epoch = active.bundle.epoch,
-          parentHashes = parentHashes,
-          ts = ts,
-          encPub = active.identity.encPub,
-          roomFp = active.bundle.fingerprint,
-        )
-        val sig = CryptoEngine.signEnvelope(active.identity.privateKey, canonical)
-        val pow = CryptoEngine.mineClientCommitment(clientSeq, 2)
-        val env = PayloadV4(
-          v = 4,
-          kind = kind,
-          t = text,
-          alias = active.alias,
-          pub = active.identity.pub,
-          pubFp = active.identity.pubFp,
-          encPub = active.identity.encPub,
-          sig = sig,
-          clientSeq = clientSeq,
-          clientNonce = pow.nonce,
-          clientPow = pow.hash,
-          ts = ts,
-          parentHashes = parentHashes,
-          ttl = remainingTtlSec,
-          expiresAtMs = expiresAtMs,
-          epoch = active.bundle.epoch,
-          meta = meta,
-        )
-        val envObj = json.parseToJsonElement(json.encodeToString(env)).jsonObject
-        val blockId = CryptoEngine.computeBlockIdV4(envObj)
-        val fullObj = JsonObject(envObj + ("blockId" to JsonPrimitive(blockId)))
-        val envJson = json.encodeToString(JsonObject.serializer(), fullObj)
-        Triple(
-          CryptoEngine.sealRaw(
-            keyBytes = active.bundle.aesKeyBytes,
-            jsonString = envJson,
-            aad = CryptoEngine.epochAad(active.bundle),
-          ),
-          expiresAtMs,
-          remainingTtlSec,
-        )
-      }
-
+      val sealedBundle = sealEnvelopeBundle(
+        active = active,
+        kind = kind,
+        text = text,
+        meta = meta,
+        ttl = ttl,
+        fixedExpiresAtMs = fixedExpiresAtMs,
+      )
       if (bleEnabled) {
-        bleMeshTransport.broadcastSealedBlock(sealed.ciphertext, sealed.iv, createdExpiresAtMs)
+        bleMeshTransport.broadcastSealedBlock(sealedBundle.ciphertext, sealedBundle.iv, sealedBundle.expiresAtMs)
       }
-
-      if (active.transport.isNostrMesh) {
-        var attempt = 0
-        while (true) {
-          try {
-            active.transport.nostrMesh!!.publishSealedBlock(
-              ciphertext = sealed.ciphertext,
-              iv = sealed.iv,
-              tagKeyBytes = active.bundle.tagKeyBytes,
-            )
-            break
-          } catch (pubErr: Exception) {
-            if (bleEnabled) {
-              val innerHash = NostrMeshProtocol.computeInnerPayloadHash(sealed.ciphertext, sealed.iv)
-              bleMeshTransport.queuePendingBridge(sealed.ciphertext, sealed.iv, createdExpiresAtMs)
-              syncMutex.withLock {
-                processNostrWrappedBlocks(
-                  listOf(
-                    NostrWrappedBlock(
-                      innerHash = innerHash,
-                      ciphertext = sealed.ciphertext,
-                      iv = sealed.iv,
-                      createdAtSec = System.currentTimeMillis() / 1000L,
-                      eventId = innerHash,
-                      outerPubkey = "",
-                    ),
-                  ),
-                  fromBle = true,
-                )
-              }
-              return null
-            }
-            val msg = pubErr.message ?: "error"
-            if (
-              attempt < maxTransientRetries &&
-              session === active &&
-              MediaUploadPolicy.shouldRetryTransient(msg, allowCompactFallback = allowCompactFallback)
-            ) {
-              attempt += 1
-              delay(400L * attempt)
-              if (session !== active) return "Session closed"
-              continue
-            }
-            throw pubErr
-          }
+      val (_, err) = publishSealedBundle(
+        active = active,
+        bundle = sealedBundle,
+        maxTransientRetries = maxTransientRetries,
+        allowCompactFallback = allowCompactFallback,
+      )
+      if (err != null) {
+        if (bleEnabled && kind != "media_chunk") {
+          bleMeshTransport.queuePendingBridge(sealedBundle.ciphertext, sealedBundle.iv, sealedBundle.expiresAtMs)
         }
-      } else {
-        active.transport.commitBlock(
-          codeHash = active.bundle.fingerprint,
-          blindedAlias = CryptoEngine.ephemeralBlockAlias(),
-          ciphertext = sealed.ciphertext,
-          iv = sealed.iv,
-          ttlSeconds = relayTtlSeconds,
-        )
+        if (setNoticeOnError && kind != "dag_sync" && session?.bundle?.fingerprint == active.bundle.fingerprint) {
+          _uiState.update { it.copy(notice = NoticeBanner("Queued / delayed: $err", true)) }
+        }
+        return err
       }
       if (pullAfter) {
         pullOnce()
       }
       null
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
       val reason = e.message ?: "error"
-      if (setNoticeOnError && kind != "dag_sync" && session === active) {
+      if (setNoticeOnError && kind != "dag_sync" && session?.bundle?.fingerprint == active.bundle.fingerprint) {
         _uiState.update { it.copy(notice = NoticeBanner("Rejected: $reason", true)) }
       }
       reason
+    }
+  }
+
+  private fun decryptCustomRelayPreview(active: VaultSession, rec: PendingEnvelopeRecord): DecodedBlock? {
+    return try {
+      val res = ChainEngine.decodeRawBlocksWithRatchet(
+        rows = listOf(
+          RawBlock(
+            id = rec.innerHash,
+            height = 0L,
+            alias = active.alias,
+            kind = rec.kind,
+            ciphertext = rec.ciphertext,
+            iv = rec.iv,
+            prevHash = "",
+            hash = rec.innerHash,
+            createdAt = java.time.Instant.ofEpochMilli(rec.createdAtMs).toString(),
+          ),
+        ),
+        bundle = active.bundle,
+        myPubFp = active.identity.pubFp,
+        myAlias = active.alias,
+        graceKey = graceKey,
+        nowMs = System.currentTimeMillis(),
+        priorEpochKeys = priorEpochKeys,
+        seenSenderSeq = HashSet(),
+        allowLegacyV2 = _uiState.value.transportSettings.allowLegacyV2,
+        myIdentity = active.identity,
+      )
+      res.blocks.firstOrNull()?.takeIf { !it.sealed }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun scheduleOutboxDrain() {
+    if (outboxDrainJob?.isActive == true) return
+    outboxRetryJob?.cancel()
+    outboxRetryJob = null
+    outboxDrainJob = viewModelScope.launch {
+      outboxLoaded.await()
+      drainOutboxOnce()
+    }
+  }
+
+  private suspend fun drainOutboxOnce() = outboxDrainMutex.withLock {
+    val active = session ?: return@withLock
+    val roomFp = active.bundle.fingerprint
+    var sentAny = false
+    var sentNonMetaCount = 0
+    var earliestRetryMs: Long? = null
+
+    while (session?.bundle?.fingerprint == roomFp) {
+      val curSession = session ?: break
+      val nowMs = System.currentTimeMillis()
+      val (staleCount, eligible) = withContext(Dispatchers.IO) {
+        outboxManager.purgeExpired(nowMs)
+        val stale = outboxManager.failStaleEpochItems(roomFp, curSession.bundle.epoch)
+        val ready = outboxManager.getEligibleEnvelopes(roomFp, curSession.bundle.epoch, nowMs)
+        stale to ready
+      }
+      if (staleCount > 0) {
+        refreshOutboxUi(roomFp)
+      }
+      if (eligible.isEmpty()) {
+        val waitingRetry = outboxManager.getEnvelopesForRoom(roomFp)
+          .filter { it.state == DeliveryState.RETRYING && it.nextRetryAtMs > nowMs }
+          .minOfOrNull { it.nextRetryAtMs }
+        earliestRetryMs = waitingRetry
+        break
+      }
+
+      val settings = _uiState.value.transportSettings
+      if (!isNetworkReadyForSettings(settings)) {
+        val offlineReason = _uiState.value.connectivityBanner ?: "Offline — waiting for internet"
+        withContext(Dispatchers.IO) {
+          eligible.forEach { rec ->
+            outboxManager.markPendingOffline(rec.queueId, offlineReason)
+          }
+        }
+        refreshOutboxUi(roomFp)
+        break
+      }
+
+      val transport = ensureActiveTransportReady(curSession)
+      if (transport == null) {
+        val torErr = torRuntime.state.value as? TorState.Error
+        if (torErr != null) {
+          withContext(Dispatchers.IO) {
+            eligible.forEach { rec ->
+              outboxManager.markFailedOrRetry(rec.queueId, "Tor error: ${torErr.message}")
+            }
+          }
+          refreshOutboxUi(roomFp)
+          break
+        }
+        delay(1_000L)
+        continue
+      }
+
+      for (rec in eligible) {
+        val loopSession = session ?: break
+        if (loopSession.bundle.fingerprint != roomFp) break
+        if (rec.epoch < loopSession.bundle.epoch) {
+          withContext(Dispatchers.IO) {
+            outboxManager.failStaleEpochItems(roomFp, loopSession.bundle.epoch)
+          }
+          refreshOutboxUi(roomFp)
+          continue
+        }
+        if (rec.expiresAtMs != null && System.currentTimeMillis() >= rec.expiresAtMs) {
+          withContext(Dispatchers.IO) {
+            outboxManager.markFailedOrRetry(rec.queueId, "Burn timer elapsed before sending", forcePermanent = true)
+          }
+          refreshOutboxUi(roomFp)
+          continue
+        }
+        withContext(Dispatchers.IO) {
+          outboxManager.markSending(rec.queueId, isRetry = rec.attempts > 0)
+        }
+        refreshOutboxUi(roomFp)
+
+        val bundle = SealedEnvelopeBundle(
+          ciphertext = rec.ciphertext,
+          iv = rec.iv,
+          clientSeq = rec.clientSeq,
+          blockId = rec.blockId.orEmpty(),
+          innerHash = rec.innerHash,
+          expiresAtMs = rec.expiresAtMs,
+          relayTtlSeconds = rec.ttlSec,
+          epoch = rec.epoch,
+        )
+        val (acked, err) = publishSealedBundle(loopSession, bundle)
+        if (err == null) {
+          withContext(Dispatchers.IO) {
+            outboxManager.markSent(rec.queueId, acked)
+            if (loopSession.backend == TransportBackend.NOSTR_MESH) {
+              outboxManager.cacheSealedBlocks(
+                roomFp,
+                listOf(
+                  CachedSealedBlock(
+                    roomFp = roomFp,
+                    innerHash = rec.innerHash,
+                    ciphertext = rec.ciphertext,
+                    iv = rec.iv,
+                    createdAtSec = rec.createdAtMs / 1000L,
+                    expiresAtMs = rec.expiresAtMs,
+                  ),
+                ),
+              )
+            }
+          }
+          if (loopSession.backend == TransportBackend.NOSTR_MESH) {
+            bleMeshTransport.markKnownFromInternet(rec.ciphertext, rec.iv)
+          }
+          if (rec.kind != "rekey" && rec.kind != "dag_sync") {
+            sentNonMetaCount += 1
+          }
+          sentAny = true
+          refreshOutboxUi(roomFp)
+        } else if (!isNetworkReadyForSettings(_uiState.value.transportSettings) ||
+          err.contains("Offline", ignoreCase = true)
+        ) {
+          withContext(Dispatchers.IO) {
+            outboxManager.markPendingOffline(rec.queueId, err)
+          }
+          refreshOutboxUi(roomFp)
+          return@withLock
+        } else {
+          withContext(Dispatchers.IO) {
+            outboxManager.markFailedOrRetry(rec.queueId, err)
+          }
+          refreshOutboxUi(roomFp)
+        }
+      }
+    }
+
+    // Defer auto-rekey until after the current batch finishes draining so earlier messages
+    // never rotate the room epoch out from under queued messages behind them.
+    if (sentNonMetaCount > 0 && session?.bundle?.fingerprint == roomFp) {
+      sentSinceRekey += sentNonMetaCount
+      val rekeyThreshold = _uiState.value.autoRekeyEvery
+      if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
+        sentSinceRekey = 0
+        triggerRekey("auto")
+      }
+    }
+    if (sentAny) {
+      wakeSyncLoop()
+    }
+    val retryAt = earliestRetryMs
+    if (retryAt != null && isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+      val wait = (retryAt - System.currentTimeMillis()).coerceIn(1_000L, 30_000L)
+      outboxRetryJob?.cancel()
+      outboxRetryJob = viewModelScope.launch {
+        delay(wait)
+        if (session?.bundle?.fingerprint == roomFp && isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+          scheduleOutboxDrain()
+        }
+      }
+    }
+  }
+
+  fun retryOutboxItem(queueId: String) {
+    viewModelScope.launch {
+      outboxLoaded.await()
+      val rec = outboxManager.getEnvelope(queueId)
+      val active = session
+      if (rec != null && active != null && rec.epoch < active.bundle.epoch) {
+        _uiState.update {
+          it.copy(
+            notice = NoticeBanner(
+              "Cannot resend message from old epoch e${rec.epoch} (room is at e${active.bundle.epoch}) — please re-send",
+              true,
+            ),
+          )
+        }
+        return@launch
+      }
+      withContext(Dispatchers.IO) {
+        outboxManager.resetForManualRetry(queueId)
+      }
+      refreshOutboxUi(session?.bundle?.fingerprint)
+      scheduleOutboxDrain()
+    }
+  }
+
+  fun cancelOutboxItem(queueId: String) {
+    viewModelScope.launch {
+      outboxLoaded.await()
+      val removed = withContext(Dispatchers.IO) {
+        val existing = outboxManager.getEnvelope(queueId)
+        outboxManager.removeEnvelope(queueId)
+        existing
+      }
+      synchronized(customRelayPendingLock) {
+        customRelayPendingByQueueId.remove(queueId)
+      }
+      if (removed != null && removed.state != DeliveryState.SENT && removed.state != DeliveryState.DELIVERED) {
+        syncMutex.withLock {
+          val s = session
+          if (s != null && s.bundle.fingerprint == removed.roomFp) {
+            val matched = decodedHistory.removeAll { blk ->
+              blk.id == removed.innerHash ||
+                (!removed.blockId.isNullOrEmpty() && blk.blockId == removed.blockId) ||
+                blk.clientSeq == removed.clientSeq
+            }
+            if (matched) {
+              seenIds.remove(removed.innerHash)
+              val folded = ChainEngine.foldBlocks(
+                decodedHistory,
+                s.identity.pubFp,
+                s.alias,
+                localVerifications = localVerifications,
+                showInvalid = _uiState.value.transportSettings.showInvalid,
+                verifiedPeers = verifiedPeers,
+              )
+              _uiState.update { it.copy(folded = folded) }
+            }
+          }
+        }
+      }
+      refreshOutboxUi(session?.bundle?.fingerprint)
+    }
+  }
+
+  fun retryAllPending() {
+    val snap = networkMonitor.refresh()
+    lastOnlineState = snap.hasValidatedInternet
+    consecutiveRelayFailures = 0
+    val active = session
+    if (active != null) {
+      viewModelScope.launch {
+        outboxLoaded.await()
+        withContext(Dispatchers.IO) {
+          outboxManager.resetRetryableForOnline(active.bundle.fingerprint)
+        }
+        refreshOutboxUi(active.bundle.fingerprint)
+        if (isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+          if (_uiState.value.transportSettings.torMode == TorMode.BUILTIN &&
+            (torRuntime.state.value is TorState.Stopped || torRuntime.state.value is TorState.Error)
+          ) {
+            torRuntime.start()
+          }
+          wakeSyncLoop()
+          scheduleOutboxDrain()
+          autoResumePausedUploads()
+        }
+      }
     }
   }
 
@@ -2793,6 +3688,32 @@ class MainViewModel internal constructor(
         torMode = settings.torMode,
         proxyUrl = settings.proxyUrl,
       )
+    }
+
+    // Promote queued panic blocks to DELIVERED only when a peer explicitly sends an ack block.
+    if (folded.acks.isNotEmpty()) {
+      val myFpLower = active.identity.pubFp.lowercase(Locale.US)
+      val ackedTargets = ArrayList<String>()
+      for ((height, ackMap) in folded.acks) {
+        val otherAcked = ackMap.keys.any { it.lowercase(Locale.US) != myFpLower }
+        if (!otherAcked) continue
+        val targetBlock = folded.visibleBlocks.firstOrNull { it.height == height && it.mine } ?: continue
+        ackedTargets.add(targetBlock.blockId ?: targetBlock.id)
+      }
+      if (ackedTargets.isNotEmpty()) {
+        val roomFp = active.bundle.fingerprint
+        viewModelScope.launch(Dispatchers.IO) {
+          var updatedDelivered = false
+          for (key in ackedTargets) {
+            if (outboxManager.markDeliveredByPeerAck(roomFp, key)) {
+              updatedDelivered = true
+            }
+          }
+          if (updatedDelivered) {
+            refreshOutboxUi(roomFp)
+          }
+        }
+      }
     }
 
     val toEvict = ArrayList<String>()
@@ -2918,9 +3839,13 @@ class MainViewModel internal constructor(
         uploadedAttempted = true
         sendProcessedImage(processed, maxBytes = maxImgBytes)
       } catch (e: Exception) {
-        if (!uploadedAttempted) rateLimiter.refundMediaUpload(acquiredAt)
+        if (e is CancellationException) throw e
         _uiState.update {
-          it.copy(notice = NoticeBanner("Camera photo failed: ${e.message ?: "error"}", true))
+          it.copy(
+            mediaUploadProgress = null,
+            uploadProgress = null,
+            notice = NoticeBanner("Camera photo failed: ${e.message ?: "error"}", true),
+          )
         }
       } finally {
         _uiState.update { it.copy(sending = false, mediaUploadProgress = null) }
@@ -2950,9 +3875,14 @@ class MainViewModel internal constructor(
         uploadedAttempted = true
         sendProcessedImage(processed, maxBytes = maxImgBytes)
       } catch (e: Exception) {
+        if (e is CancellationException) throw e
         if (!uploadedAttempted) rateLimiter.refundMediaUpload(acquiredAt)
         _uiState.update {
-          it.copy(notice = NoticeBanner("Photo failed: ${e.message ?: "error"}", true))
+          it.copy(
+            mediaUploadProgress = null,
+            uploadProgress = null,
+            notice = NoticeBanner("Photo failed: ${e.message ?: "error"}", true),
+          )
         }
       } finally {
         _uiState.update { it.copy(sending = false, mediaUploadProgress = null) }
@@ -2969,17 +3899,29 @@ class MainViewModel internal constructor(
     buildManifestMeta: (PreparedMediaUpload, Int) -> JsonObject,
   ) {
     val active = session ?: return
-    val useNostrPacing = active.transport.isNostrMesh && !_uiState.value.transportSettings.bleMeshEnabled
+    outboxLoaded.await()
     val mediaTtlSec = resolveMediaTtlSeconds()
     val synchronizedExpiresAtMs = System.currentTimeMillis() + mediaTtlSec.toLong() * 1000L
     var chunkSize = CryptoEngine.MEDIA_CHUNK_BYTES
     var initialFailure: Pair<Int, String>? = null
+
     while (true) {
-      if (session !== active) return
+      if (session?.bundle?.fingerprint != active.bundle.fingerprint) return
       val isCompactAttempt = chunkSize == MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES
       val canFallbackCompact =
         chunkSize > MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES &&
           rawBytes.size <= MediaUploadPolicy.MAX_COMPACT_MEDIA_BYTES
+
+      _uiState.update {
+        it.copy(
+          uploadProgress = UploadProgressUiState(
+            label = label,
+            phase = UploadPhase.PREPARING,
+            totalBytes = rawBytes.size,
+          ),
+        )
+      }
+
       val prepared = withContext(Dispatchers.Default) {
         MediaAssembler.prepareEncryptedChunks(
           rawBytes = rawBytes,
@@ -2988,17 +3930,15 @@ class MainViewModel internal constructor(
           chunkSize = chunkSize,
         )
       }
+      val uploadId = "up_${prepared.mediaId}"
       try {
         val total = prepared.chunks.size
-        _uiState.update { it.copy(mediaUploadProgress = 0 to total) }
+        val sealedChunks = ArrayList<SealedUploadChunk>(total)
         for (i in prepared.chunks.indices) {
-          if (session !== active) return
-          if (isCompactAttempt && useNostrPacing && i > 0) {
-            delay(MediaUploadPolicy.COMPACT_CHUNK_PACING_MS)
-            if (session !== active) return
-          }
           val box = prepared.chunks[i]
-          val err = commitEnvelopeWithError(
+          val chunkPayloadBytes = minOf(chunkSize, maxOf(0, rawBytes.size - i * chunkSize))
+          val sealedEnv = sealEnvelopeBundle(
+            active = active,
             kind = "media_chunk",
             text = "",
             meta = buildJsonObject {
@@ -3010,81 +3950,496 @@ class MainViewModel internal constructor(
               put("sha256", JsonPrimitive(box.cipherSha256))
             },
             ttl = mediaTtlSec,
-            pullAfter = false,
-            setNoticeOnError = false,
-            maxTransientRetries = 1,
-            allowCompactFallback = i == 0 && canFallbackCompact,
             fixedExpiresAtMs = synchronizedExpiresAtMs,
           )
-          if (err != null) {
-            if (i == 0 && canFallbackCompact && session === active && MediaUploadPolicy.shouldFallbackToCompact(err)) {
-              initialFailure = total to err
-              chunkSize = MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES
-              prepared.wipe()
-              break
-            }
-            if (session === active) {
-              val sizeHint = if (
-                i == 0 &&
-                chunkSize > MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES &&
-                rawBytes.size > MediaUploadPolicy.MAX_COMPACT_MEDIA_BYTES &&
-                MediaUploadPolicy.isSizeRejection(err)
-              ) {
-                " (${maxOf(1, (rawBytes.size + 1023) / 1024)} KB exceeds 128 KB compact limit)"
-              } else {
-                ""
-              }
-              val priorHint = initialFailure?.let { (stdTotal, stdErr) ->
-                " (after standard chunk 1/$stdTotal failed: ${MediaUploadPolicy.summarizeError(stdErr)})"
-              }.orEmpty()
-              _uiState.update {
-                it.copy(
-                  notice = NoticeBanner(
-                    MediaUploadPolicy.formatChunkError(label, i + 1, total, err) + sizeHint + priorHint,
-                    true,
-                  ),
-                )
-              }
-            }
-            return
-          }
-          _uiState.update { it.copy(mediaUploadProgress = (i + 1) to total) }
-          if (i == prepared.chunks.lastIndex) {
-            if (session !== active) return
-            val manifestErr = commitEnvelopeWithError(
-              kind = manifestKind,
-              text = manifestText(prepared.totalBytes),
-              meta = buildManifestMeta(prepared, total),
-              ttl = mediaTtlSec,
-              pullAfter = true,
-              setNoticeOnError = false,
-              maxTransientRetries = 1,
-              allowCompactFallback = false,
-              fixedExpiresAtMs = synchronizedExpiresAtMs,
-            )
-            if (manifestErr == null) {
-              sentSinceRekey += 1
-              val rekeyThreshold = _uiState.value.autoRekeyEvery
-              if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
-                sentSinceRekey = 0
-                triggerRekey("auto")
-              }
-            } else if (session === active) {
-              _uiState.update {
-                it.copy(
-                  notice = NoticeBanner(
-                    "$label manifest failed ($total/$total chunks sent): $manifestErr",
-                    true,
-                  ),
-                )
-              }
-            }
-            return
-          }
+          sealedChunks.add(
+            SealedUploadChunk(
+              idx = i,
+              ciphertext = sealedEnv.ciphertext,
+              iv = sealedEnv.iv,
+              innerHash = sealedEnv.innerHash,
+              payloadBytes = chunkPayloadBytes,
+              expiresAtMs = sealedEnv.expiresAtMs,
+            ),
+          )
         }
+        val sealedManifestEnv = sealEnvelopeBundle(
+          active = active,
+          kind = manifestKind,
+          text = manifestText(prepared.totalBytes),
+          meta = buildManifestMeta(prepared, total),
+          ttl = mediaTtlSec,
+          fixedExpiresAtMs = synchronizedExpiresAtMs,
+        )
+        val record = ResumableUploadRecord(
+          uploadId = uploadId,
+          roomFp = active.bundle.fingerprint,
+          epoch = active.bundle.epoch,
+          mediaId = prepared.mediaId,
+          label = label,
+          manifestKind = manifestKind,
+          totalBytes = prepared.totalBytes,
+          chunkSize = chunkSize,
+          totalChunks = total,
+          expiresAtMs = synchronizedExpiresAtMs,
+          createdAtMs = System.currentTimeMillis(),
+          phase = UploadPhase.UPLOADING,
+          uploadedChunkIndices = emptySet(),
+          ackedBytes = 0,
+          chunks = sealedChunks,
+          manifest = SealedUploadChunk(
+            idx = total,
+            ciphertext = sealedManifestEnv.ciphertext,
+            iv = sealedManifestEnv.iv,
+            innerHash = sealedManifestEnv.innerHash,
+            payloadBytes = 0,
+            expiresAtMs = sealedManifestEnv.expiresAtMs,
+          ),
+        )
+        withContext(Dispatchers.IO) {
+          outboxManager.saveUpload(record)
+        }
+        refreshOutboxUi(active.bundle.fingerprint)
+
+        val fallbackErr = executeResumableUpload(
+          active = active,
+          uploadId = uploadId,
+          isCompactAttempt = isCompactAttempt,
+          allowCompactFallback = canFallbackCompact,
+          initialFailure = initialFailure,
+          rawSizeForHint = rawBytes.size,
+        )
+        if (fallbackErr != null && canFallbackCompact && session?.bundle?.fingerprint == active.bundle.fingerprint) {
+          initialFailure = total to fallbackErr
+          withContext(Dispatchers.IO) {
+            outboxManager.removeUpload(uploadId)
+          }
+          chunkSize = MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES
+          continue
+        }
+        return
+      } catch (e: Exception) {
+        if (e !is CancellationException) {
+          _uiState.update { it.copy(uploadProgress = null, mediaUploadProgress = null) }
+        }
+        throw e
       } finally {
         prepared.wipe()
       }
+    }
+  }
+
+  /**
+   * Uploads un-acknowledged chunks with bounded concurrency (2 over Tor, 3 direct),
+   * checkpoints progress durably after each chunk, pauses safely offline, and sends
+   * the manifest only after 100% of chunks are accepted.
+   * Returns a non-null error string only when caller should retry with compact chunks.
+   */
+  private suspend fun executeResumableUpload(
+    active: VaultSession,
+    uploadId: String,
+    isCompactAttempt: Boolean,
+    allowCompactFallback: Boolean,
+    initialFailure: Pair<Int, String>? = null,
+    rawSizeForHint: Int = 0,
+  ): String? {
+    val record = outboxManager.getUpload(uploadId) ?: return null
+    val curEpoch = session?.bundle?.epoch ?: active.bundle.epoch
+    if (record.epoch < curEpoch) {
+      val msg = "Room key rotated to e$curEpoch before upload finished (was e${record.epoch}) — please re-send"
+      withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.FAILED, msg) }
+      refreshOutboxUi(active.bundle.fingerprint)
+      _uiState.update { it.copy(uploadProgress = null, mediaUploadProgress = null, notice = NoticeBanner(msg, true)) }
+      return null
+    }
+    val nowMs = System.currentTimeMillis()
+    if (record.expiresAtMs != null && nowMs >= record.expiresAtMs) {
+      withContext(Dispatchers.IO) { outboxManager.removeUpload(uploadId) }
+      refreshOutboxUi(active.bundle.fingerprint)
+      _uiState.update {
+        it.copy(
+          uploadProgress = null,
+          mediaUploadProgress = null,
+          notice = NoticeBanner("${record.label} expired before upload resumed", true),
+        )
+      }
+      return null
+    }
+
+    cancelledUploadIds.remove(uploadId)
+    activeUploadId = uploadId
+    activeUploadJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+    uploadSpeedTracker.reset()
+
+    fun pushProgress(
+      phase: UploadPhase,
+      uploadedChunks: Int,
+      ackedBytes: Int,
+      speedBps: Long = 0L,
+      errorMsg: String? = null,
+      resumable: Boolean = true,
+    ) {
+      if (cancelledUploadIds.contains(uploadId)) return
+      _uiState.update {
+        it.copy(
+          mediaUploadProgress = if (phase == UploadPhase.COMPLETED) null else uploadedChunks to record.totalChunks,
+          uploadProgress = UploadProgressUiState(
+            uploadId = uploadId,
+            label = record.label,
+            phase = phase,
+            uploadedChunks = uploadedChunks,
+            totalChunks = record.totalChunks,
+            uploadedBytes = ackedBytes,
+            totalBytes = record.totalBytes,
+            bytesPerSec = speedBps,
+            errorMessage = errorMsg,
+            resumable = resumable,
+          ),
+        )
+      }
+    }
+
+    val settings = _uiState.value.transportSettings
+    val bleEnabled = settings.bleMeshEnabled
+    if (!isNetworkReadyForSettings(settings) && !bleEnabled) {
+      withContext(Dispatchers.IO) {
+        outboxManager.updateUploadPhase(uploadId, UploadPhase.PAUSED_OFFLINE, "Waiting for internet")
+      }
+      refreshOutboxUi(active.bundle.fingerprint)
+      pushProgress(
+        phase = UploadPhase.PAUSED_OFFLINE,
+        uploadedChunks = record.uploadedChunkIndices.size,
+        ackedBytes = record.ackedBytes,
+        errorMsg = "Waiting for internet",
+      )
+      _uiState.update {
+        it.copy(
+          notice = NoticeBanner(
+            "${record.label} saved locally (${record.uploadedChunkIndices.size}/${record.totalChunks} chunks) — will upload automatically when online",
+          ),
+        )
+      }
+      activeUploadId = null
+      activeUploadJob = null
+      return null
+    }
+
+    if (active.transport == null && !bleEnabled) {
+      pushProgress(
+        phase = UploadPhase.PREPARING,
+        uploadedChunks = record.uploadedChunkIndices.size,
+        ackedBytes = record.ackedBytes,
+        errorMsg = _uiState.value.connectivityBanner ?: "Connecting privately via Tor…",
+      )
+    }
+    val transport = ensureActiveTransportReady(active)
+    if (transport == null && !bleEnabled) {
+      val reason = _uiState.value.connectivityBanner ?: "Waiting for Tor/internet"
+      withContext(Dispatchers.IO) {
+        outboxManager.updateUploadPhase(uploadId, UploadPhase.PAUSED_OFFLINE, reason)
+      }
+      refreshOutboxUi(active.bundle.fingerprint)
+      pushProgress(
+        phase = UploadPhase.PAUSED_OFFLINE,
+        uploadedChunks = record.uploadedChunkIndices.size,
+        ackedBytes = record.ackedBytes,
+        errorMsg = reason,
+      )
+      activeUploadId = null
+      activeUploadJob = null
+      return null
+    }
+
+    try {
+      withContext(Dispatchers.IO) {
+        outboxManager.updateUploadPhase(uploadId, UploadPhase.UPLOADING, null)
+      }
+      val doneSet = java.util.Collections.synchronizedSet(HashSet(record.uploadedChunkIndices))
+      val ackedBytesRef = java.util.concurrent.atomic.AtomicInteger(record.ackedBytes)
+      pushProgress(UploadPhase.UPLOADING, doneSet.size, ackedBytesRef.get())
+
+      suspend fun sendOneChunk(chunk: SealedUploadChunk, isProbeChunk: Boolean): String? {
+        if (cancelledUploadIds.contains(uploadId)) throw CancellationException("Cancelled")
+        if (bleEnabled) {
+          bleMeshTransport.broadcastSealedBlock(chunk.ciphertext, chunk.iv, chunk.expiresAtMs)
+        }
+        val (_, err) = publishSealedBundle(
+          active = active,
+          bundle = SealedEnvelopeBundle(
+            ciphertext = chunk.ciphertext,
+            iv = chunk.iv,
+            clientSeq = "${record.mediaId}_${chunk.idx}",
+            blockId = "",
+            innerHash = chunk.innerHash,
+            expiresAtMs = chunk.expiresAtMs,
+            relayTtlSeconds = null,
+            epoch = record.epoch,
+          ),
+          maxTransientRetries = 1,
+          allowCompactFallback = isProbeChunk && allowCompactFallback,
+        )
+        if (err != null) {
+          if (bleEnabled && isNetworkReadyForSettings(_uiState.value.transportSettings).not()) {
+            bleMeshTransport.queuePendingBridge(chunk.ciphertext, chunk.iv, chunk.expiresAtMs)
+          }
+          return err
+        }
+        doneSet.add(chunk.idx)
+        val totalAcked = ackedBytesRef.addAndGet(chunk.payloadBytes).coerceAtMost(record.totalBytes)
+        val speed = uploadSpeedTracker.record(chunk.payloadBytes.toLong())
+        withContext(Dispatchers.IO) {
+          outboxManager.markUploadChunkDone(uploadId, chunk.idx, chunk.payloadBytes)
+        }
+        pushProgress(UploadPhase.UPLOADING, doneSet.size, totalAcked, speed)
+        return null
+      }
+
+      // Probe chunk 0 sequentially first so compact fallback can trigger cleanly on relay size caps.
+      val chunk0 = record.chunks.firstOrNull { it.idx == 0 }
+      if (chunk0 != null && !doneSet.contains(0)) {
+        val err0 = sendOneChunk(chunk0, isProbeChunk = true)
+        if (err0 != null) {
+          if (allowCompactFallback && MediaUploadPolicy.shouldFallbackToCompact(err0)) {
+            activeUploadId = null
+            activeUploadJob = null
+            return err0
+          }
+          if (!isNetworkReadyForSettings(_uiState.value.transportSettings) || err0.contains("Offline", ignoreCase = true)) {
+            withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.PAUSED_OFFLINE, err0) }
+            refreshOutboxUi(active.bundle.fingerprint)
+            pushProgress(UploadPhase.PAUSED_OFFLINE, doneSet.size, ackedBytesRef.get(), errorMsg = "Waiting for internet")
+            return null
+          }
+          val sizeHint = if (
+            !isCompactAttempt &&
+            rawSizeForHint > MediaUploadPolicy.MAX_COMPACT_MEDIA_BYTES &&
+            MediaUploadPolicy.isSizeRejection(err0)
+          ) {
+            " (${maxOf(1, (rawSizeForHint + 1023) / 1024)} KB exceeds 128 KB compact limit)"
+          } else {
+            ""
+          }
+          val priorHint = initialFailure?.let { (stdTotal, stdErr) ->
+            " (after standard chunk 1/$stdTotal failed: ${MediaUploadPolicy.summarizeError(stdErr)})"
+          }.orEmpty()
+          val msg = MediaUploadPolicy.formatChunkError(record.label, 1, record.totalChunks, err0) + sizeHint + priorHint
+          withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.FAILED, msg, incrementAttempts = true) }
+          refreshOutboxUi(active.bundle.fingerprint)
+          pushProgress(UploadPhase.FAILED, doneSet.size, ackedBytesRef.get(), errorMsg = msg)
+          _uiState.update { it.copy(notice = NoticeBanner(msg, true)) }
+          return null
+        }
+      }
+
+      // Upload remaining chunks with bounded concurrency; step down to 1 with pacing on rate limits.
+      val isTor = transport?.proxyUrl?.isNotEmpty() == true
+      var effectiveConcurrency = MediaUploadPolicy.chooseChunkConcurrency(isTorMode = isTor, isCompactMode = isCompactAttempt)
+      var steppedDownOnce = false
+      while (true) {
+        val remaining = record.chunks.filter { !doneSet.contains(it.idx) }
+        if (remaining.isEmpty()) break
+        val sem = Semaphore(effectiveConcurrency)
+        val firstError = java.util.concurrent.atomic.AtomicReference<Pair<Int, String>?>(null)
+
+        coroutineScope {
+          val jobs = ArrayList<Job>(remaining.size)
+          for (chunk in remaining) {
+            val j = launch {
+              val selfJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+              if (firstError.get() != null) return@launch
+              sem.withPermit {
+                if (firstError.get() != null) return@withPermit
+                if ((isCompactAttempt || steppedDownOnce) && !bleEnabled) {
+                  delay(MediaUploadPolicy.COMPACT_CHUNK_PACING_MS)
+                }
+                val err = sendOneChunk(chunk, isProbeChunk = false)
+                if (err != null) {
+                  val recorded = firstError.compareAndSet(null, chunk.idx to err)
+                  if (recorded && (!isNetworkReadyForSettings(_uiState.value.transportSettings) || err.contains("Offline", ignoreCase = true))) {
+                    jobs.forEach { sibling -> if (sibling !== selfJob) sibling.cancel() }
+                  }
+                }
+              }
+            }
+            jobs.add(j)
+          }
+          jobs.forEach { it.join() }
+        }
+
+        val failedPair = firstError.get() ?: break
+        val (failedIdx, err) = failedPair
+        if (!isNetworkReadyForSettings(_uiState.value.transportSettings) || err.contains("Offline", ignoreCase = true)) {
+          withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.PAUSED_OFFLINE, err) }
+          refreshOutboxUi(active.bundle.fingerprint)
+          pushProgress(UploadPhase.PAUSED_OFFLINE, doneSet.size, ackedBytesRef.get(), errorMsg = "Paused — waiting for internet")
+          _uiState.update {
+            it.copy(
+              notice = NoticeBanner(
+                "${record.label} paused (${doneSet.size}/${record.totalChunks} chunks saved) — resumes when online",
+              ),
+            )
+          }
+          return null
+        }
+        if (effectiveConcurrency > 1 && !steppedDownOnce && MediaUploadPolicy.isRateLimitError(err)) {
+          effectiveConcurrency = 1
+          steppedDownOnce = true
+          pushProgress(UploadPhase.RETRYING, doneSet.size, ackedBytesRef.get(), errorMsg = "Relay busy — retrying sequentially")
+          delay(MediaUploadPolicy.COMPACT_CHUNK_PACING_MS * 2)
+          continue
+        }
+        val msg = MediaUploadPolicy.formatChunkError(record.label, failedIdx + 1, record.totalChunks, err)
+        withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.FAILED, msg, incrementAttempts = true) }
+        refreshOutboxUi(active.bundle.fingerprint)
+        pushProgress(UploadPhase.FAILED, doneSet.size, ackedBytesRef.get(), errorMsg = msg)
+        _uiState.update { it.copy(notice = NoticeBanner(msg, true)) }
+        return null
+      }
+
+      // Send manifest only after every chunk is acknowledged; never report 100% beforehand.
+      if (session?.bundle?.fingerprint != active.bundle.fingerprint) return null
+      if (cancelledUploadIds.contains(uploadId)) return null
+      pushProgress(UploadPhase.FINALIZING, record.totalChunks, record.totalBytes)
+      withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.FINALIZING, null) }
+      val m = record.manifest
+      if (bleEnabled) {
+        bleMeshTransport.broadcastSealedBlock(m.ciphertext, m.iv, m.expiresAtMs)
+      }
+      val (_, manifestErr) = publishSealedBundle(
+        active = active,
+        bundle = SealedEnvelopeBundle(
+          ciphertext = m.ciphertext,
+          iv = m.iv,
+          clientSeq = "${record.mediaId}_manifest",
+          blockId = "",
+          innerHash = m.innerHash,
+          expiresAtMs = m.expiresAtMs,
+          relayTtlSeconds = null,
+          epoch = record.epoch,
+        ),
+        maxTransientRetries = 1,
+        allowCompactFallback = false,
+      )
+      if (manifestErr == null) {
+        withContext(Dispatchers.IO) { outboxManager.removeUpload(uploadId) }
+        refreshOutboxUi(active.bundle.fingerprint)
+        _uiState.update {
+          it.copy(
+            mediaUploadProgress = null,
+            uploadProgress = null,
+          )
+        }
+        sentSinceRekey += 1
+        val rekeyThreshold = _uiState.value.autoRekeyEvery
+        if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
+          sentSinceRekey = 0
+          triggerRekey("auto")
+        }
+        wakeSyncLoop()
+      } else if (!isNetworkReadyForSettings(_uiState.value.transportSettings) ||
+        manifestErr.contains("Offline", ignoreCase = true)
+      ) {
+        withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.PAUSED_OFFLINE, manifestErr) }
+        refreshOutboxUi(active.bundle.fingerprint)
+        pushProgress(UploadPhase.PAUSED_OFFLINE, record.totalChunks, record.totalBytes, errorMsg = "All chunks saved — waiting for internet to finish")
+      } else {
+        val msg = "${record.label} manifest failed (${record.totalChunks}/${record.totalChunks} chunks saved): $manifestErr"
+        withContext(Dispatchers.IO) { outboxManager.updateUploadPhase(uploadId, UploadPhase.FAILED, msg, incrementAttempts = true) }
+        refreshOutboxUi(active.bundle.fingerprint)
+        pushProgress(UploadPhase.FAILED, record.totalChunks, record.totalBytes, errorMsg = msg)
+        _uiState.update { it.copy(notice = NoticeBanner(msg, true)) }
+      }
+      return null
+    } catch (ce: CancellationException) {
+      if (!cancelledUploadIds.contains(uploadId)) {
+        val saved = outboxManager.getUpload(uploadId)
+        if (saved != null) {
+          val reason = if (!isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+            "Paused — waiting for internet"
+          } else {
+            "Upload paused"
+          }
+          withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+            outboxManager.updateUploadPhase(uploadId, UploadPhase.PAUSED_OFFLINE, reason)
+          }
+          refreshOutboxUi(active.bundle.fingerprint)
+          pushProgress(UploadPhase.PAUSED_OFFLINE, saved.uploadedChunkIndices.size, saved.ackedBytes, errorMsg = reason)
+        }
+      }
+      throw ce
+    } finally {
+      cancelledUploadIds.remove(uploadId)
+      if (activeUploadId == uploadId) {
+        activeUploadId = null
+        activeUploadJob = null
+      }
+    }
+  }
+
+  fun resumeUpload(uploadId: String) {
+    val active = session ?: return
+    if (activeUploadJob?.isActive == true) return
+    val rec = outboxManager.getUpload(uploadId) ?: return
+    if (rec.roomFp != active.bundle.fingerprint) return
+    if (rec.epoch != active.bundle.epoch) {
+      val msg = "Room key rotated to e${active.bundle.epoch} before upload finished (was e${rec.epoch}) — please re-send"
+      viewModelScope.launch(Dispatchers.IO) {
+        outboxManager.updateUploadPhase(uploadId, UploadPhase.FAILED, msg)
+        refreshOutboxUi(active.bundle.fingerprint)
+      }
+      _uiState.update { it.copy(notice = NoticeBanner(msg, true)) }
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(sending = true) }
+      try {
+        executeResumableUpload(
+          active = active,
+          uploadId = uploadId,
+          isCompactAttempt = rec.chunkSize == MediaUploadPolicy.COMPACT_MEDIA_CHUNK_BYTES,
+          allowCompactFallback = false,
+          rawSizeForHint = rec.totalBytes,
+        )
+      } catch (_: CancellationException) {
+      } finally {
+        _uiState.update { it.copy(sending = false) }
+      }
+    }
+  }
+
+  private fun autoResumePausedUploads() {
+    val active = session ?: return
+    if (activeUploadJob?.isActive == true) return
+    if (!isNetworkReadyForSettings(_uiState.value.transportSettings)) return
+    val next = outboxManager.getResumableUploadsForRoom(active.bundle.fingerprint)
+      .firstOrNull { it.epoch == active.bundle.epoch && it.phase == UploadPhase.PAUSED_OFFLINE }
+      ?: return
+    resumeUpload(next.uploadId)
+  }
+
+  fun cancelActiveUpload(uploadId: String? = activeUploadId) {
+    val targetId = uploadId ?: _uiState.value.uploadProgress?.uploadId
+    if (targetId != null) {
+      cancelledUploadIds.add(targetId)
+    }
+    if (targetId != null && targetId == activeUploadId) {
+      activeUploadJob?.cancel()
+      activeUploadJob = null
+      activeUploadId = null
+    }
+    if (targetId != null) {
+      viewModelScope.launch(Dispatchers.IO) {
+        outboxManager.removeUpload(targetId)
+        refreshOutboxUi(session?.bundle?.fingerprint)
+      }
+    }
+    _uiState.update {
+      it.copy(
+        sending = false,
+        mediaUploadProgress = null,
+        uploadProgress = null,
+        notice = NoticeBanner("Upload cancelled"),
+      )
     }
   }
 
@@ -3209,8 +4564,13 @@ class MainViewModel internal constructor(
           },
         )
       } catch (e: Exception) {
+        if (e is CancellationException) throw e
         _uiState.update {
-          it.copy(notice = NoticeBanner("Voice note failed: ${e.message ?: "error"}", true))
+          it.copy(
+            mediaUploadProgress = null,
+            uploadProgress = null,
+            notice = NoticeBanner("Voice note failed: ${e.message ?: "error"}", true),
+          )
         }
       } finally {
         java.util.Arrays.fill(note.bytes, 0)
@@ -3376,27 +4736,90 @@ class MainViewModel internal constructor(
   fun setCallPttPressed(pressed: Boolean) = callSessionManager.setPttPressed(pressed)
 
   fun sendEnvelope(kind: String, text: String, meta: JsonObject? = null, ttl: Int? = null) {
-    if (session == null || _uiState.value.sending) return
-    _uiState.update { it.copy(sending = true) }
+    val active = session ?: return
+    if (kind == "rekey" || kind == "dag_sync") {
+      if (_uiState.value.sending) return
+      _uiState.update { it.copy(sending = true) }
+      viewModelScope.launch {
+        try {
+          val ok = commitEnvelopeSuspend(kind, text, meta, ttl)
+          if (ok && kind == "rekey") sentSinceRekey = 0
+        } finally {
+          _uiState.update { it.copy(sending = false) }
+        }
+      }
+      return
+    }
 
+    // Offline-first outgoing queue: seal locally immediately (<25ms), persist encrypted,
+    // display immediately as PENDING, and drain in background without blocking the composer.
     viewModelScope.launch {
       try {
-        val ok = commitEnvelopeSuspend(kind, text, meta, ttl)
-        _uiState.update { it.copy(sending = false) }
-        if (ok) {
-          if (kind == "rekey" || kind == "dag_sync") {
-            if (kind == "rekey") sentSinceRekey = 0
-          } else {
-            sentSinceRekey += 1
-            val rekeyThreshold = _uiState.value.autoRekeyEvery
-            if (rekeyThreshold > 0 && sentSinceRekey >= rekeyThreshold && !rekeyInFlight) {
-              sentSinceRekey = 0
-              triggerRekey("auto")
+        outboxLoaded.await()
+        val sealedBundle = sealEnvelopeBundle(active, kind, text, meta, ttl)
+        val rec = PendingEnvelopeRecord(
+          queueId = "q_${sealedBundle.clientSeq}",
+          roomFp = active.bundle.fingerprint,
+          epoch = sealedBundle.epoch,
+          clientSeq = sealedBundle.clientSeq,
+          innerHash = sealedBundle.innerHash,
+          blockId = sealedBundle.blockId,
+          kind = kind,
+          ciphertext = sealedBundle.ciphertext,
+          iv = sealedBundle.iv,
+          ttlSec = sealedBundle.relayTtlSeconds,
+          expiresAtMs = sealedBundle.expiresAtMs,
+          createdAtMs = System.currentTimeMillis(),
+          state = DeliveryState.PENDING,
+          isRelayCommit = active.backend != TransportBackend.NOSTR_MESH,
+        )
+        withContext(Dispatchers.IO) {
+          outboxManager.enqueueEnvelope(rec)
+        }
+        if (_uiState.value.transportSettings.bleMeshEnabled) {
+          bleMeshTransport.broadcastSealedBlock(sealedBundle.ciphertext, sealedBundle.iv, sealedBundle.expiresAtMs)
+        }
+        // Immediately decrypt our own queued envelope into local view on Nostr mesh
+        // (relay echoes dedup by innerHash, preventing false replay flags on custom relays).
+        if (active.backend == TransportBackend.NOSTR_MESH) {
+          syncMutex.withLock {
+            processNostrWrappedBlocks(
+              listOf(
+                NostrWrappedBlock(
+                  innerHash = sealedBundle.innerHash,
+                  ciphertext = sealedBundle.ciphertext,
+                  iv = sealedBundle.iv,
+                  createdAtSec = rec.createdAtMs / 1000L,
+                  eventId = sealedBundle.innerHash,
+                  outerPubkey = "",
+                ),
+              ),
+              fromBle = false,
+              persistToCache = false,
+              markKnownOnBle = false,
+              allowBleBroadcast = false,
+            )
+          }
+        } else {
+          decryptCustomRelayPreview(active, rec)?.let { preview ->
+            synchronized(customRelayPendingLock) {
+              customRelayPendingByQueueId[rec.queueId] = preview
             }
           }
         }
-      } finally {
-        _uiState.update { it.copy(sending = false) }
+        refreshOutboxUi(active.bundle.fingerprint)
+        if (!isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+          val blePeerCount = (_uiState.value.bleStatus as? BleMeshStatus.Active)?.peerCount ?: 0
+          val note = if (blePeerCount > 0) {
+            "Saved locally & broadcast to $blePeerCount BLE peer(s) — relay send pending"
+          } else {
+            "Saved locally (Pending) — will send automatically when internet returns"
+          }
+          _uiState.update { it.copy(notice = NoticeBanner(note)) }
+        }
+        scheduleOutboxDrain()
+      } catch (e: Exception) {
+        _uiState.update { it.copy(notice = NoticeBanner("Could not queue message: ${e.message ?: "error"}", true)) }
       }
     }
   }
@@ -3540,8 +4963,18 @@ class MainViewModel internal constructor(
         } else {
           ""
         }
-        if (active.transport.isNostrMesh) {
-          val relayCount = active.transport.nostrMesh?.relays?.size ?: 0
+        val transport = ensureActiveTransportReady(active)
+        if (transport == null) {
+          val banner = if (forgedSigCount > 0) {
+            NoticeBanner("⚠ $forgedSigCount block(s) failed ECDSA verification", true)
+          } else {
+            NoticeBanner("Offline check · ${decodedHistory.size} cached block(s) · $tipCount DAG tip(s)$missingSuffix")
+          }
+          _uiState.update { it.copy(notice = banner) }
+          return@launch
+        }
+        if (transport.isNostrMesh) {
+          val relayCount = transport.nostrMesh?.relays?.size ?: 0
           val banner = if (forgedSigCount > 0) {
             NoticeBanner("⚠ $forgedSigCount block(s) failed ECDSA verification", true)
           } else {
@@ -3550,7 +4983,7 @@ class MainViewModel internal constructor(
           _uiState.update { it.copy(notice = banner) }
           return@launch
         }
-        val res = active.transport.verifyChain(active.bundle.fingerprint)
+        val res = transport.verifyChain(active.bundle.fingerprint)
         val banner = when {
           localBrokenAt != null -> NoticeBanner("⚠ Local prev_hash mismatch at block #$localBrokenAt", true)
           forgedSigCount > 0 -> NoticeBanner("⚠ $forgedSigCount block(s) failed ECDSA verification", true)
@@ -3606,8 +5039,20 @@ class MainViewModel internal constructor(
     }
     _uiState.update { it.copy(notice = NoticeBanner("Verifying txid via $sourceLabel…")) }
     viewModelScope.launch {
+      val transport = ensureActiveTransportReady(active)
+      if (transport == null) {
+        _uiState.update {
+          it.copy(
+            notice = NoticeBanner(
+              _uiState.value.connectivityBanner ?: "Offline — cannot verify transaction right now",
+              true,
+            ),
+          )
+        }
+        return@launch
+      }
       val previouslyConfirmed = localVerifications["${block.height}:$cleanTx"]?.verifiedOnChain == true
-      val res = active.transport.verifyTxOnMempool(
+      val res = transport.verifyTxOnMempool(
         cleanTx,
         resolved.address,
         minSats,
@@ -3869,6 +5314,15 @@ class MainViewModel internal constructor(
   fun panicLock() {
     pollJob?.cancel()
     ttlJob?.cancel()
+    outboxRetryJob?.cancel()
+    outboxRetryJob = null
+    outboxDrainJob?.cancel()
+    outboxDrainJob = null
+    activeUploadJob?.cancel()
+    activeUploadJob = null
+    activeUploadId = null
+    cancelledUploadIds.clear()
+    synchronized(customRelayPendingLock) { customRelayPendingByQueueId.clear() }
     bleMeshTransport.stop()
     onionRendezvousServer?.stop()
     onionRendezvousServer = null
@@ -3905,17 +5359,24 @@ class MainViewModel internal constructor(
     forgedSigCount = 0
     sentSinceRekey = 0
     rekeyInFlight = false
+    consecutiveRelayFailures = 0
     backgroundedAtMs = null
+    val pendingTotal = outboxManager.getPendingCountAllRooms()
     _uiState.update { st ->
-      MainUiState(
+      val base = MainUiState(
         onboardingDone = st.onboardingDone,
         transportSettings = st.transportSettings,
         torState = torRuntime.state.value,
+        networkSnapshot = networkMonitor.snapshot.value,
+        bleStatus = bleMeshTransport.status.value,
+        outboxPendingCount = pendingTotal,
       )
+      base.copy(connectivityBanner = recomputeConnectivityBanner(base))
     }
   }
 
   override fun onCleared() {
+    networkMonitor.stop()
     panicLock()
     torRuntime.stop()
     super.onCleared()

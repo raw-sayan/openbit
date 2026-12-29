@@ -27,6 +27,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -175,10 +176,11 @@ object Socks5HttpClient {
     targetHost: String,
     targetPort: Int,
     useTls: Boolean,
-    soTimeoutMs: Int = 30_000,
+    soTimeoutMs: Int = 20_000,
+    connectTimeoutMs: Int = 12_000,
   ): Socket {
     val rawSocket = Socket()
-    rawSocket.connect(InetSocketAddress(proxy.host, proxy.port), 25_000)
+    rawSocket.connect(InetSocketAddress(proxy.host, proxy.port), connectTimeoutMs)
     rawSocket.soTimeout = soTimeoutMs
 
     val out = rawSocket.getOutputStream()
@@ -237,10 +239,25 @@ object Socks5HttpClient {
     return tlsSocket
   }
 
-  private fun readBoundedBytes(input: InputStream, maxBytes: Int = MAX_HTTP_RESPONSE_BYTES): ByteArray {
-    val out = ByteArrayOutputStream()
+  private class ExposedByteArrayOutputStream(initialCapacity: Int = 4096) : ByteArrayOutputStream(initialCapacity) {
+    fun buffer(): ByteArray = buf
+    fun length(): Int = count
+  }
+
+  private fun readBoundedHttpResponse(
+    input: InputStream,
+    maxBytes: Int = MAX_HTTP_RESPONSE_BYTES,
+    isHead: Boolean = false,
+  ): ByteArray {
+    val out = ExposedByteArrayOutputStream(4096)
     val buf = ByteArray(8192)
     var total = 0
+    var sepIdx = -1
+    var scannedHeaderTo = 0
+    var contentLength: Int? = null
+    var isChunked = false
+    var expectNoBody = isHead
+
     while (true) {
       val n = input.read(buf)
       if (n <= 0) break
@@ -249,8 +266,63 @@ object Socks5HttpClient {
         throw IllegalStateException("HTTP response exceeded max size ($maxBytes bytes)")
       }
       out.write(buf, 0, n)
+      val backing = out.buffer()
+      val curLen = out.length()
+      if (sepIdx == -1) {
+        val scanFrom = maxOf(0, scannedHeaderTo - 3)
+        sepIdx = findHeaderSeparator(backing, curLen, scanFrom)
+        scannedHeaderTo = curLen
+        if (sepIdx != -1) {
+          val headLines = String(backing, 0, sepIdx, Charsets.ISO_8859_1).split("\r\n")
+          val statusCode = Regex("^HTTP/\\d\\.\\d\\s+(\\d{3})")
+            .find(headLines.firstOrNull().orEmpty())
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+          if (statusCode != null && (statusCode in 100..199 || statusCode == 204 || statusCode == 304)) {
+            expectNoBody = true
+          }
+          for (line in headLines.drop(1)) {
+            val lower = line.lowercase(Locale.US)
+            if (lower.startsWith("content-length:")) {
+              contentLength = line.substringAfter(':').trim().toIntOrNull()?.takeIf { it >= 0 }
+            } else if (lower.startsWith("transfer-encoding:") && lower.contains("chunked")) {
+              isChunked = true
+            }
+          }
+          if (expectNoBody) break
+          val bodyRead = curLen - (sepIdx + 4)
+          if (contentLength != null && bodyRead >= contentLength) break
+          if (isChunked && endsWithChunkedTerminator(backing, curLen, sepIdx + 4)) break
+        }
+      } else {
+        if (expectNoBody) break
+        val bodyRead = curLen - (sepIdx + 4)
+        if (contentLength != null && bodyRead >= contentLength) break
+        if (isChunked && endsWithChunkedTerminator(backing, curLen, sepIdx + 4)) break
+      }
     }
     return out.toByteArray()
+  }
+
+  private fun endsWithChunkedTerminator(raw: ByteArray, length: Int, bodyStart: Int): Boolean {
+    val bodyLen = length - bodyStart
+    if (bodyLen < 5) return false
+    if (bodyLen == 5 &&
+      raw[bodyStart] == '0'.code.toByte() &&
+      raw[bodyStart + 1] == '\r'.code.toByte() &&
+      raw[bodyStart + 2] == '\n'.code.toByte() &&
+      raw[bodyStart + 3] == '\r'.code.toByte() &&
+      raw[bodyStart + 4] == '\n'.code.toByte()
+    ) {
+      return true
+    }
+    return bodyLen >= 7 &&
+      raw[length - 7] == '\r'.code.toByte() &&
+      raw[length - 6] == '\n'.code.toByte() &&
+      raw[length - 5] == '0'.code.toByte() &&
+      raw[length - 4] == '\r'.code.toByte() &&
+      raw[length - 3] == '\n'.code.toByte() &&
+      raw[length - 2] == '\r'.code.toByte() &&
+      raw[length - 1] == '\n'.code.toByte()
   }
 
   private fun decodeChunkedBody(raw: ByteArray): ByteArray {
@@ -277,8 +349,8 @@ object Socks5HttpClient {
     return -1
   }
 
-  private fun findHeaderSeparator(buf: ByteArray): Int {
-    for (i in 0 until buf.size - 3) {
+  private fun findHeaderSeparator(buf: ByteArray, length: Int = buf.size, from: Int = 0): Int {
+    for (i in from until length - 3) {
       if (buf[i] == '\r'.code.toByte() && buf[i + 1] == '\n'.code.toByte() &&
         buf[i + 2] == '\r'.code.toByte() && buf[i + 3] == '\n'.code.toByte()
       ) {
@@ -341,7 +413,10 @@ object Socks5HttpClient {
       if (bodyBytes.isNotEmpty()) out.write(bodyBytes)
       out.flush()
 
-      val raw = readBoundedBytes(sock.getInputStream())
+      val raw = readBoundedHttpResponse(
+        input = BufferedInputStream(sock.getInputStream(), 16_384),
+        isHead = cleanMethod == "HEAD",
+      )
       val sep = findHeaderSeparator(raw)
       if (sep == -1) throw IllegalStateException("Malformed HTTP response over SOCKS5")
       val headLines = String(raw, 0, sep, Charsets.ISO_8859_1).split("\r\n")
@@ -371,6 +446,7 @@ class TransportClient(
   val electrumUrl: String = "",
   val btcRpcUrl: String = "",
   val btcRpcAuth: String = "",
+  private val onlineCheck: (() -> Boolean)? = null,
 ) {
   companion object {
     const val DEFAULT_SUPABASE_URL = "https://ysibtufnczfizyxwdkzt.supabase.co"
@@ -399,6 +475,28 @@ class TransportClient(
     fun isLoopbackHost(host: String): Boolean {
       val h = host.lowercase(Locale.US)
       return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" || h == "10.0.2.2"
+    }
+
+    fun isPrivateLanHost(host: String): Boolean {
+      val clean = host.trim().lowercase(Locale.US).removeSurrounding("[", "]")
+      if (isLoopbackHost(clean)) return true
+      if (clean.endsWith(".local")) return true
+      val ipv4 = clean.split('.')
+      if (ipv4.size == 4) {
+        val a = ipv4[0].toIntOrNull() ?: return false
+        val b = ipv4[1].toIntOrNull() ?: return false
+        val c = ipv4[2].toIntOrNull() ?: return false
+        val d = ipv4[3].toIntOrNull() ?: return false
+        if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return false
+        return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
+      }
+      return clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("fe80:")
+    }
+
+    fun isPrivateLanUrl(rawUrl: String): Boolean = try {
+      isPrivateLanHost(URI(rawUrl.trim()).host.orEmpty())
+    } catch (_: Exception) {
+      false
     }
 
     fun isLoopbackUrl(rawUrl: String): Boolean {
@@ -515,6 +613,7 @@ class TransportClient(
       rawRelays = nostrRelays,
       proxyUrl = proxyUrl,
       allowDirect = allowDirect,
+      onlineCheck = onlineCheck,
     )
   } else {
     null
@@ -540,14 +639,17 @@ class TransportClient(
     headers: Map<String, String> = emptyMap(),
     body: String? = null,
   ): HttpResponse = withContext(Dispatchers.IO) {
+    if (!isLoopbackUrl(url) && !(allowDirect && isPrivateLanUrl(url)) && onlineCheck?.invoke() == false) {
+      throw OfflineException("Offline — no validated internet connection")
+    }
     if (proxyEndpoint != null) {
       return@withContext Socks5HttpClient.requestViaSocks5(proxyEndpoint, url, method, headers, body)
     }
 
     val conn = (URL(url).openConnection() as HttpURLConnection).apply {
       requestMethod = method
-      connectTimeout = 12_000
-      readTimeout = 15_000
+      connectTimeout = 8_000
+      readTimeout = 12_000
       for ((k, v) in headers) setRequestProperty(k, v)
       if (body != null) {
         doOutput = true
@@ -975,6 +1077,9 @@ class TransportClient(
 
   private fun openElectrumSocket(ep: ElectrumEndpoint): Socket {
     val isLocal = isLoopbackHost(ep.host)
+    if (!isLocal && !(allowDirect && isPrivateLanHost(ep.host)) && onlineCheck?.invoke() == false) {
+      throw OfflineException("Offline — no validated internet connection")
+    }
     val isOnion = ep.host.lowercase(Locale.US).endsWith(".onion")
     if (isOnion && proxyEndpoint == null) {
       throw IllegalStateException("Refusing .onion Electrum server without Tor proxy (fail-closed)")
