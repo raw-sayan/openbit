@@ -245,6 +245,7 @@ class MainActivity : ComponentActivity() {
               onRetryPending = vm::retryAllPending,
               onResumeUpload = vm::resumeUpload,
               onCancelUpload = vm::cancelActiveUpload,
+              onRetryMedia = vm::retryMediaDownload,
             )
           }
         }

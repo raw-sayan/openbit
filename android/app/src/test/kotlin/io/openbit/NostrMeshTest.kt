@@ -362,7 +362,7 @@ class NostrMeshTest {
     assertTrue(NostrMeshProtocol.DEFAULT_FANOUT >= NostrMeshProtocol.DEFAULT_NOSTR_RELAYS.size)
     val directPool = NostrMeshProtocol.normalizeRelayPool(null, hasProxy = false)
     assertTrue(directPool.none { NostrMeshProtocol.isOnionUrl(it) })
-    assertTrue(directPool.size >= 6)
+    assertTrue(directPool.size >= 5)
 
     val tracker = RelayHealthTracker(listOf("wss://a.example", "wss://b.example"))
     tracker.recordFailure("wss://a.example", nowMs = 1_000L)

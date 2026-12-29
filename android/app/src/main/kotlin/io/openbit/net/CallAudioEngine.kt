@@ -37,20 +37,18 @@ class CallAudioEngine(context: Context) {
   @Volatile var speakerOn: Boolean = false
     private set
 
-  fun start(onEncodedAudioFrame: (ByteArray) -> Unit) {
+  fun start(onEncodedAudioFrame: (ByteArray) -> Unit): String? =
     startInternal(onEncodedAudioFrame = onEncodedAudioFrame, onRawPcmFrame = null)
-  }
 
-  fun startRawPcmCapture(onRawPcmFrame: (ShortArray) -> Unit) {
+  fun startRawPcmCapture(onRawPcmFrame: (ShortArray) -> Unit): String? =
     startInternal(onEncodedAudioFrame = null, onRawPcmFrame = onRawPcmFrame)
-  }
 
   @SuppressLint("MissingPermission")
   private fun startInternal(
     onEncodedAudioFrame: ((ByteArray) -> Unit)?,
     onRawPcmFrame: ((ShortArray) -> Unit)?,
-  ) {
-    if (!running.compareAndSet(false, true)) return
+  ): String? {
+    if (!running.compareAndSet(false, true)) return null
 
     try {
       audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -62,36 +60,64 @@ class CallAudioEngine(context: Context) {
       SAMPLE_RATE,
       AudioFormat.CHANNEL_OUT_MONO,
       AudioFormat.ENCODING_PCM_16BIT,
-    ).coerceAtLeast(FRAME_SAMPLES * 8)
+    )
+    if (minPlayBuf <= 0) {
+      running.set(false)
+      stop()
+      return "AudioTrack buffer configuration failed"
+    }
 
-    val track = AudioTrack.Builder()
-      .setAudioAttributes(
-        AudioAttributes.Builder()
-          .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-          .build(),
-      )
-      .setAudioFormat(
-        AudioFormat.Builder()
-          .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-          .setSampleRate(SAMPLE_RATE)
-          .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-          .build(),
-      )
-      .setBufferSizeInBytes(minPlayBuf)
-      .setTransferMode(AudioTrack.MODE_STREAM)
-      .build()
+    val track = try {
+      AudioTrack.Builder()
+        .setAudioAttributes(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build(),
+        )
+        .setAudioFormat(
+          AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+            .build(),
+        )
+        .setBufferSizeInBytes(minPlayBuf.coerceAtLeast(FRAME_SAMPLES * 8))
+        .setTransferMode(AudioTrack.MODE_STREAM)
+        .build()
+    } catch (e: Exception) {
+      running.set(false)
+      stop()
+      return "AudioTrack init failed: ${e.message ?: "error"}"
+    }
+    if (track.state != AudioTrack.STATE_INITIALIZED) {
+      try {
+        track.release()
+      } catch (_: Exception) {
+      }
+      running.set(false)
+      stop()
+      return "AudioTrack init failed"
+    }
     audioTrack = track
     try {
       track.play()
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+      running.set(false)
+      stop()
+      return "AudioTrack playback failed: ${e.message ?: "error"}"
     }
 
     val minRecBuf = AudioRecord.getMinBufferSize(
       SAMPLE_RATE,
       AudioFormat.CHANNEL_IN_MONO,
       AudioFormat.ENCODING_PCM_16BIT,
-    ).coerceAtLeast(FRAME_SAMPLES * 4)
+    )
+    if (minRecBuf <= 0) {
+      running.set(false)
+      stop()
+      return "AudioRecord buffer configuration failed"
+    }
 
     val rec = try {
       AudioRecord(
@@ -99,12 +125,16 @@ class CallAudioEngine(context: Context) {
         SAMPLE_RATE,
         AudioFormat.CHANNEL_IN_MONO,
         AudioFormat.ENCODING_PCM_16BIT,
-        minRecBuf,
+        minRecBuf.coerceAtLeast(FRAME_SAMPLES * 4),
       )
     } catch (_: SecurityException) {
       running.set(false)
       stop()
-      return
+      return "Microphone permission denied"
+    } catch (e: Exception) {
+      running.set(false)
+      stop()
+      return "AudioRecord init failed: ${e.message ?: "error"}"
     }
 
     if (rec.state != AudioRecord.STATE_INITIALIZED) {
@@ -114,7 +144,7 @@ class CallAudioEngine(context: Context) {
       }
       running.set(false)
       stop()
-      return
+      return "AudioRecord init failed"
     }
 
     audioRecord = rec
@@ -133,10 +163,10 @@ class CallAudioEngine(context: Context) {
 
     try {
       rec.startRecording()
-    } catch (_: Exception) {
+    } catch (e: Exception) {
       running.set(false)
       stop()
-      return
+      return "AudioRecord start failed: ${e.message ?: "error"}"
     }
 
     recordThread = thread(start = true, name = "openbit-call-rec") {
@@ -168,6 +198,7 @@ class CallAudioEngine(context: Context) {
         }
       }
     }
+    return null
   }
 
   fun playEncodedFrame(adpcmBytes: ByteArray) {

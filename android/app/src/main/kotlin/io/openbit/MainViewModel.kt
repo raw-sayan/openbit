@@ -18,7 +18,10 @@ import io.openbit.crypto.CryptoEngine
 import io.openbit.crypto.IdentityKeys
 import io.openbit.crypto.RoomBundle
 import io.openbit.media.MediaAssembler
+import io.openbit.media.MediaFetchStateTracker
+import io.openbit.media.MediaFetchUiState
 import io.openbit.media.MediaProcessor
+import io.openbit.media.MediaReassemblyResult
 import io.openbit.media.MediaTempCache
 import io.openbit.media.MediaUploadPolicy
 import io.openbit.media.MediaUploadSpeedTracker
@@ -39,6 +42,7 @@ import io.openbit.net.EmbeddedTorManager
 import io.openbit.net.NetworkMonitor
 import io.openbit.net.NetworkSnapshot
 import io.openbit.net.NostrMeshProtocol
+import io.openbit.net.NostrMeshTransport
 import io.openbit.net.NostrWrappedBlock
 import io.openbit.net.OfflineException
 import io.openbit.net.OnionRendezvousServer
@@ -222,6 +226,7 @@ data class MainUiState(
   val bleNeedsLocationSettings: Boolean = false,
   val onionRendezvousState: OnionRendezvousState = OnionRendezvousState.Idle,
   val decryptedMedia: Map<String, DecryptedMediaBlob> = emptyMap(),
+  val mediaStatus: Map<String, MediaFetchUiState> = emptyMap(),
   val mediaUploadProgress: Pair<Int, Int>? = null,
   val uploadProgress: UploadProgressUiState? = null,
   val networkSnapshot: NetworkSnapshot = NetworkSnapshot(),
@@ -365,12 +370,26 @@ class MainViewModel internal constructor(
   private var pendingCameraFile: java.io.File? = null
   private val decryptedMediaCache = LinkedHashMap<String, DecryptedMediaBlob>()
   private val mediaDecryptLock = Any()
+  private val mediaFetchTracker = MediaFetchStateTracker()
+  private var liveSubscriptionHandle: AutoCloseable? = null
+  private var liveSubscriptionTransport: NostrMeshTransport? = null
+  private var liveSubscriptionRoomFp: String? = null
+  private var liveSubscriptionEpoch: Int = -1
+  private var liveCollectorJob: Job? = null
+  private var livePushChannel: kotlinx.coroutines.channels.Channel<NostrWrappedBlock>? = null
+  @Volatile private var liveConnectedRelays: Int = 0
+  private val liveSubGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+  private var mediaRecoveryJob: Job? = null
+  @Volatile private var lastMediaRecoveryAtMs: Long = 0L
 
   companion object {
     private val PERSISTENT_KINDS = setOf("rekey", "wallet", "pay", "split", "settle", "vote", "rsvp", "ack", "dag_sync")
     private const val BACKGROUND_AUTO_LOCK_MS = 30_000L
     private const val TOR_BOOTSTRAP_TIMEOUT_MS = 25_000L
     private const val ACTIVE_POLL_INTERVAL_MS = 2_500L
+    private const val LIVE_SAFETY_POLL_INTERVAL_MS = 10_000L
+    private const val LIVE_COALESCE_WINDOW_MS = 50L
+    private const val MEDIA_RECOVERY_COOLDOWN_MS = 10_000L
     private const val MAX_BACKOFF_POLL_MS = 30_000L
     private const val OFFLINE_POLL_IDLE_MS = 10_000L
   }
@@ -638,13 +657,15 @@ class MainViewModel internal constructor(
         built.close()
         return@withLock null
       }
-      session = latest.copy(transport = built)
+      val updated = latest.copy(transport = built)
+      session = updated
       updateUiWithBanner {
         it.copy(
           modeLabel = built.modeLabel,
           nostrTotalRelays = built.nostrMesh?.relays?.size ?: it.nostrTotalRelays,
         )
       }
+      attachLiveSubscriptionIfReady(updated)
       built
     }
   }
@@ -1314,6 +1335,7 @@ class MainViewModel internal constructor(
         if (cleanRelays != cur.nostrRelays) {
           nostrSinceSec = 0L
         }
+        detachLiveSubscription()
         applyTorModeToActiveSession(nextSettings)
       }
     }
@@ -1369,8 +1391,10 @@ class MainViewModel internal constructor(
           newTransport.close()
           return@launch
         }
+        detachLiveSubscription()
         cur.transport?.close()
-        session = cur.copy(transport = newTransport)
+        val updatedSession = cur.copy(transport = newTransport)
+        session = updatedSession
         consecutiveRelayFailures = 0
         updateUiWithBanner {
           it.copy(
@@ -1387,6 +1411,7 @@ class MainViewModel internal constructor(
             ),
           )
         }
+        attachLiveSubscriptionIfReady(updatedSession)
         wakeSyncLoop()
         scheduleOutboxDrain()
         autoResumePausedUploads()
@@ -1740,6 +1765,11 @@ class MainViewModel internal constructor(
     outboxRetryJob?.cancel()
     outboxRetryJob = null
     synchronized(customRelayPendingLock) { customRelayPendingByQueueId.clear() }
+    detachLiveSubscription()
+    mediaRecoveryJob?.cancel()
+    mediaRecoveryJob = null
+    mediaFetchTracker.clear()
+    lastMediaRecoveryAtMs = 0L
     session?.transport?.close()
     session?.bundle?.wipe()
     session?.identity?.wipe()
@@ -1806,6 +1836,7 @@ class MainViewModel internal constructor(
         totalHeight = 0L,
         folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias, verifiedPeers = verifiedPeers),
         decryptedMedia = emptyMap(),
+        mediaStatus = emptyMap(),
         mediaUploadProgress = null,
         uploadProgress = null,
         pendingCustomRelayBlocks = emptyList(),
@@ -1915,6 +1946,7 @@ class MainViewModel internal constructor(
     refreshOutboxUi(bundle.fingerprint)
 
     startLoops()
+    session?.let { attachLiveSubscriptionIfReady(it) }
     maybeStartBleMeshForActiveSession()
     if (onlineNow) {
       scheduleOutboxDrain()
@@ -2119,6 +2151,11 @@ class MainViewModel internal constructor(
       val alias = nick.trim().replace(Regex("[^\\w-]"), "").take(24)
         .ifEmpty { CryptoEngine.makeAlias() }
 
+      detachLiveSubscription()
+      mediaRecoveryJob?.cancel()
+      mediaRecoveryJob = null
+      mediaFetchTracker.clear()
+      lastMediaRecoveryAtMs = 0L
       session?.transport?.close()
       session?.bundle?.wipe()
       session?.identity?.wipe()
@@ -2197,6 +2234,7 @@ class MainViewModel internal constructor(
           totalHeight = room.height,
           folded = ChainEngine.foldBlocks(emptyList(), identity.pubFp, alias, verifiedPeers = verifiedPeers),
           decryptedMedia = emptyMap(),
+          mediaStatus = emptyMap(),
           mediaUploadProgress = null,
           uploadProgress = null,
           nwc = if (loadedNwc != null) {
@@ -2257,6 +2295,99 @@ class MainViewModel internal constructor(
     }
   }
 
+  private fun detachLiveSubscription() {
+    liveSubGeneration.incrementAndGet()
+    val handle = liveSubscriptionHandle
+    liveSubscriptionHandle = null
+    liveSubscriptionTransport = null
+    liveSubscriptionRoomFp = null
+    liveSubscriptionEpoch = -1
+    liveConnectedRelays = 0
+    handle?.let {
+      try {
+        it.close()
+      } catch (_: Exception) {
+      }
+    }
+    liveCollectorJob?.cancel()
+    liveCollectorJob = null
+    livePushChannel?.close()
+    livePushChannel = null
+  }
+
+  private fun attachLiveSubscriptionIfReady(active: VaultSession) {
+    val mesh = active.transport?.nostrMesh ?: return
+    val roomFp = active.bundle.fingerprint
+    val epoch = active.bundle.epoch
+    if (
+      liveSubscriptionHandle != null &&
+      liveSubscriptionTransport === mesh &&
+      liveSubscriptionRoomFp == roomFp &&
+      liveSubscriptionEpoch == epoch
+    ) {
+      return
+    }
+    detachLiveSubscription()
+    val channel = kotlinx.coroutines.channels.Channel<NostrWrappedBlock>(
+      kotlinx.coroutines.channels.Channel.UNLIMITED,
+    )
+    val initialSinceSec = maxOf(
+      0L,
+      (System.currentTimeMillis() / 1000L) - NostrMeshProtocol.LIVE_PUSH_JITTER_OVERLAP_SEC,
+    )
+    livePushChannel = channel
+    liveSubscriptionTransport = mesh
+    liveSubscriptionRoomFp = roomFp
+    liveSubscriptionEpoch = epoch
+    val gen = liveSubGeneration.incrementAndGet()
+
+    liveCollectorJob = viewModelScope.launch {
+      while (isActive) {
+        val first = channel.receiveCatching().getOrNull() ?: break
+        val batch = ArrayList<NostrWrappedBlock>(8)
+        batch.add(first)
+        // Brief coalescing window so bursts of media chunks fold once while messages stay sub-100ms.
+        delay(LIVE_COALESCE_WINDOW_MS)
+        while (batch.size < 128) {
+          val next = channel.tryReceive().getOrNull() ?: break
+          batch.add(next)
+        }
+        val cur = session ?: break
+        if (cur.bundle.fingerprint != roomFp) break
+        syncMutex.withLock {
+          processNostrWrappedBlocks(batch, fromBle = false)
+        }
+      }
+    }
+
+    liveSubscriptionHandle = mesh.subscribeLive(
+      tagKeyBytes = active.bundle.tagKeyBytes,
+      sinceSec = initialSinceSec,
+      onBlock = { block ->
+        channel.trySend(block)
+      },
+      onStatus = { status ->
+        if (liveSubGeneration.get() != gen || session?.bundle?.fingerprint != roomFp) return@subscribeLive
+        liveConnectedRelays = status.connectedRelays
+        if (status.connectedRelays > 0) {
+          consecutiveRelayFailures = 0
+        }
+        updateUiWithBanner { cur ->
+          val healthy = if (status.connectedRelays > cur.nostrHealthyRelays) {
+            status.connectedRelays
+          } else {
+            cur.nostrHealthyRelays
+          }
+          cur.copy(
+            nostrHealthyRelays = healthy,
+            nostrTotalRelays = maxOf(cur.nostrTotalRelays, status.totalRelays),
+            relaysUnreachable = if (status.connectedRelays > 0) false else cur.relaysUnreachable,
+          )
+        }
+      },
+    )
+  }
+
   private fun startLoops() {
     pollJob?.cancel()
     ttlJob?.cancel()
@@ -2274,6 +2405,7 @@ class MainViewModel internal constructor(
             MAX_BACKOFF_POLL_MS,
             ACTIVE_POLL_INTERVAL_MS shl minOf(consecutiveRelayFailures, 4),
           )
+          liveConnectedRelays > 0 -> LIVE_SAFETY_POLL_INTERVAL_MS
           else -> ACTIVE_POLL_INTERVAL_MS
         }
         val wake = syncWakeSignal
@@ -2290,6 +2422,10 @@ class MainViewModel internal constructor(
         }
         if (expiredOutbox > 0) {
           refreshOutboxUi(session?.bundle?.fingerprint)
+        }
+        val activeForMedia = session
+        if (activeForMedia != null) {
+          reconcileMediaFetchStates(_uiState.value.folded, activeForMedia, now)
         }
         syncMutex.withLock {
           val s = session ?: return@withLock
@@ -2572,9 +2708,11 @@ class MainViewModel internal constructor(
       priorEpochKeys.clear()
       priorEpochKeys.putAll(decoded.priorEpochKeys)
       if (decoded.ratcheted) {
-        session = curSession.copy(bundle = decoded.bundle)
+        val updatedAfterRatchet = curSession.copy(bundle = decoded.bundle)
+        session = updatedAfterRatchet
         curSession.bundle.wipe()
         sentSinceRekey = 0
+        attachLiveSubscriptionIfReady(updatedAfterRatchet)
         maybeStartBleMeshForActiveSession()
         val rotatedFp = decoded.bundle.fingerprint
         val rotatedEpoch = decoded.bundle.epoch
@@ -2627,6 +2765,7 @@ class MainViewModel internal constructor(
     try {
       if (transport.isNostrMesh) {
         val mesh = transport.nostrMesh ?: return
+        attachLiveSubscriptionIfReady(active)
         // Drain any offline BLE blocks queued for Tor/Nostr relay bridge outside syncMutex.
         val pendingBridge = bleMeshTransport.getPendingBridgeItems()
         for (item in pendingBridge) {
@@ -2641,18 +2780,22 @@ class MainViewModel internal constructor(
         }
         val fetchRes = mesh.fetchSealedBlocks(active.bundle.tagKeyBytes, nostrSinceSec)
         if (session !== active && session?.bundle?.fingerprint != active.bundle.fingerprint) return
-        if (fetchRes.healthyRelays > 0) {
-          consecutiveRelayFailures = 0
-          nostrSinceSec = maxOf(0L, (System.currentTimeMillis() / 1000L) - 900L)
-        } else {
-          consecutiveRelayFailures += 1
-        }
-        updateUiWithBanner {
-          it.copy(
-            nostrHealthyRelays = fetchRes.healthyRelays,
-            nostrTotalRelays = fetchRes.queriedRelays,
-            relaysUnreachable = fetchRes.healthyRelays == 0 && isNetworkReadyForSettings(it.transportSettings),
-          )
+        if (fetchRes.queriedRelays > 0) {
+          if (fetchRes.healthyRelays > 0) {
+            consecutiveRelayFailures = 0
+            nostrSinceSec = maxOf(0L, (System.currentTimeMillis() / 1000L) - 900L)
+          } else if (liveConnectedRelays == 0) {
+            consecutiveRelayFailures += 1
+          }
+          updateUiWithBanner {
+            it.copy(
+              nostrHealthyRelays = maxOf(fetchRes.healthyRelays, liveConnectedRelays),
+              nostrTotalRelays = fetchRes.queriedRelays,
+              relaysUnreachable = fetchRes.healthyRelays == 0 &&
+                liveConnectedRelays == 0 &&
+                isNetworkReadyForSettings(it.transportSettings),
+            )
+          }
         }
         val missing = syncMutex.withLock {
           processNostrWrappedBlocks(fetchRes.blocks, fromBle = false)
@@ -3256,6 +3399,7 @@ class MainViewModel internal constructor(
     bundle: SealedEnvelopeBundle,
     maxTransientRetries: Int = 0,
     allowCompactFallback: Boolean = false,
+    minAcksOverride: Int? = null,
   ): Pair<List<String>, String?> {
     val transport = ensureActiveTransportReady(active)
       ?: return Pair(
@@ -3275,6 +3419,7 @@ class MainViewModel internal constructor(
               ciphertext = bundle.ciphertext,
               iv = bundle.iv,
               tagKeyBytes = active.bundle.tagKeyBytes,
+              minAcksOverride = minAcksOverride,
             )
             return Pair(res.ackedRelays, null)
           } catch (pubErr: Exception) {
@@ -3718,6 +3863,7 @@ class MainViewModel internal constructor(
 
     val toEvict = ArrayList<String>()
     val toDecrypt = ArrayList<io.openbit.state.MediaAssemblyEntry>()
+    val readyIds: Set<String>
     synchronized(mediaDecryptLock) {
       for ((mediaId, entry) in folded.mediaItems) {
         val m = entry.manifest ?: continue
@@ -3727,7 +3873,11 @@ class MainViewModel internal constructor(
           }
           continue
         }
-        if (entry.isComplete && !decryptedMediaCache.containsKey(mediaId)) {
+        if (
+          entry.isComplete &&
+          !decryptedMediaCache.containsKey(mediaId) &&
+          !mediaFetchTracker.shouldSkipDecrypt(mediaId, entry.receivedChunks)
+        ) {
           toDecrypt.add(entry)
         }
       }
@@ -3738,37 +3888,188 @@ class MainViewModel internal constructor(
         }
         _uiState.update { it.copy(decryptedMedia = decryptedMediaCache.toMap()) }
       }
+      readyIds = decryptedMediaCache.keys.toSet()
     }
+
+    val nowMs = System.currentTimeMillis()
+    reconcileMediaFetchStates(folded, active, nowMs, readyIdsOverride = readyIds)
 
     if (toDecrypt.isNotEmpty()) {
       val roomFp = active.bundle.fingerprint
       viewModelScope.launch(Dispatchers.Default) {
         var addedAny = false
+        var failedAny = false
         for (entry in toDecrypt) {
           val m = entry.manifest ?: continue
-          val plain = MediaAssembler.reassembleMedia(entry, roomFp) ?: continue
-          synchronized(mediaDecryptLock) {
-            if (session?.bundle?.fingerprint == roomFp && !decryptedMediaCache.containsKey(m.mediaId)) {
-              while (decryptedMediaCache.size >= 24) {
-                val oldest = decryptedMediaCache.keys.firstOrNull() ?: break
-                decryptedMediaCache.remove(oldest)?.let { java.util.Arrays.fill(it.bytes, 0) }
+          when (val result = MediaAssembler.reassembleMediaDetailed(entry, roomFp)) {
+            is MediaReassemblyResult.Success -> {
+              val plain = result.bytes
+              synchronized(mediaDecryptLock) {
+                if (session?.bundle?.fingerprint == roomFp && !decryptedMediaCache.containsKey(m.mediaId)) {
+                  while (decryptedMediaCache.size >= 24) {
+                    val oldest = decryptedMediaCache.keys.firstOrNull() ?: break
+                    decryptedMediaCache.remove(oldest)?.let { java.util.Arrays.fill(it.bytes, 0) }
+                  }
+                  decryptedMediaCache[m.mediaId] = DecryptedMediaBlob(
+                    mediaId = m.mediaId,
+                    plainSha256 = m.plainSha256,
+                    bytes = plain,
+                  )
+                  mediaFetchTracker.markDecryptSucceeded(m.mediaId, entry.receivedChunks, m.totalChunks)
+                  addedAny = true
+                } else {
+                  java.util.Arrays.fill(plain, 0)
+                }
               }
-              decryptedMediaCache[m.mediaId] = DecryptedMediaBlob(
-                mediaId = m.mediaId,
-                plainSha256 = m.plainSha256,
-                bytes = plain,
-              )
-              addedAny = true
-            } else {
-              java.util.Arrays.fill(plain, 0)
+            }
+            is MediaReassemblyResult.Failure -> {
+              if (session?.bundle?.fingerprint == roomFp) {
+                mediaFetchTracker.markDecryptFailed(
+                  mediaId = m.mediaId,
+                  reason = result.reason,
+                  receivedChunks = entry.receivedChunks,
+                  totalChunks = m.totalChunks,
+                )
+                failedAny = true
+              }
             }
           }
         }
-        if (addedAny) {
-          val snapshot = synchronized(mediaDecryptLock) { decryptedMediaCache.toMap() }
-          _uiState.update { it.copy(decryptedMedia = snapshot) }
+        if (addedAny || failedAny) {
+          val mediaSnap = synchronized(mediaDecryptLock) { decryptedMediaCache.toMap() }
+          val statusSnap = mediaFetchTracker.snapshot()
+          _uiState.update { it.copy(decryptedMedia = mediaSnap, mediaStatus = statusSnap) }
         }
       }
+    }
+  }
+
+  private fun reconcileMediaFetchStates(
+    folded: FoldedChainState,
+    active: VaultSession,
+    nowMs: Long,
+    readyIdsOverride: Set<String>? = null,
+  ) {
+    val readyIds = readyIdsOverride ?: synchronized(mediaDecryptLock) { decryptedMediaCache.keys.toSet() }
+    val reconciled = mediaFetchTracker.reconcile(folded.mediaItems, readyIds, nowMs)
+    if (reconciled.states != _uiState.value.mediaStatus) {
+      _uiState.update { it.copy(mediaStatus = reconciled.states) }
+    }
+    if (reconciled.autoRecoverIds.isNotEmpty()) {
+      triggerMediaRecoverySweep(active, force = false, targetMediaIds = reconciled.autoRecoverIds)
+    }
+  }
+
+  private fun triggerMediaRecoverySweep(
+    active: VaultSession,
+    force: Boolean,
+    targetMediaIds: Collection<String>? = null,
+  ) {
+    val itemsNow = _uiState.value.folded.mediaItems
+    val baselineById = LinkedHashMap<String, Int>()
+    val idsToTrack = targetMediaIds ?: itemsNow.keys
+    for (id in idsToTrack) {
+      val entry = itemsNow[id]
+      if (entry != null && entry.manifest != null && !entry.manifest.burned && !entry.isComplete) {
+        baselineById[id] = entry.receivedChunks
+      } else if (targetMediaIds != null && entry == null) {
+        baselineById[id] = 0
+      }
+    }
+    if (!isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+      if (baselineById.isNotEmpty()) {
+        val changed = mediaFetchTracker.markRecoveryFinished(
+          baselineReceivedById = baselineById,
+          items = itemsNow,
+          reasonOverride = "Offline — reconnect to retry",
+        )
+        if (changed) {
+          _uiState.update { it.copy(mediaStatus = mediaFetchTracker.snapshot()) }
+        }
+      }
+      return
+    }
+    val nowMs = System.currentTimeMillis()
+    if (!force && nowMs - lastMediaRecoveryAtMs < MEDIA_RECOVERY_COOLDOWN_MS) return
+    if (mediaRecoveryJob?.isActive == true) return
+    lastMediaRecoveryAtMs = nowMs
+    val roomFp = active.bundle.fingerprint
+    mediaRecoveryJob = viewModelScope.launch {
+      var sweepError: String? = null
+      try {
+        val mesh = ensureActiveTransportReady(active)?.nostrMesh
+        if (mesh == null) {
+          sweepError = if (!isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+            "Offline — reconnect to retry"
+          } else {
+            "Relay unavailable — tap to retry"
+          }
+          return@launch
+        }
+        val fetchRes = mesh.fetchSealedBlocks(
+          tagKeyBytes = active.bundle.tagKeyBytes,
+          sinceSec = 0L,
+          waitForAll = true,
+        )
+        if (session?.bundle?.fingerprint != roomFp) return@launch
+        if (fetchRes.blocks.isNotEmpty()) {
+          syncMutex.withLock {
+            processNostrWrappedBlocks(fetchRes.blocks, fromBle = false)
+          }
+        } else if (fetchRes.queriedRelays > 0 && fetchRes.healthyRelays == 0) {
+          sweepError = "Relays unreachable — tap to retry"
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (_: Exception) {
+        sweepError = "Recovery failed — tap to retry"
+      } finally {
+        if (session?.bundle?.fingerprint == roomFp) {
+          val latestItems = _uiState.value.folded.mediaItems
+          val finishBaseline = LinkedHashMap(baselineById)
+          for ((id, st) in mediaFetchTracker.snapshot()) {
+            if (st.recoveryAttempted && !finishBaseline.containsKey(id)) {
+              finishBaseline[id] = latestItems[id]?.receivedChunks ?: st.receivedChunks
+            }
+          }
+          if (finishBaseline.isNotEmpty()) {
+            val changed = mediaFetchTracker.markRecoveryFinished(
+              baselineReceivedById = finishBaseline,
+              items = latestItems,
+              reasonOverride = sweepError,
+            )
+            if (changed) {
+              _uiState.update { it.copy(mediaStatus = mediaFetchTracker.snapshot()) }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fun retryMediaDownload(mediaId: String) {
+    val cleanId = mediaId.trim().lowercase(Locale.US)
+    if (cleanId.isEmpty()) return
+    val active = session ?: return
+    val entry = _uiState.value.folded.mediaItems[cleanId]
+    val rec = entry?.receivedChunks ?: 0
+    val tot = entry?.manifest?.totalChunks ?: 0
+    if (entry != null && entry.isComplete) {
+      mediaFetchTracker.resetForManualRetry(cleanId, receivedChunks = rec, totalChunks = tot)
+      _uiState.update { it.copy(mediaStatus = mediaFetchTracker.snapshot()) }
+      onFoldedUpdated(_uiState.value.folded, active)
+    } else if (!isNetworkReadyForSettings(_uiState.value.transportSettings)) {
+      mediaFetchTracker.markMissingChunks(cleanId, rec, tot, "Offline — reconnect to retry")
+      _uiState.update { it.copy(mediaStatus = mediaFetchTracker.snapshot()) }
+    } else {
+      mediaFetchTracker.resetForManualRetry(
+        cleanId,
+        receivedChunks = rec,
+        totalChunks = tot,
+        markRecoveryAttempted = true,
+      )
+      _uiState.update { it.copy(mediaStatus = mediaFetchTracker.snapshot()) }
+      triggerMediaRecoverySweep(active, force = true, targetMediaIds = listOf(cleanId))
     }
   }
 
@@ -4177,6 +4478,7 @@ class MainViewModel internal constructor(
           ),
           maxTransientRetries = 1,
           allowCompactFallback = isProbeChunk && allowCompactFallback,
+          minAcksOverride = NostrMeshProtocol.MEDIA_REPLICATION_MIN_ACKS,
         )
         if (err != null) {
           if (bleEnabled && isNetworkReadyForSettings(_uiState.value.transportSettings).not()) {
@@ -4319,6 +4621,7 @@ class MainViewModel internal constructor(
         ),
         maxTransientRetries = 1,
         allowCompactFallback = false,
+        minAcksOverride = NostrMeshProtocol.MEDIA_REPLICATION_MIN_ACKS,
       )
       if (manifestErr == null) {
         withContext(Dispatchers.IO) { outboxManager.removeUpload(uploadId) }
@@ -4328,6 +4631,42 @@ class MainViewModel internal constructor(
             mediaUploadProgress = null,
             uploadProgress = null,
           )
+        }
+        // Immediately fold sender's own sealed chunks + manifest locally for instant display.
+        if (active.transport?.isNostrMesh == true && session?.bundle?.fingerprint == active.bundle.fingerprint) {
+          val nowSec = System.currentTimeMillis() / 1000L
+          val selfWrapped = ArrayList<NostrWrappedBlock>(record.chunks.size + 1)
+          for (c in record.chunks) {
+            selfWrapped.add(
+              NostrWrappedBlock(
+                innerHash = c.innerHash,
+                ciphertext = c.ciphertext,
+                iv = c.iv,
+                createdAtSec = nowSec,
+                eventId = c.innerHash,
+                outerPubkey = "",
+              ),
+            )
+          }
+          selfWrapped.add(
+            NostrWrappedBlock(
+              innerHash = m.innerHash,
+              ciphertext = m.ciphertext,
+              iv = m.iv,
+              createdAtSec = nowSec,
+              eventId = m.innerHash,
+              outerPubkey = "",
+            ),
+          )
+          syncMutex.withLock {
+            processNostrWrappedBlocks(
+              selfWrapped,
+              fromBle = false,
+              persistToCache = true,
+              markKnownOnBle = true,
+              allowBleBroadcast = false,
+            )
+          }
         }
         sentSinceRekey += 1
         val rekeyThreshold = _uiState.value.autoRekeyEvery
@@ -5308,12 +5647,17 @@ class MainViewModel internal constructor(
     synchronized(mediaDecryptLock) {
       decryptedMediaCache.values.forEach { java.util.Arrays.fill(it.bytes, 0) }
       decryptedMediaCache.clear()
+      mediaFetchTracker.clear()
     }
+    lastMediaRecoveryAtMs = 0L
   }
 
   fun panicLock() {
     pollJob?.cancel()
     ttlJob?.cancel()
+    mediaRecoveryJob?.cancel()
+    mediaRecoveryJob = null
+    detachLiveSubscription()
     outboxRetryJob?.cancel()
     outboxRetryJob = null
     outboxDrainJob?.cancel()

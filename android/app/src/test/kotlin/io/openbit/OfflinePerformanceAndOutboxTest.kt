@@ -7,7 +7,10 @@ import io.openbit.media.UploadProgressUiState
 import io.openbit.net.BleMeshStatus
 import io.openbit.net.ConnectivityClassifier
 import io.openbit.net.ConnectivityStatus
+import io.openbit.net.FetchQuorumPolicy
+import io.openbit.net.LiveRelayMessageParser
 import io.openbit.net.NetworkTransportType
+import io.openbit.net.NostrMeshProtocol
 import io.openbit.net.NostrMeshTransport
 import io.openbit.net.OfflineException
 import io.openbit.net.TorMode
@@ -596,5 +599,345 @@ class OfflinePerformanceAndOutboxTest {
     assertTrue(TransportClient.isPrivateLanUrl("http://relay.local:8787"))
     assertFalse(TransportClient.isPrivateLanUrl("https://relay.damus.io"))
     assertFalse(TransportClient.isPrivateLanUrl("http://172.32.0.1:8787"))
+  }
+
+  @Test
+  fun defaultRelaysTorTimeoutParityQuorumPolicyAndLiveParserWork() {
+    // 1. Dead relay removed while preserving >= 5 clearnet + .onion & fanout coverage.
+    assertFalse(NostrMeshProtocol.DEFAULT_NOSTR_RELAYS.any { it.contains("nostr.mom", ignoreCase = true) })
+    assertTrue(NostrMeshProtocol.DEFAULT_FANOUT >= NostrMeshProtocol.DEFAULT_NOSTR_RELAYS.size)
+    val directPool = NostrMeshProtocol.normalizeRelayPool(null, hasProxy = false)
+    assertTrue(directPool.none { NostrMeshProtocol.isOnionUrl(it) })
+    assertTrue(directPool.size >= 5)
+
+    // 2. Tor fetch timeout parity (>= publish timeout over proxy).
+    val torFetchMs = NostrMeshProtocol.computeFetchTimeoutMs(8_000L, hasProxy = true)
+    val torPubMs = NostrMeshProtocol.computePublishTimeoutMs(8_000L, hasProxy = true)
+    assertEquals(18_000L, torFetchMs)
+    assertEquals(18_000L, torPubMs)
+    assertTrue(torFetchMs >= torPubMs)
+    assertEquals(8_000L, NostrMeshProtocol.computeFetchTimeoutMs(8_000L, hasProxy = false))
+
+    // 3. Adaptive replication quorum for media chunks/manifests.
+    assertEquals(3, NostrMeshProtocol.computeEffectiveMinAcks(2, targetCount = 5, healthyCount = 5, minAcksOverride = 3))
+    assertEquals(3, NostrMeshProtocol.computeEffectiveMinAcks(2, targetCount = 5, healthyCount = 4, minAcksOverride = 3))
+    assertEquals(2, NostrMeshProtocol.computeEffectiveMinAcks(2, targetCount = 5, healthyCount = 3, minAcksOverride = 3))
+    assertEquals(2, NostrMeshProtocol.computeEffectiveMinAcks(2, targetCount = 5, healthyCount = 2, minAcksOverride = 3))
+    assertEquals(1, NostrMeshProtocol.computeEffectiveMinAcks(2, targetCount = 1, healthyCount = 1, minAcksOverride = 3))
+
+    // 4. Bounded quorum fetch window stops tail blocking on dead relays while recovery waits for all.
+    assertEquals(
+      0L,
+      FetchQuorumPolicy.remainingWaitMs(
+        targetCount = 5,
+        completedCount = 5,
+        healthyCount = 2,
+        quorumTarget = 2,
+        firstSuccessAtMs = 1_000L,
+        quorumReachedAtMs = 1_200L,
+        nowMs = 1_200L,
+        graceMs = 1_500L,
+        singleRelayGraceMs = 3_000L,
+        maxWaitMs = 20_000L,
+        startedAtMs = 0L,
+        waitForAll = false,
+      ),
+    )
+    assertEquals(
+      1_500L,
+      FetchQuorumPolicy.remainingWaitMs(
+        targetCount = 5,
+        completedCount = 2,
+        healthyCount = 2,
+        quorumTarget = 2,
+        firstSuccessAtMs = 500L,
+        quorumReachedAtMs = 1_000L,
+        nowMs = 1_000L,
+        graceMs = 1_500L,
+        singleRelayGraceMs = 3_000L,
+        maxWaitMs = 20_000L,
+        startedAtMs = 0L,
+        waitForAll = false,
+      ),
+    )
+    assertEquals(
+      0L,
+      FetchQuorumPolicy.remainingWaitMs(
+        targetCount = 5,
+        completedCount = 2,
+        healthyCount = 2,
+        quorumTarget = 2,
+        firstSuccessAtMs = 500L,
+        quorumReachedAtMs = 1_000L,
+        nowMs = 2_500L,
+        graceMs = 1_500L,
+        singleRelayGraceMs = 3_000L,
+        maxWaitMs = 20_000L,
+        startedAtMs = 0L,
+        waitForAll = false,
+      ),
+    )
+    assertEquals(
+      2_500L,
+      FetchQuorumPolicy.remainingWaitMs(
+        targetCount = 5,
+        completedCount = 1,
+        healthyCount = 1,
+        quorumTarget = 2,
+        firstSuccessAtMs = 1_000L,
+        quorumReachedAtMs = null,
+        nowMs = 1_500L,
+        graceMs = 1_500L,
+        singleRelayGraceMs = 3_000L,
+        maxWaitMs = 20_000L,
+        startedAtMs = 0L,
+        waitForAll = false,
+      ),
+    )
+    assertEquals(
+      17_500L,
+      FetchQuorumPolicy.remainingWaitMs(
+        targetCount = 5,
+        completedCount = 2,
+        healthyCount = 2,
+        quorumTarget = 2,
+        firstSuccessAtMs = 500L,
+        quorumReachedAtMs = 1_000L,
+        nowMs = 2_500L,
+        graceMs = 1_500L,
+        singleRelayGraceMs = 3_000L,
+        maxWaitMs = 20_000L,
+        startedAtMs = 0L,
+        waitForAll = true,
+      ),
+    )
+
+    // 5. Reconnect exponential backoff caps cleanly at 30s.
+    assertEquals(1_500L, NostrMeshProtocol.computeLiveReconnectBackoffMs(1))
+    assertEquals(3_000L, NostrMeshProtocol.computeLiveReconnectBackoffMs(2))
+    assertEquals(6_000L, NostrMeshProtocol.computeLiveReconnectBackoffMs(3))
+    assertEquals(24_000L, NostrMeshProtocol.computeLiveReconnectBackoffMs(5))
+    assertEquals(30_000L, NostrMeshProtocol.computeLiveReconnectBackoffMs(10))
+
+    // 6. Live relay message envelope parser handles EVENT, EOSE, CLOSED, OK, NOTICE, and junk.
+    val parserJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+    val evFrame = LiveRelayMessageParser.parse("""["EVENT","live_abc",{"id":"123","kind":4004}]""", parserJson)
+    assertNotNull(evFrame)
+    assertEquals("EVENT", evFrame!!.type)
+    assertEquals("live_abc", evFrame.subId)
+    assertNotNull(evFrame.event)
+
+    val eoseFrame = LiveRelayMessageParser.parse("""["EOSE","live_abc"]""", parserJson)
+    assertEquals("EOSE", eoseFrame?.type)
+    assertEquals("live_abc", eoseFrame?.subId)
+
+    val closedFrame = LiveRelayMessageParser.parse("""["CLOSED","live_abc","rate-limited"]""", parserJson)
+    assertEquals("CLOSED", closedFrame?.type)
+    assertEquals("rate-limited", closedFrame?.reason)
+
+    val okFrame = LiveRelayMessageParser.parse("""["OK","ABCDEF",false,"too big"]""", parserJson)
+    assertEquals("OK", okFrame?.type)
+    assertEquals("abcdef", okFrame?.eventId)
+    assertEquals(false, okFrame?.accepted)
+    assertEquals("too big", okFrame?.reason)
+
+    val noticeFrame = LiveRelayMessageParser.parse("""["NOTICE","slow\n\tdown"]""", parserJson)
+    assertEquals("NOTICE", noticeFrame?.type)
+    assertEquals("slow down", noticeFrame?.reason)
+
+    assertNull(LiveRelayMessageParser.parse("not json", parserJson))
+    assertNull(LiveRelayMessageParser.parse("{}", parserJson))
+    assertNull(LiveRelayMessageParser.parse("""["EVENT","sub_only"]""", parserJson))
+  }
+
+  @Test
+  fun liveQuorumFetchSkipsHangingRelayAndSubscribeLiveHandlesEoseClosedAndPing() = runBlocking {
+    val wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    fun performWsHandshake(sock: java.net.Socket): Pair<java.io.BufferedInputStream, java.io.OutputStream> {
+      val inp = java.io.BufferedInputStream(sock.getInputStream())
+      val out = sock.getOutputStream()
+      val headerBuf = java.io.ByteArrayOutputStream()
+      var h0 = -1; var h1 = -1; var h2 = -1
+      while (headerBuf.size() < 8192) {
+        val b = inp.read()
+        if (b == -1) throw java.io.EOFException("EOF in handshake")
+        headerBuf.write(b)
+        if (h0 == '\r'.code && h1 == '\n'.code && h2 == '\r'.code && b == '\n'.code) break
+        h0 = h1; h1 = h2; h2 = b
+      }
+      val key = String(headerBuf.toByteArray(), Charsets.ISO_8859_1)
+        .split("\r\n")
+        .first { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }
+        .substringAfter(':')
+        .trim()
+      val accept = java.util.Base64.getEncoder().encodeToString(
+        java.security.MessageDigest.getInstance("SHA-1")
+          .digest((key + wsGuid).toByteArray(Charsets.US_ASCII)),
+      )
+      out.write(
+        ("HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          "Sec-WebSocket-Accept: $accept\r\n\r\n").toByteArray(Charsets.ISO_8859_1),
+      )
+      out.flush()
+      return inp to out
+    }
+
+    fun readClientFrame(inp: java.io.InputStream): Pair<Int, String>? {
+      val b0 = inp.read()
+      if (b0 == -1) return null
+      val b1 = inp.read()
+      if (b1 == -1) return null
+      val opcode = b0 and 0x0F
+      val masked = (b1 and 0x80) != 0
+      var len = (b1 and 0x7F).toLong()
+      if (len == 126L) {
+        val e0 = inp.read(); val e1 = inp.read()
+        if (e0 == -1 || e1 == -1) return null
+        len = (((e0 and 0xFF) shl 8) or (e1 and 0xFF)).toLong()
+      }
+      val mask = if (masked) ByteArray(4).also { arr ->
+        var off = 0
+        while (off < 4) { val r = inp.read(arr, off, 4 - off); if (r == -1) return null; off += r }
+      } else ByteArray(0)
+      val data = ByteArray(len.toInt())
+      var off = 0
+      while (off < data.size) { val r = inp.read(data, off, data.size - off); if (r == -1) return null; off += r }
+      if (masked) for (i in data.indices) data[i] = (data[i].toInt() xor mask[i and 3].toInt()).toByte()
+      return opcode to String(data, Charsets.UTF_8)
+    }
+
+    fun writeServerText(out: java.io.OutputStream, text: String) {
+      val bytes = text.toByteArray(Charsets.UTF_8)
+      synchronized(out) {
+        out.write(0x81)
+        if (bytes.size < 126) {
+          out.write(bytes.size)
+        } else {
+          out.write(126)
+          out.write((bytes.size ushr 8) and 0xFF)
+          out.write(bytes.size and 0xFF)
+        }
+        out.write(bytes)
+        out.flush()
+      }
+    }
+
+    fun startRelayServer(mode: String, pingReceived: java.util.concurrent.atomic.AtomicBoolean): java.net.ServerSocket {
+      val ss = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+      val parserJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+      Thread {
+        while (!ss.isClosed) {
+          val sock = try { ss.accept() } catch (_: Exception) { break }
+          Thread {
+            try {
+              sock.soTimeout = 15_000
+              val (inp, out) = performWsHandshake(sock)
+              while (!sock.isClosed && !ss.isClosed) {
+                val frame = readClientFrame(inp) ?: break
+                val (opcode, text) = frame
+                when (opcode) {
+                  0x8 -> break
+                  0x9 -> {
+                    pingReceived.set(true)
+                    synchronized(out) { out.write(byteArrayOf(0x8A.toByte(), 0x00)); out.flush() }
+                  }
+                  0x1 -> {
+                    val arr = try {
+                      parserJson.parseToJsonElement(text) as? kotlinx.serialization.json.JsonArray ?: continue
+                    } catch (_: Exception) {
+                      continue
+                    }
+                    val type = (arr.getOrNull(0) as? kotlinx.serialization.json.JsonPrimitive)?.content ?: continue
+                    val subId = (arr.getOrNull(1) as? kotlinx.serialization.json.JsonPrimitive)?.content
+                    if (type == "REQ" && subId != null) {
+                      when (mode) {
+                        "eose" -> writeServerText(out, """["EOSE","$subId"]""")
+                        "closed" -> writeServerText(out, """["CLOSED","$subId","rate-limited"]""")
+                        "hang" -> Thread.sleep(15_000L)
+                      }
+                    }
+                  }
+                }
+              }
+            } catch (_: Exception) {
+            } finally {
+              runCatching { sock.close() }
+            }
+          }.apply { isDaemon = true; start() }
+        }
+      }.apply { isDaemon = true; start() }
+      return ss
+    }
+
+    val pingFast = java.util.concurrent.atomic.AtomicBoolean(false)
+    val pingClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+    val fast1 = startRelayServer("eose", pingFast)
+    val fast2 = startRelayServer("eose", java.util.concurrent.atomic.AtomicBoolean(false))
+    val hanging = startRelayServer("hang", java.util.concurrent.atomic.AtomicBoolean(false))
+    val closedRelay = startRelayServer("closed", pingClosed)
+
+    val tagKey = ByteArray(32) { (it + 1).toByte() }
+    val transport = NostrMeshTransport(
+      rawRelays = listOf(
+        "ws://127.0.0.1:${fast1.localPort}",
+        "ws://127.0.0.1:${fast2.localPort}",
+        "ws://127.0.0.1:${hanging.localPort}",
+      ),
+      allowDirect = true,
+      minAcks = 2,
+      opTimeoutMs = 10_000L,
+    )
+    try {
+      // 1. Bounded quorum fetch returns early (~1.5s grace) instead of waiting 10s+ for hanging relay.
+      val t0 = System.currentTimeMillis()
+      val res = transport.fetchSealedBlocks(tagKeyBytes = tagKey, sinceSec = 0L)
+      val elapsed = System.currentTimeMillis() - t0
+      assertEquals(2, res.healthyRelays)
+      assertEquals(3, res.queriedRelays)
+      assertTrue("Expected bounded quorum fetch < 5000ms, got ${elapsed}ms", elapsed < 5_000L)
+    } finally {
+      transport.close()
+    }
+
+    // 2. subscribeLive ignores CLOSED (never marks connected) and marks connected on EOSE + sends Ping while idle.
+    val liveTransport = NostrMeshTransport(
+      rawRelays = listOf(
+        "ws://127.0.0.1:${fast1.localPort}",
+        "ws://127.0.0.1:${closedRelay.localPort}",
+      ),
+      allowDirect = true,
+      minAcks = 1,
+      opTimeoutMs = 5_000L,
+    )
+    val maxConnected = java.util.concurrent.atomic.AtomicInteger(0)
+    val everTwoConnected = java.util.concurrent.atomic.AtomicBoolean(false)
+    val sub = liveTransport.subscribeLive(
+      tagKeyBytes = tagKey,
+      sinceSec = 0L,
+      onBlock = {},
+      onStatus = { st ->
+        maxConnected.updateAndGet { prev -> maxOf(prev, st.connectedRelays) }
+        if (st.connectedRelays >= 2) everTwoConnected.set(true)
+      },
+    )
+    try {
+      val waitStart = System.currentTimeMillis()
+      while (System.currentTimeMillis() - waitStart < 10_500L && (!pingFast.get() || maxConnected.get() < 1)) {
+        Thread.sleep(100L)
+      }
+      assertEquals(1, maxConnected.get())
+      assertFalse("CLOSED relay must not be counted as connected", everTwoConnected.get())
+      assertTrue("Expected RFC 6455 Ping frame within 10.5s idle window", pingFast.get())
+    } finally {
+      sub.close()
+      liveTransport.close()
+      runCatching { fast1.close() }
+      runCatching { fast2.close() }
+      runCatching { hanging.close() }
+      runCatching { closedRelay.close() }
+    }
   }
 }

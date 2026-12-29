@@ -31,17 +31,87 @@ import kotlin.math.sqrt
 object CallRules {
   const val MAX_GROUP_CALL_PARTICIPANTS = 6 // host + up to 5 remote peers
   const val MAX_GROUP_INVITEES = MAX_GROUP_CALL_PARTICIPANTS - 1
-  const val CALL_OFFER_TTL_SEC = 45
-  const val CALL_OFFER_MAX_AGE_MS = 45_000L
+  const val CALL_OFFER_TTL_SEC = 60
+  const val CALL_OFFER_MAX_AGE_MS = 60_000L
   const val CALL_OFFER_MAX_FUTURE_SKEW_MS = 60_000L
-  const val CALL_CONNECT_TIMEOUT_MS = 20_000L
+  const val CALL_LAN_CONNECT_TIMEOUT_MS = 20_000L
+  const val CALL_TOR_CONNECT_TIMEOUT_MS = 65_000L
+  const val CALL_CONNECT_TIMEOUT_MS = CALL_LAN_CONNECT_TIMEOUT_MS
+  const val CALL_TOR_RETRY_DELAY_MS = 2_500L
+  const val CALL_TOR_MAX_RETRY_ATTEMPTS = 24
   const val CALL_DECLINE_MUTE_MS = 30_000L
-  const val CALL_SOCKET_HELLO_TIMEOUT_MS = 10_000L
+  const val CALL_SOCKET_HELLO_TIMEOUT_MS = 30_000L
   const val CALL_ONION_VIRTUAL_PORT = 8788
   const val MAX_HANDLED_SIGNAL_IDS = 512
   const val MAX_COMPLETED_CALL_IDS = 128
   const val MAX_TRACKED_DECLINED_PEERS = 128
   const val SPEAKING_HANGOVER_MS = 600L
+
+  private val RETRYABLE_TOR_CONNECT_RE = Regex(
+    "SOCKS5 CONNECT failed \\(code (1|3|4|5|6)\\)|timed out|timeout|reset|closed unexpectedly|connection refused|unreachable|broken pipe|eof",
+    RegexOption.IGNORE_CASE,
+  )
+
+  fun connectTimeoutMsFor(mode: CallTransportMode): Long =
+    if (mode == CallTransportMode.TOR_ONION) CALL_TOR_CONNECT_TIMEOUT_MS else CALL_LAN_CONNECT_TIMEOUT_MS
+
+  fun isRetryableTorConnectError(message: String?): Boolean =
+    !message.isNullOrBlank() && RETRYABLE_TOR_CONNECT_RE.containsMatchIn(message)
+
+  fun describeTorConnectFailure(lastError: String?, attempts: Int): String {
+    val detail = lastError?.trim().orEmpty()
+    val attemptLabel = if (attempts == 1) "1 attempt" else "$attempts attempts"
+    return when {
+      detail.contains("code 3", ignoreCase = true) ->
+        "Tor network unreachable after $attemptLabel"
+      detail.contains("code 4", ignoreCase = true) || detail.contains("unreachable", ignoreCase = true) ->
+        "Tor .onion unreachable (HSDir timeout after $attemptLabel)"
+      detail.contains("code 1", ignoreCase = true) ->
+        "Tor SOCKS5 failure after $attemptLabel"
+      detail.contains("code 5", ignoreCase = true) || detail.contains("connection refused", ignoreCase = true) ->
+        "Tor peer refused connection after $attemptLabel"
+      detail.contains("timed out", ignoreCase = true) || detail.contains("timeout", ignoreCase = true) ->
+        "Tor connection timed out after $attemptLabel"
+      detail.isNotEmpty() ->
+        "Tor connection failed ($detail)"
+      else ->
+        "Tor .onion unreachable (HSDir timeout)"
+    }
+  }
+
+  suspend fun <T> connectTorWithRetry(
+    deadlineMs: Long,
+    maxAttempts: Int = CALL_TOR_MAX_RETRY_ATTEMPTS,
+    retryDelayMs: Long = CALL_TOR_RETRY_DELAY_MS,
+    clockFn: () -> Long = System::currentTimeMillis,
+    delayFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+    onAttempt: (attempt: Int, remainingMs: Long) -> Unit = { _, _ -> },
+    dialFn: suspend (attempt: Int, remainingMs: Long) -> T,
+  ): Result<Pair<T, Int>> {
+    var attempt = 0
+    var lastError: String? = null
+    while (attempt < maxAttempts) {
+      val remainingMs = deadlineMs - clockFn()
+      if (remainingMs <= 0L) break
+      attempt += 1
+      onAttempt(attempt, remainingMs)
+      try {
+        val value = dialFn(attempt, remainingMs)
+        return Result.success(value to attempt)
+      } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        lastError = e.message
+        if (!isRetryableTorConnectError(lastError)) {
+          return Result.failure(IllegalStateException(describeTorConnectFailure(lastError, attempt), e))
+        }
+        val waitMs = minOf(retryDelayMs, maxOf(0L, deadlineMs - clockFn()))
+        if (waitMs <= 0L || attempt >= maxAttempts) break
+        delayFn(waitMs)
+      }
+    }
+    return Result.failure(IllegalStateException(describeTorConnectFailure(lastError, maxOf(1, attempt))))
+  }
 }
 
 enum class CallKind(val wireValue: String) {
@@ -119,6 +189,7 @@ sealed interface CallUiState {
     val mode: CallTransportMode,
     val callKind: CallKind = CallKind.DIRECT,
     val participants: List<CallParticipantUi> = emptyList(),
+    val statusDetail: String = "",
   ) : CallUiState
 
   data class Active(

@@ -111,6 +111,7 @@ class CallSessionManager(
   @Volatile private var activeCallKind: CallKind = CallKind.DIRECT
   @Volatile private var activeIsGroupHost: Boolean = false
   @Volatile private var activeMode: CallTransportMode = CallTransportMode.TOR_ONION
+  @Volatile private var activeConnectDeadlineMs: Long = 0L
   @Volatile private var activeMyPubFp: String = ""
   @Volatile private var activeMyAlias: String = ""
   @Volatile private var activeRoomFp: String = ""
@@ -754,8 +755,14 @@ class CallSessionManager(
                 peerVerified = activePeerVerified,
                 mode = activeMode,
                 callKind = CallKind.DIRECT,
+                statusDetail = if (needsClientConnect) {
+                  if (activeMode == CallTransportMode.TOR_ONION) "Preparing Tor connection…" else "Connecting over LAN…"
+                } else {
+                  if (activeMode == CallTransportMode.TOR_ONION) "Waiting for peer over Tor…" else "Waiting for peer on LAN…"
+                },
               )
-              startConnectTimeout(sig.callId)
+              activeConnectDeadlineMs = System.currentTimeMillis() + CallRules.connectTimeoutMsFor(activeMode)
+              startConnectTimeout(sig.callId, activeMode)
 
               if (needsClientConnect) {
                 val ep = if (sig.encEndpoints.isNotEmpty()) {
@@ -881,8 +888,9 @@ class CallSessionManager(
       slot.state = CallParticipantState.CONNECTING
       slot.connectTimeoutJob?.cancel()
       slot.connectTimeoutJob = scope.launch {
-        delay(CALL_CONNECT_TIMEOUT_MS)
-        handleGroupSlotDisconnect(sig.callId, peerFp, "timed out connecting")
+        val peerTimeoutMs = CallRules.connectTimeoutMsFor(activeMode)
+        delay(peerTimeoutMs)
+        handleGroupSlotDisconnect(sig.callId, peerFp, "timed out connecting (${peerTimeoutMs / 1000L}s)")
       }
     }
     refreshGroupUiRoster(sig.callId, forceBroadcast = false)
@@ -1057,6 +1065,11 @@ class CallSessionManager(
           peerVerified = activePeerVerified,
           mode = mode,
           callKind = cur.callKind,
+          statusDetail = when {
+            !callerHasEndpoint && mode == CallTransportMode.TOR_ONION -> "Publishing Tor address…"
+            mode == CallTransportMode.TOR_ONION -> "Preparing Tor connection…"
+            else -> "Connecting over LAN…"
+          },
         )
         true
       }
@@ -1066,7 +1079,8 @@ class CallSessionManager(
       kp.wipe()
       return
     }
-    startConnectTimeout(offer.callId)
+    activeConnectDeadlineMs = System.currentTimeMillis() + CallRules.connectTimeoutMsFor(mode)
+    startConnectTimeout(offer.callId, mode)
 
     var hostedOnionId: String? = null
     var hostedPort = 0
@@ -1118,7 +1132,20 @@ class CallSessionManager(
 
     val hasServer = synchronized(sessionLock) { serverSocket != null }
     if (hasServer) {
-      acceptIncomingDirectSocketAsync(offer.callId, System.currentTimeMillis() + CALL_CONNECT_TIMEOUT_MS)
+      _callState.update { curState ->
+        if (curState is CallUiState.Connecting && curState.callId == offer.callId) {
+          curState.copy(
+            statusDetail = if (mode == CallTransportMode.TOR_ONION) {
+              "Waiting for peer over Tor…"
+            } else {
+              "Waiting for peer on LAN…"
+            },
+          )
+        } else {
+          curState
+        }
+      }
+      acceptIncomingDirectSocketAsync(offer.callId, System.currentTimeMillis() + CallRules.connectTimeoutMsFor(mode))
     } else {
       connectToPeerEndpointAsync(offer.callId, ep, mode, torMode, proxyUrl, isDirectCaller = false)
     }
@@ -1266,15 +1293,20 @@ class CallSessionManager(
     }
   }
 
-  private fun startConnectTimeout(callId: String) {
+  private fun startConnectTimeout(callId: String, mode: CallTransportMode) {
+    val timeoutMs = CallRules.connectTimeoutMsFor(mode)
     connectTimeoutJob?.cancel()
     connectTimeoutJob = scope.launch {
-      delay(CALL_CONNECT_TIMEOUT_MS)
+      delay(timeoutMs)
       val cur = _callState.value
       if (activeCallId == callId && cur is CallUiState.Connecting && !tearingDown.get()) {
         val sendRef = lastSendSignal
         completedCallIds.add(callId)
-        _callEventMessage.value = "Call connection timed out (20s)"
+        _callEventMessage.value = if (mode == CallTransportMode.TOR_ONION) {
+          "Tor .onion call connection timed out (${timeoutMs / 1000L}s)"
+        } else {
+          "Call connection timed out (${timeoutMs / 1000L}s)"
+        }
         hangup(sendRef)
       }
     }
@@ -1285,19 +1317,23 @@ class CallSessionManager(
     connectTimeoutJob = null
   }
 
-  private fun acceptIncomingDirectSocketAsync(callId: String, deadlineMs: Long) {
+  private fun acceptIncomingDirectSocketAsync(callId: String, ringDeadlineMs: Long) {
     val ss = synchronized(sessionLock) { serverSocket } ?: return
     ioJob?.cancel()
     ioJob = scope.launch {
       try {
         while (isActive && activeCallId == callId && !tearingDown.get()) {
           if (synchronized(sessionLock) { peerSocket != null }) return@launch
-          val remainingMs = deadlineMs - System.currentTimeMillis()
+          val effectiveDeadlineMs = maxOf(ringDeadlineMs, activeConnectDeadlineMs)
+          val remainingMs = effectiveDeadlineMs - System.currentTimeMillis()
           if (remainingMs <= 0L) break
           ss.soTimeout = remainingMs.coerceIn(500L, 45_000L).toInt()
           val sock = try {
             ss.accept()
           } catch (_: java.net.SocketTimeoutException) {
+            if (System.currentTimeMillis() < maxOf(ringDeadlineMs, activeConnectDeadlineMs)) {
+              continue
+            }
             break
           }
           if (activeCallId != callId || tearingDown.get()) {
@@ -1339,7 +1375,10 @@ class CallSessionManager(
             }
           }
         }
-        val waitUntil = minOf(deadlineMs, System.currentTimeMillis() + CallRules.CALL_SOCKET_HELLO_TIMEOUT_MS)
+        val waitUntil = minOf(
+          maxOf(ringDeadlineMs, activeConnectDeadlineMs),
+          System.currentTimeMillis() + CallRules.CALL_SOCKET_HELLO_TIMEOUT_MS,
+        )
         while (activeCallId == callId && !tearingDown.get() && !mediaLoopStarted && directAuthAttempts.get() > 0 && System.currentTimeMillis() < waitUntil) {
           delay(100L)
         }
@@ -1377,7 +1416,7 @@ class CallSessionManager(
 
   private fun acceptGroupSocketsLoop(callId: String, ringDeadlineMs: Long) {
     val ss = synchronized(sessionLock) { serverSocket } ?: return
-    val maxDeadlineMs = ringDeadlineMs + CALL_CONNECT_TIMEOUT_MS + 1_000L
+    val maxDeadlineMs = ringDeadlineMs + CallRules.connectTimeoutMsFor(activeMode) + 1_000L
     ioJob?.cancel()
     ioJob = scope.launch {
       try {
@@ -1398,6 +1437,13 @@ class CallSessionManager(
           val sock = try {
             ss.accept()
           } catch (_: java.net.SocketTimeoutException) {
+            val nowAfter = System.currentTimeMillis()
+            val stillAwaiting = synchronized(sessionLock) {
+              groupSlots.values.any { it.state == CallParticipantState.CONNECTING && it.socket == null }
+            }
+            if (nowAfter < ringDeadlineMs || (stillAwaiting && nowAfter < maxDeadlineMs)) {
+              continue
+            }
             break
           }
           if (activeCallId != callId || tearingDown.get()) {
@@ -1492,11 +1538,21 @@ class CallSessionManager(
   ) {
     ioJob?.cancel()
     ioJob = scope.launch {
+      val sendRef = lastSendSignal
+      val targetFpSnapshot = activePeerFp
+      val callKindSnapshot = activeCallKind
       try {
         val sock: Socket = if (mode == CallTransportMode.LAN_DIRECT) {
           val lanHost = ep.lanHost.orEmpty()
           require(CallNetworkUtils.isPrivateLanIpv4(lanHost, allowLoopback = true) && ep.port in 1..65535) {
             "Rejected non-LAN IP in LAN Direct call signal"
+          }
+          _callState.update { cur ->
+            if (cur is CallUiState.Connecting && cur.callId == callId) {
+              cur.copy(statusDetail = "Connecting over LAN ($lanHost:${ep.port})…")
+            } else {
+              cur
+            }
           }
           Socket().apply {
             connect(InetSocketAddress(lanHost, ep.port), 12_000)
@@ -1513,13 +1569,33 @@ class CallSessionManager(
           }
           val proxy = Socks5HttpClient.parseProxyUrl(proxyStr)
             ?: throw IllegalStateException("Invalid SOCKS5h proxy for call")
-          Socks5HttpClient.openSocks5Socket(
-            proxy = proxy,
-            targetHost = "$rawOnion.onion",
-            targetPort = ep.port,
-            useTls = false,
-            soTimeoutMs = 45_000,
+          val deadlineMs = System.currentTimeMillis() + CallRules.CALL_TOR_CONNECT_TIMEOUT_MS
+          val res = CallRules.connectTorWithRetry(
+            deadlineMs = deadlineMs,
+            onAttempt = { attempt, _ ->
+              _callState.update { cur ->
+                if (cur is CallUiState.Connecting && cur.callId == callId) {
+                  cur.copy(statusDetail = "Connecting over Tor (attempt $attempt/${CallRules.CALL_TOR_MAX_RETRY_ATTEMPTS})…")
+                } else {
+                  cur
+                }
+              }
+            },
+            dialFn = { _, remainingMs ->
+              if (!isActive || activeCallId != callId || tearingDown.get()) {
+                throw kotlinx.coroutines.CancellationException("Call cancelled")
+              }
+              Socks5HttpClient.openSocks5Socket(
+                proxy = proxy,
+                targetHost = "$rawOnion.onion",
+                targetPort = ep.port,
+                useTls = false,
+                soTimeoutMs = remainingMs.coerceIn(1_000L, 25_000L).toInt(),
+                connectTimeoutMs = remainingMs.coerceIn(1_000L, 12_000L).toInt(),
+              )
+            },
           )
+          res.getOrThrow().first
         }
         val session = synchronized(sessionLock) {
           if (activeCallId != callId || tearingDown.get()) null else cryptoSession
@@ -1527,6 +1603,13 @@ class CallSessionManager(
         if (session == null) {
           sock.close()
           return@launch
+        }
+        _callState.update { cur ->
+          if (cur is CallUiState.Connecting && cur.callId == callId) {
+            cur.copy(statusDetail = "Authenticating encrypted call…")
+          } else {
+            cur
+          }
         }
         val out = sock.getOutputStream()
         // Authenticate socket immediately with encrypted HELLO frame so host can bind this peer securely.
@@ -1547,10 +1630,26 @@ class CallSessionManager(
           return@launch
         }
         tryStartDirectMediaLoopIfReady(callId)
+      } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
       } catch (e: Exception) {
         if (activeCallId == callId && !tearingDown.get()) {
+          completedCallIds.add(callId)
           cleanupLocalResources()
           _callEventMessage.value = "Unable to connect call: ${e.message ?: "unreachable"}"
+          if (sendRef != null) {
+            withContext(kotlinx.coroutines.NonCancellable) {
+              val meta = buildJsonObject {
+                put("callId", JsonPrimitive(callId))
+                put("callKind", JsonPrimitive(callKindSnapshot.wireValue))
+                put("action", JsonPrimitive(if (callKindSnapshot == CallKind.GROUP) "leave" else "hangup"))
+                if (targetFpSnapshot.isNotEmpty()) {
+                  put("targetPubFp", JsonPrimitive(targetFpSnapshot))
+                }
+              }
+              runCatching { sendRef("call_signal", "call failed", meta, CALL_OFFER_TTL_SEC) }
+            }
+          }
         }
       }
     }
@@ -1595,6 +1694,25 @@ class CallSessionManager(
     mode: CallTransportMode,
     callKind: CallKind,
   ) {
+    audioEngine.muted = false
+    audioEngine.pttMode = false
+    audioEngine.pttPressed = false
+    val audioErr = audioEngine.start { adpcmBytes ->
+      val frame = ByteArray(1 + adpcmBytes.size)
+      frame[0] = CallFrameType.AUDIO
+      System.arraycopy(adpcmBytes, 0, frame, 1, adpcmBytes.size)
+      if (!txQueue.offer(frame)) {
+        txQueue.poll()
+        txQueue.offer(frame)
+      }
+    }
+    if (audioErr != null) {
+      val sendRef = lastSendSignal
+      _callEventMessage.value = "Call audio failed: $audioErr"
+      scope.launch { hangup(sendRef) }
+      return
+    }
+
     val svcLabel = if (callKind == CallKind.GROUP) "GROUP · ${mode.label}" else mode.label
     CallForegroundService.start(appContext, svcLabel)
     _callState.value = CallUiState.Active(
@@ -1609,19 +1727,6 @@ class CallSessionManager(
       isHost = false,
       pttMode = false,
     )
-
-    audioEngine.muted = false
-    audioEngine.pttMode = false
-    audioEngine.pttPressed = false
-    audioEngine.start { adpcmBytes ->
-      val frame = ByteArray(1 + adpcmBytes.size)
-      frame[0] = CallFrameType.AUDIO
-      System.arraycopy(adpcmBytes, 0, frame, 1, adpcmBytes.size)
-      if (!txQueue.offer(frame)) {
-        txQueue.poll()
-        txQueue.offer(frame)
-      }
-    }
 
     txJob?.cancel()
     txJob = scope.launch {
@@ -1721,6 +1826,22 @@ class CallSessionManager(
     }
     if (!startNow) return
 
+    audioEngine.muted = false
+    audioEngine.pttMode = false
+    audioEngine.pttPressed = false
+    val audioErr = audioEngine.startRawPcmCapture { pcm ->
+      if (!hostMicQueue.offer(pcm)) {
+        hostMicQueue.poll()
+        hostMicQueue.offer(pcm)
+      }
+    }
+    if (audioErr != null) {
+      val sendRef = lastSendSignal
+      _callEventMessage.value = "Group call audio failed: $audioErr"
+      scope.launch { hangup(sendRef) }
+      return
+    }
+
     CallForegroundService.start(appContext, "GROUP HOST · ${mode.label}")
     _callState.value = CallUiState.Active(
       callId = callId,
@@ -1735,16 +1856,6 @@ class CallSessionManager(
       participants = initialRoster,
       pttMode = false,
     )
-
-    audioEngine.muted = false
-    audioEngine.pttMode = false
-    audioEngine.pttPressed = false
-    audioEngine.startRawPcmCapture { pcm ->
-      if (!hostMicQueue.offer(pcm)) {
-        hostMicQueue.poll()
-        hostMicQueue.offer(pcm)
-      }
-    }
 
     mixerJob?.cancel()
     mixerJob = scope.launch {
@@ -2038,6 +2149,7 @@ class CallSessionManager(
       activeCallId = null
       activeCallKind = CallKind.DIRECT
       activeIsGroupHost = false
+      activeConnectDeadlineMs = 0L
       activePeerFp = ""
       activePeerAlias = ""
       activePeerVerified = false

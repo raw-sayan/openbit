@@ -38,7 +38,6 @@ export const DEFAULT_NOSTR_RELAYS = Object.freeze([
   "wss://nos.lol",
   "wss://relay.primal.net",
   "wss://relay.snort.social",
-  "wss://nostr.mom",
   "wss://offchain.pub",
   "ws://gpatxsm6gqqehe4i7ibqihhtannmhzxrj3zcp7vxrresj4hpeypdrdyd.onion",
 ]);

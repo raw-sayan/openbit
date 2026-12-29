@@ -2,6 +2,9 @@ package io.openbit
 
 import io.openbit.crypto.CryptoEngine
 import io.openbit.media.MediaAssembler
+import io.openbit.media.MediaFetchPhase
+import io.openbit.media.MediaFetchStateTracker
+import io.openbit.media.MediaReassemblyResult
 import io.openbit.media.MediaTempCache
 import io.openbit.media.MediaUploadPolicy
 import io.openbit.media.VoiceWaveform
@@ -1472,6 +1475,238 @@ class MediaAndCallingTest {
 
     // Suppress unused local warning cleanly
     assertNotNull(json)
+    prepared.wipe()
+    sender.wipe()
+  }
+
+  @Test
+  fun torCallTimeoutsRetryBehaviorAndErrorDiagnostics() = kotlinx.coroutines.runBlocking {
+    assertEquals(20_000L, CallRules.CALL_LAN_CONNECT_TIMEOUT_MS)
+    assertEquals(65_000L, CallRules.CALL_TOR_CONNECT_TIMEOUT_MS)
+    assertEquals(24, CallRules.CALL_TOR_MAX_RETRY_ATTEMPTS)
+    assertEquals(30_000L, CallRules.CALL_SOCKET_HELLO_TIMEOUT_MS)
+    assertEquals(60, CallRules.CALL_OFFER_TTL_SEC)
+    assertEquals(60_000L, CallRules.CALL_OFFER_MAX_AGE_MS)
+    assertEquals(65_000L, CallRules.connectTimeoutMsFor(io.openbit.net.CallTransportMode.TOR_ONION))
+    assertEquals(20_000L, CallRules.connectTimeoutMsFor(io.openbit.net.CallTransportMode.LAN_DIRECT))
+
+    // Retryable vs non-retryable Tor connect errors
+    assertTrue(CallRules.isRetryableTorConnectError("SOCKS5 CONNECT failed (code 3)"))
+    assertTrue(CallRules.isRetryableTorConnectError("SOCKS5 CONNECT failed (code 4)"))
+    assertTrue(CallRules.isRetryableTorConnectError("SOCKS5 CONNECT failed (code 1)"))
+    assertTrue(CallRules.isRetryableTorConnectError("SOCKS5 CONNECT failed (code 5)"))
+    assertTrue(CallRules.isRetryableTorConnectError("SOCKS5 CONNECT failed (code 6)"))
+    assertTrue(CallRules.isRetryableTorConnectError("Read timed out"))
+    assertFalse(CallRules.isRetryableTorConnectError("Invalid Tor .onion endpoint"))
+    assertFalse(CallRules.isRetryableTorConnectError("Tor proxy required for .onion call"))
+    assertTrue(CallRules.describeTorConnectFailure("SOCKS5 CONNECT failed (code 3)", 2).contains("network unreachable"))
+
+    // Retry succeeds on attempt 3 after SOCKS5 0x04 and 0x01
+    var clock = 0L
+    val seenAttempts = ArrayList<Int>()
+    val delays = ArrayList<Long>()
+    val okRes = CallRules.connectTorWithRetry(
+      deadlineMs = 65_000L,
+      retryDelayMs = 2_500L,
+      clockFn = { clock },
+      delayFn = { d ->
+        delays.add(d)
+        clock += d
+      },
+      onAttempt = { attempt, _ -> seenAttempts.add(attempt) },
+      dialFn = { attempt, _ ->
+        when (attempt) {
+          1 -> throw IllegalStateException("SOCKS5 CONNECT failed (code 4)")
+          2 -> throw IllegalStateException("SOCKS5 CONNECT failed (code 1)")
+          else -> "socket-ok"
+        }
+      },
+    )
+    assertTrue(okRes.isSuccess)
+    assertEquals("socket-ok" to 3, okRes.getOrThrow())
+    assertEquals(listOf(1, 2, 3), seenAttempts)
+    assertEquals(listOf(2_500L, 2_500L), delays)
+
+    // Non-retryable error aborts immediately on attempt 1
+    var nonRetryCount = 0
+    val failImmediate = CallRules.connectTorWithRetry(
+      deadlineMs = 65_000L,
+      clockFn = { 0L },
+      delayFn = { throw AssertionError("Should not delay on non-retryable error") },
+      dialFn = { _, _ ->
+        nonRetryCount += 1
+        throw IllegalArgumentException("Invalid Tor .onion endpoint")
+      },
+    )
+    assertTrue(failImmediate.isFailure)
+    assertEquals(1, nonRetryCount)
+    assertTrue(failImmediate.exceptionOrNull()!!.message!!.contains("Invalid Tor .onion"))
+
+    // Exhausting deadline produces honest HSDir timeout failure
+    var exhaustClock = 0L
+    val exhaustRes = CallRules.connectTorWithRetry(
+      deadlineMs = 6_000L,
+      retryDelayMs = 2_500L,
+      clockFn = { exhaustClock },
+      delayFn = { d -> exhaustClock += d },
+      dialFn = { _, _ -> throw IllegalStateException("SOCKS5 CONNECT failed (code 4)") },
+    )
+    assertTrue(exhaustRes.isFailure)
+    val exhaustMsg = exhaustRes.exceptionOrNull()!!.message!!
+    assertTrue("Expected HSDir timeout diagnostic, got: $exhaustMsg", exhaustMsg.contains("HSDir timeout"))
+    assertTrue(exhaustMsg.contains("3 attempts"))
+
+    // CancellationException propagates cleanly without retrying
+    var cancelled = false
+    try {
+      CallRules.connectTorWithRetry(
+        deadlineMs = 65_000L,
+        clockFn = { 0L },
+        delayFn = { throw AssertionError("Should not retry cancellation") },
+        dialFn = { _, _ -> throw kotlinx.coroutines.CancellationException("hangup") },
+      )
+    } catch (_: kotlinx.coroutines.CancellationException) {
+      cancelled = true
+    }
+    assertTrue(cancelled)
+
+    // CallUiState.Connecting exposes statusDetail
+    val connecting = io.openbit.net.CallUiState.Connecting(
+      callId = "c1",
+      peerAlias = "bob",
+      peerPubFp = "b".repeat(64),
+      safetyNumber = "1234",
+      peerVerified = false,
+      mode = io.openbit.net.CallTransportMode.TOR_ONION,
+      statusDetail = "Connecting over Tor (attempt 2/12)…",
+    )
+    assertEquals("Connecting over Tor (attempt 2/12)…", connecting.statusDetail)
+  }
+
+  @Test
+  fun mediaDetailedReassemblyAndFetchStateTrackerLifecycle() {
+    val roomFp = CryptoEngine.sha256Hex("media-detail-room")
+    val sender = CryptoEngine.createIdentity()
+    val payload = ByteArray(20_000) { (it * 17 and 0xFF).toByte() }
+    val prepared = MediaAssembler.prepareEncryptedChunks(
+      rawBytes = payload,
+      roomFp = roomFp,
+      maxBytes = CryptoEngine.MAX_MEDIA_IMAGE_BYTES,
+    )
+    val manifest = MediaManifestInfo(
+      mediaId = prepared.mediaId,
+      mediaType = "image",
+      mime = "image/webp",
+      fileKeyB64 = prepared.fileKeyB64,
+      totalBytes = prepared.totalBytes,
+      totalChunks = prepared.chunks.size,
+      plainSha256 = prepared.plainSha256,
+      senderPubFp = sender.pubFp,
+      blockHeight = 10L,
+    )
+    val chunksMap = prepared.chunks.mapIndexed { idx, box ->
+      idx to MediaChunkRef(
+        mediaId = prepared.mediaId,
+        chunkIndex = idx,
+        totalChunks = prepared.chunks.size,
+        ivB64 = box.iv,
+        ctB64 = box.ct,
+        cipherSha256 = box.cipherSha256,
+        senderPubFp = sender.pubFp,
+      )
+    }.toMap()
+    val completeEntry = MediaAssemblyEntry(mediaId = prepared.mediaId, manifest = manifest, chunks = chunksMap)
+
+    // 1. Detailed reassembly success + specific failure reasons
+    val ok = MediaAssembler.reassembleMediaDetailed(completeEntry, roomFp)
+    assertTrue(ok is MediaReassemblyResult.Success)
+    assertArrayEquals(payload, (ok as MediaReassemblyResult.Success).bytes)
+
+    val partialEntry = completeEntry.copy(chunks = chunksMap.filterKeys { it < 2 })
+    val missRes = MediaAssembler.reassembleMediaDetailed(partialEntry, roomFp)
+    assertTrue(missRes is MediaReassemblyResult.Failure)
+    assertTrue((missRes as MediaReassemblyResult.Failure).reason.contains("Missing chunks"))
+
+    val wrongRoom = MediaAssembler.reassembleMediaDetailed(completeEntry, "a".repeat(64))
+    assertTrue(wrongRoom is MediaReassemblyResult.Failure)
+    assertTrue((wrongRoom as MediaReassemblyResult.Failure).reason.contains("Chunk 1"))
+
+    val badShaManifest = manifest.copy(plainSha256 = "0".repeat(64))
+    val badShaRes = MediaAssembler.reassembleMediaDetailed(completeEntry.copy(manifest = badShaManifest), roomFp)
+    assertTrue(badShaRes is MediaReassemblyResult.Failure)
+    assertEquals("SHA-256 mismatch", (badShaRes as MediaReassemblyResult.Failure).reason)
+
+    val burnedRes = MediaAssembler.reassembleMediaDetailed(completeEntry.copy(manifest = manifest.copy(burned = true)), roomFp)
+    assertTrue(burnedRes is MediaReassemblyResult.Failure)
+    assertTrue((burnedRes as MediaReassemblyResult.Failure).reason.contains("burned"))
+
+    // 2. State tracker lifecycle: DOWNLOADING -> stall auto-recover -> MISSING_CHUNKS -> retry -> DECRYPTING -> FAILED -> retry -> READY -> eviction
+    val tracker = MediaFetchStateTracker(stallTimeoutMs = 25_000L)
+    val id = prepared.mediaId
+
+    val r0 = tracker.reconcile(mapOf(id to partialEntry.copy(chunks = emptyMap())), emptySet(), nowMs = 0L)
+    assertEquals(MediaFetchPhase.DOWNLOADING, r0.states[id]!!.phase)
+    assertEquals(0, r0.states[id]!!.receivedChunks)
+    assertTrue(r0.autoRecoverIds.isEmpty())
+
+    // Progress at 10s resets stall clock
+    val r1 = tracker.reconcile(mapOf(id to partialEntry), emptySet(), nowMs = 10_000L)
+    assertEquals(MediaFetchPhase.DOWNLOADING, r1.states[id]!!.phase)
+    assertEquals(2, r1.states[id]!!.receivedChunks)
+
+    // Still waiting at 34s (24s since last progress)
+    val r2 = tracker.reconcile(mapOf(id to partialEntry), emptySet(), nowMs = 34_000L)
+    assertEquals(MediaFetchPhase.DOWNLOADING, r2.states[id]!!.phase)
+    assertTrue(r2.autoRecoverIds.isEmpty())
+
+    // Stall at 35s (25s since progress) triggers ONE auto-recovery sweep
+    val r3 = tracker.reconcile(mapOf(id to partialEntry), emptySet(), nowMs = 35_000L)
+    assertEquals(listOf(id), r3.autoRecoverIds)
+    assertEquals(MediaFetchPhase.DOWNLOADING, r3.states[id]!!.phase)
+    assertTrue(r3.states[id]!!.recoveryAttempted)
+
+    // Still stalled at 60s -> transitions to honest MISSING_CHUNKS (no infinite spinner!)
+    val r4 = tracker.reconcile(mapOf(id to partialEntry), emptySet(), nowMs = 60_000L)
+    assertEquals(MediaFetchPhase.MISSING_CHUNKS, r4.states[id]!!.phase)
+    assertTrue(r4.autoRecoverIds.isEmpty())
+
+    // Manual retry with markRecoveryAttempted=true transitions straight back to MISSING_CHUNKS if sweep yields no new chunks.
+    tracker.resetForManualRetry(id, receivedChunks = 2, totalChunks = 3, nowMs = 61_000L, markRecoveryAttempted = true)
+    assertEquals(MediaFetchPhase.DOWNLOADING, tracker.snapshot()[id]!!.phase)
+    assertTrue(tracker.snapshot()[id]!!.recoveryAttempted)
+    assertTrue(tracker.markRecoveryFinished(mapOf(id to 2), mapOf(id to partialEntry), nowMs = 61_500L))
+    assertEquals(MediaFetchPhase.MISSING_CHUNKS, tracker.snapshot()[id]!!.phase)
+
+    // Offline manual retry surfaces immediate offline reason.
+    tracker.markMissingChunks(id, receivedChunks = 2, totalChunks = 3, reason = "Offline — reconnect to retry", nowMs = 61_600L)
+    assertEquals(MediaFetchPhase.MISSING_CHUNKS, tracker.snapshot()[id]!!.phase)
+    assertEquals("Offline — reconnect to retry", tracker.snapshot()[id]!!.reason)
+
+    // Manual retry re-arms downloading & recovery
+    tracker.resetForManualRetry(id, receivedChunks = 2, totalChunks = 3, nowMs = 61_700L)
+    assertEquals(MediaFetchPhase.DOWNLOADING, tracker.snapshot()[id]!!.phase)
+    assertFalse(tracker.snapshot()[id]!!.recoveryAttempted)
+
+    // Final chunk arrives -> DECRYPTING
+    val r5 = tracker.reconcile(mapOf(id to completeEntry), emptySet(), nowMs = 62_000L)
+    assertEquals(MediaFetchPhase.DECRYPTING, r5.states[id]!!.phase)
+
+    // Decryption failure stays FAILED (skips infinite re-attempt until manual retry)
+    tracker.markDecryptFailed(id, "SHA-256 mismatch", receivedChunks = 3, totalChunks = 3, nowMs = 62_500L)
+    assertTrue(tracker.shouldSkipDecrypt(id, receivedChunks = 3))
+    val r6 = tracker.reconcile(mapOf(id to completeEntry), emptySet(), nowMs = 70_000L)
+    assertEquals(MediaFetchPhase.FAILED, r6.states[id]!!.phase)
+    assertEquals("SHA-256 mismatch", r6.states[id]!!.reason)
+
+    // Manual retry clears FAILED so decryption can run again -> READY
+    tracker.resetForManualRetry(id, receivedChunks = 3, totalChunks = 3, nowMs = 71_000L)
+    assertFalse(tracker.shouldSkipDecrypt(id, receivedChunks = 3))
+    tracker.markDecryptSucceeded(id, receivedChunks = 3, totalChunks = 3, nowMs = 71_100L)
+    assertEquals(MediaFetchPhase.READY, tracker.reconcile(mapOf(id to completeEntry), setOf(id), nowMs = 72_000L).states[id]!!.phase)
+
+    // Burned/removed entry evicted cleanly
+    assertTrue(tracker.reconcile(emptyMap(), emptySet(), nowMs = 73_000L).states.isEmpty())
+
     prepared.wipe()
     sender.wipe()
   }

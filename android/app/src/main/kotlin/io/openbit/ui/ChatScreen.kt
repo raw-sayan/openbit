@@ -94,6 +94,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
+import io.openbit.media.MediaFetchPhase
+import io.openbit.media.MediaFetchUiState
 import io.openbit.media.MediaUploadPolicy
 import io.openbit.state.DeliveryState
 import io.openbit.state.PendingEnvelopeRecord
@@ -228,6 +230,7 @@ fun ChatScreen(
   onRetryPending: () -> Unit = {},
   onResumeUpload: (String) -> Unit = {},
   onCancelUpload: (String?) -> Unit = {},
+  onRetryMedia: (String) -> Unit = {},
 ) {
   val context = LocalContext.current
   val activity = context as? Activity
@@ -656,10 +659,12 @@ fun ChatScreen(
           nwcConnected = state.nwc.connected,
           nwcPayingHeight = state.nwc.payingBlockHeight,
           decryptedMedia = state.decryptedMedia,
+          mediaStatus = state.mediaStatus,
           voicePlayback = state.voicePlayback,
           outboxRecord = outboxRec,
           onRetryOutboxItem = onRetryOutboxItem,
           onCancelOutboxItem = onCancelOutboxItem,
+          onRetryMedia = onRetryMedia,
           onOpenImage = { blob -> lightboxMedia = blob },
           onTogglePlayVoice = onTogglePlayVoice,
           onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -733,10 +738,12 @@ fun ChatScreen(
             nwcConnected = false,
             nwcPayingHeight = null,
             decryptedMedia = state.decryptedMedia,
+            mediaStatus = state.mediaStatus,
             voicePlayback = state.voicePlayback,
             outboxRecord = outboxRec,
             onRetryOutboxItem = onRetryOutboxItem,
             onCancelOutboxItem = onCancelOutboxItem,
+            onRetryMedia = onRetryMedia,
             onOpenImage = { blob -> lightboxMedia = blob },
             onTogglePlayVoice = onTogglePlayVoice,
             onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -1393,10 +1400,12 @@ private fun BlockCard(
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
+  mediaStatus: Map<String, MediaFetchUiState> = emptyMap(),
   voicePlayback: VoicePlaybackUiState,
   outboxRecord: PendingEnvelopeRecord? = null,
   onRetryOutboxItem: (String) -> Unit = {},
   onCancelOutboxItem: (String) -> Unit = {},
+  onRetryMedia: (String) -> Unit = {},
   onOpenImage: (DecryptedMediaBlob) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
@@ -1419,10 +1428,12 @@ private fun BlockCard(
       nwcConnected = nwcConnected,
       nwcPayingHeight = nwcPayingHeight,
       decryptedMedia = decryptedMedia,
+      mediaStatus = mediaStatus,
       voicePlayback = voicePlayback,
       outboxRecord = outboxRecord,
       onRetryOutboxItem = onRetryOutboxItem,
       onCancelOutboxItem = onCancelOutboxItem,
+      onRetryMedia = onRetryMedia,
       onOpenImage = onOpenImage,
       onTogglePlayVoice = onTogglePlayVoice,
       onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -1445,10 +1456,12 @@ private fun BlockCard(
       nwcConnected = nwcConnected,
       nwcPayingHeight = nwcPayingHeight,
       decryptedMedia = decryptedMedia,
+      mediaStatus = mediaStatus,
       voicePlayback = voicePlayback,
       outboxRecord = outboxRecord,
       onRetryOutboxItem = onRetryOutboxItem,
       onCancelOutboxItem = onCancelOutboxItem,
+      onRetryMedia = onRetryMedia,
       onOpenImage = onOpenImage,
       onTogglePlayVoice = onTogglePlayVoice,
       onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -1528,10 +1541,12 @@ private fun TerminalBlockRow(
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
+  mediaStatus: Map<String, MediaFetchUiState> = emptyMap(),
   voicePlayback: VoicePlaybackUiState,
   outboxRecord: PendingEnvelopeRecord? = null,
   onRetryOutboxItem: (String) -> Unit = {},
   onCancelOutboxItem: (String) -> Unit = {},
+  onRetryMedia: (String) -> Unit = {},
   onOpenImage: (DecryptedMediaBlob) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
@@ -1692,7 +1707,9 @@ private fun TerminalBlockRow(
       nwcConnected = nwcConnected,
       nwcPayingHeight = nwcPayingHeight,
       decryptedMedia = decryptedMedia,
+      mediaStatus = mediaStatus,
       voicePlayback = voicePlayback,
+      onRetryMedia = onRetryMedia,
       onOpenImage = onOpenImage,
       onTogglePlayVoice = onTogglePlayVoice,
       onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -1719,10 +1736,12 @@ private fun BubbleBlockRow(
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
+  mediaStatus: Map<String, MediaFetchUiState> = emptyMap(),
   voicePlayback: VoicePlaybackUiState,
   outboxRecord: PendingEnvelopeRecord? = null,
   onRetryOutboxItem: (String) -> Unit = {},
   onCancelOutboxItem: (String) -> Unit = {},
+  onRetryMedia: (String) -> Unit = {},
   onOpenImage: (DecryptedMediaBlob) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
@@ -1871,7 +1890,9 @@ private fun BubbleBlockRow(
           nwcConnected = nwcConnected,
           nwcPayingHeight = nwcPayingHeight,
           decryptedMedia = decryptedMedia,
+          mediaStatus = mediaStatus,
           voicePlayback = voicePlayback,
+          onRetryMedia = onRetryMedia,
           onOpenImage = onOpenImage,
           onTogglePlayVoice = onTogglePlayVoice,
           onToggleVoiceSpeed = onToggleVoiceSpeed,
@@ -1904,7 +1925,9 @@ private fun BlockBodyContent(
   nwcConnected: Boolean,
   nwcPayingHeight: Long?,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
+  mediaStatus: Map<String, MediaFetchUiState> = emptyMap(),
   voicePlayback: VoicePlaybackUiState,
+  onRetryMedia: (String) -> Unit = {},
   onOpenImage: (DecryptedMediaBlob) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
@@ -2209,6 +2232,8 @@ private fun BlockBodyContent(
         state = state,
         isTerminal = isTerminal,
         decryptedMedia = decryptedMedia,
+        mediaStatus = mediaStatus,
+        onRetryMedia = onRetryMedia,
         onOpenImage = onOpenImage,
       )
     }
@@ -2218,7 +2243,9 @@ private fun BlockBodyContent(
         state = state,
         isTerminal = isTerminal,
         decryptedMedia = decryptedMedia,
+        mediaStatus = mediaStatus,
         voicePlayback = voicePlayback,
+        onRetryMedia = onRetryMedia,
         onTogglePlayVoice = onTogglePlayVoice,
         onToggleVoiceSpeed = onToggleVoiceSpeed,
       )
@@ -2257,11 +2284,14 @@ private fun ImageBlockBody(
   state: FoldedChainState,
   isTerminal: Boolean,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
+  mediaStatus: Map<String, MediaFetchUiState>,
+  onRetryMedia: (String) -> Unit,
   onOpenImage: (DecryptedMediaBlob) -> Unit,
 ) {
   val mediaId = block.meta?.get("mediaId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
   val entry = state.mediaItems[mediaId]
   val blob = decryptedMedia[mediaId]
+  val mStatus = mediaStatus[mediaId]
   val fullBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = mediaId, key2 = blob?.plainSha256) {
     value = blob?.let {
       withContext(Dispatchers.Default) {
@@ -2306,13 +2336,31 @@ private fun ImageBlockBody(
         fontSize = 11.sp,
       )
     } else {
+      val received = entry?.receivedChunks ?: mStatus?.receivedChunks ?: 0
+      val total = entry?.manifest?.totalChunks ?: mStatus?.totalChunks ?: 0
+      val phase = when {
+        mStatus?.phase == MediaFetchPhase.FAILED -> MediaFetchPhase.FAILED
+        mStatus?.phase == MediaFetchPhase.MISSING_CHUNKS -> MediaFetchPhase.MISSING_CHUNKS
+        mStatus?.phase == MediaFetchPhase.DECRYPTING || (total > 0 && received >= total) -> MediaFetchPhase.DECRYPTING
+        else -> MediaFetchPhase.DOWNLOADING
+      }
+      val canRetry = mediaId.isNotEmpty() && (phase == MediaFetchPhase.FAILED || phase == MediaFetchPhase.MISSING_CHUNKS)
       Box(
         modifier = Modifier
           .fillMaxWidth()
-          .height(140.dp)
+          .heightIn(min = 140.dp)
           .clip(RoundedCornerShape(10.dp))
           .background(OpenBitColors.Bg.copy(alpha = 0.7f))
-          .border(1.dp, OpenBitColors.Border, RoundedCornerShape(10.dp)),
+          .border(
+            1.dp,
+            when (phase) {
+              MediaFetchPhase.FAILED -> OpenBitColors.Alert.copy(alpha = 0.75f)
+              MediaFetchPhase.MISSING_CHUNKS -> OpenBitColors.Amber.copy(alpha = 0.75f)
+              else -> OpenBitColors.Border
+            },
+            RoundedCornerShape(10.dp),
+          )
+          .clickable(enabled = canRetry) { onRetryMedia(mediaId) },
         contentAlignment = Alignment.Center,
       ) {
         if (thumbBitmap != null) {
@@ -2321,19 +2369,82 @@ private fun ImageBlockBody(
             contentDescription = "Encrypted Preview",
             contentScale = ContentScale.Crop,
             alpha = 0.35f,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.matchParentSize(),
           )
         }
-        val received = entry?.receivedChunks ?: 0
-        val total = entry?.manifest?.totalChunks ?: 0
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          CircularProgressIndicator(color = OpenBitColors.Green, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
-          Text(
-            text = if (total > 0) "Decrypting chunks ($received/$total)…" else block.text,
-            color = OpenBitColors.TextPrimary,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.sp,
-          )
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+          when (phase) {
+            MediaFetchPhase.FAILED -> {
+              Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Decryption failed",
+                tint = OpenBitColors.Alert,
+                modifier = Modifier.size(22.dp),
+              )
+              Text(
+                text = "Decryption failed: ${mStatus?.reason ?: "corrupt data"}",
+                color = OpenBitColors.Alert,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (mediaId.isNotEmpty()) {
+                OutlinedButton(
+                  onClick = { onRetryMedia(mediaId) },
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                ) {
+                  Icon(Icons.Filled.Refresh, contentDescription = null, tint = OpenBitColors.TextPrimary, modifier = Modifier.size(14.dp))
+                  Spacer(modifier = Modifier.width(4.dp))
+                  Text("Retry", color = OpenBitColors.TextPrimary, fontSize = 11.sp)
+                }
+              }
+            }
+            MediaFetchPhase.MISSING_CHUNKS -> {
+              Icon(
+                imageVector = Icons.Filled.Refresh,
+                contentDescription = "Incomplete download",
+                tint = OpenBitColors.Amber,
+                modifier = Modifier.size(22.dp),
+              )
+              Text(
+                text = "Incomplete ($received/$total chunks) — Tap to retry",
+                color = OpenBitColors.Amber,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+              )
+              if (mediaId.isNotEmpty()) {
+                OutlinedButton(
+                  onClick = { onRetryMedia(mediaId) },
+                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                ) {
+                  Text("Retry", color = OpenBitColors.TextPrimary, fontSize = 11.sp)
+                }
+              }
+            }
+            MediaFetchPhase.DECRYPTING -> {
+              CircularProgressIndicator(color = OpenBitColors.Green, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+              Text(
+                text = "Decrypting…",
+                color = OpenBitColors.TextPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+              )
+            }
+            else -> {
+              CircularProgressIndicator(color = OpenBitColors.Green, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+              Text(
+                text = if (total > 0) "Downloading encrypted chunks ($received/$total)…" else block.text,
+                color = OpenBitColors.TextPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+              )
+            }
+          }
         }
       }
     }
@@ -2355,14 +2466,27 @@ private fun VoiceBlockBody(
   state: FoldedChainState,
   isTerminal: Boolean,
   decryptedMedia: Map<String, DecryptedMediaBlob>,
+  mediaStatus: Map<String, MediaFetchUiState>,
   voicePlayback: VoicePlaybackUiState,
+  onRetryMedia: (String) -> Unit,
   onTogglePlayVoice: (String) -> Unit,
   onToggleVoiceSpeed: () -> Unit,
 ) {
   val mediaId = block.meta?.get("mediaId")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.US).orEmpty()
   val entry = state.mediaItems[mediaId]
   val blob = decryptedMedia[mediaId]
+  val mStatus = mediaStatus[mediaId]
   val manifest = entry?.manifest
+  val rec = entry?.receivedChunks ?: mStatus?.receivedChunks ?: 0
+  val tot = manifest?.totalChunks ?: mStatus?.totalChunks ?: 0
+  val voicePhase = when {
+    blob != null -> MediaFetchPhase.READY
+    mStatus?.phase == MediaFetchPhase.FAILED -> MediaFetchPhase.FAILED
+    mStatus?.phase == MediaFetchPhase.MISSING_CHUNKS -> MediaFetchPhase.MISSING_CHUNKS
+    mStatus?.phase == MediaFetchPhase.DECRYPTING || (tot > 0 && rec >= tot) -> MediaFetchPhase.DECRYPTING
+    else -> MediaFetchPhase.DOWNLOADING
+  }
+  val canRetry = mediaId.isNotEmpty() && (voicePhase == MediaFetchPhase.FAILED || voicePhase == MediaFetchPhase.MISSING_CHUNKS)
   val isActive = voicePlayback.activeMediaId == mediaId
   val isPlaying = isActive && voicePlayback.playing
   val totalMs = (if (isActive && voicePlayback.durationMs > 0L) voicePlayback.durationMs else manifest?.durationMs) ?: 0L
@@ -2387,19 +2511,33 @@ private fun VoiceBlockBody(
           modifier = Modifier
             .size(34.dp)
             .clip(CircleShape)
-            .background(if (blob != null) OpenBitColors.Green else OpenBitColors.Elevated)
-            .clickable(enabled = blob != null) { onTogglePlayVoice(mediaId) },
+            .background(
+              when {
+                blob != null -> OpenBitColors.Green
+                voicePhase == MediaFetchPhase.FAILED -> OpenBitColors.Alert.copy(alpha = 0.25f)
+                voicePhase == MediaFetchPhase.MISSING_CHUNKS -> OpenBitColors.Amber.copy(alpha = 0.25f)
+                else -> OpenBitColors.Elevated
+              },
+            )
+            .clickable(enabled = blob != null || canRetry) {
+              if (blob != null) onTogglePlayVoice(mediaId) else onRetryMedia(mediaId)
+            },
           contentAlignment = Alignment.Center,
         ) {
-          if (blob == null) {
-            CircularProgressIndicator(color = OpenBitColors.Cyan, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-          } else {
-            Icon(
+          when {
+            blob != null -> Icon(
               imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
               contentDescription = if (isPlaying) "Pause" else "Play",
               tint = OpenBitColors.Bg,
               modifier = Modifier.size(20.dp),
             )
+            voicePhase == MediaFetchPhase.FAILED || voicePhase == MediaFetchPhase.MISSING_CHUNKS -> Icon(
+              imageVector = Icons.Filled.Refresh,
+              contentDescription = "Retry voice download",
+              tint = if (voicePhase == MediaFetchPhase.FAILED) OpenBitColors.Alert else OpenBitColors.Amber,
+              modifier = Modifier.size(18.dp),
+            )
+            else -> CircularProgressIndicator(color = OpenBitColors.Cyan, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
           }
         }
 
@@ -2448,14 +2586,23 @@ private fun VoiceBlockBody(
       }
     }
 
-    if (blob == null && entry != null) {
-      val rec = entry.receivedChunks
-      val tot = entry.manifest?.totalChunks ?: 0
+    if (blob == null && (entry != null || mStatus != null)) {
+      val (label, color) = when (voicePhase) {
+        MediaFetchPhase.FAILED ->
+          "Decryption failed: ${mStatus?.reason ?: "corrupt data"} — Tap to retry" to OpenBitColors.Alert
+        MediaFetchPhase.MISSING_CHUNKS ->
+          "Incomplete ($rec/$tot chunks) — Tap to retry" to OpenBitColors.Amber
+        MediaFetchPhase.DECRYPTING ->
+          "Decrypting…" to OpenBitColors.TextMuted
+        else ->
+          (if (tot > 0) "Downloading encrypted chunks ($rec/$tot)…" else "Downloading voice note…") to OpenBitColors.TextMuted
+      }
       Text(
-        text = "Decrypting voice chunks ($rec/$tot)…",
-        color = OpenBitColors.TextMuted,
+        text = label,
+        color = color,
         fontFamily = FontFamily.Monospace,
         fontSize = 10.5.sp,
+        modifier = if (canRetry) Modifier.clickable { onRetryMedia(mediaId) } else Modifier,
       )
     } else if (isTerminal) {
       Text(
@@ -2916,16 +3063,27 @@ private fun CallSessionBanner(
           Row(verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(color = OpenBitColors.Green, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text = if (callState.callKind == CallKind.GROUP) {
-                "Connecting to Group Call via @${callState.peerAlias}…"
-              } else {
-                "Connecting ${callState.mode.label} with @${callState.peerAlias}…"
-              },
-              color = OpenBitColors.TextPrimary,
-              fontSize = 12.5.sp,
-              modifier = Modifier.weight(1f),
-            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = if (callState.callKind == CallKind.GROUP) {
+                  "Connecting to Group Call via @${callState.peerAlias}…"
+                } else {
+                  "Connecting ${callState.mode.label} with @${callState.peerAlias}…"
+                },
+                color = OpenBitColors.TextPrimary,
+                fontSize = 12.5.sp,
+              )
+              if (callState.statusDetail.isNotBlank()) {
+                Text(
+                  text = callState.statusDetail,
+                  color = OpenBitColors.Cyan,
+                  fontFamily = FontFamily.Monospace,
+                  fontSize = 10.5.sp,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
             OutlinedButton(onClick = onHangup, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
               Text("Hang Up", color = OpenBitColors.Alert, fontSize = 11.5.sp)
             }

@@ -199,6 +199,270 @@ object MediaUploadPolicy {
   }
 }
 
+sealed interface MediaReassemblyResult {
+  data class Success(val bytes: ByteArray) : MediaReassemblyResult
+  data class Failure(val reason: String) : MediaReassemblyResult
+}
+
+enum class MediaFetchPhase {
+  DOWNLOADING,
+  DECRYPTING,
+  READY,
+  MISSING_CHUNKS,
+  FAILED,
+}
+
+data class MediaFetchUiState(
+  val mediaId: String,
+  val phase: MediaFetchPhase,
+  val receivedChunks: Int = 0,
+  val totalChunks: Int = 0,
+  val reason: String? = null,
+  val recoveryAttempted: Boolean = false,
+  val lastProgressAtMs: Long = 0L,
+)
+
+data class MediaFetchReconcileResult(
+  val states: Map<String, MediaFetchUiState>,
+  val autoRecoverIds: List<String>,
+)
+
+class MediaFetchStateTracker(
+  private val stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS,
+) {
+  companion object {
+    const val DEFAULT_STALL_TIMEOUT_MS = 25_000L
+  }
+
+  private val states = LinkedHashMap<String, MediaFetchUiState>()
+
+  @Synchronized
+  fun reconcile(
+    items: Map<String, MediaAssemblyEntry>,
+    readyIds: Set<String>,
+    nowMs: Long = System.currentTimeMillis(),
+  ): MediaFetchReconcileResult {
+    val autoRecover = ArrayList<String>()
+    val liveIds = HashSet<String>()
+
+    for ((mediaId, entry) in items) {
+      val manifest = entry.manifest ?: continue
+      if (manifest.burned) continue
+      liveIds.add(mediaId)
+      val received = entry.receivedChunks
+      val total = manifest.totalChunks
+      val prev = states[mediaId]
+
+      if (readyIds.contains(mediaId)) {
+        states[mediaId] = MediaFetchUiState(
+          mediaId = mediaId,
+          phase = MediaFetchPhase.READY,
+          receivedChunks = received,
+          totalChunks = total,
+          lastProgressAtMs = nowMs,
+        )
+        continue
+      }
+
+      if (prev != null && prev.phase == MediaFetchPhase.FAILED && received <= prev.receivedChunks) {
+        continue
+      }
+
+      if (entry.isComplete) {
+        states[mediaId] = MediaFetchUiState(
+          mediaId = mediaId,
+          phase = MediaFetchPhase.DECRYPTING,
+          receivedChunks = received,
+          totalChunks = total,
+          recoveryAttempted = prev?.recoveryAttempted ?: false,
+          lastProgressAtMs = nowMs,
+        )
+        continue
+      }
+
+      if (prev == null || received > prev.receivedChunks) {
+        states[mediaId] = MediaFetchUiState(
+          mediaId = mediaId,
+          phase = MediaFetchPhase.DOWNLOADING,
+          receivedChunks = received,
+          totalChunks = total,
+          recoveryAttempted = prev?.recoveryAttempted ?: false,
+          lastProgressAtMs = nowMs,
+        )
+      } else if (prev.phase == MediaFetchPhase.MISSING_CHUNKS) {
+        states[mediaId] = prev.copy(receivedChunks = received, totalChunks = total)
+      } else if (nowMs - prev.lastProgressAtMs >= stallTimeoutMs) {
+        if (!prev.recoveryAttempted) {
+          states[mediaId] = MediaFetchUiState(
+            mediaId = mediaId,
+            phase = MediaFetchPhase.DOWNLOADING,
+            receivedChunks = received,
+            totalChunks = total,
+            recoveryAttempted = true,
+            lastProgressAtMs = nowMs,
+          )
+          autoRecover.add(mediaId)
+        } else {
+          states[mediaId] = MediaFetchUiState(
+            mediaId = mediaId,
+            phase = MediaFetchPhase.MISSING_CHUNKS,
+            receivedChunks = received,
+            totalChunks = total,
+            reason = "Missing ${maxOf(0, total - received)} chunk(s)",
+            recoveryAttempted = true,
+            lastProgressAtMs = prev.lastProgressAtMs,
+          )
+        }
+      }
+    }
+
+    val it = states.keys.iterator()
+    while (it.hasNext()) {
+      if (it.next() !in liveIds) it.remove()
+    }
+    return MediaFetchReconcileResult(
+      states = states.toMap(),
+      autoRecoverIds = autoRecover,
+    )
+  }
+
+  @Synchronized
+  fun markDecryptFailed(
+    mediaId: String,
+    reason: String,
+    receivedChunks: Int,
+    totalChunks: Int,
+    nowMs: Long = System.currentTimeMillis(),
+  ) {
+    val prev = states[mediaId]
+    states[mediaId] = MediaFetchUiState(
+      mediaId = mediaId,
+      phase = MediaFetchPhase.FAILED,
+      receivedChunks = receivedChunks,
+      totalChunks = totalChunks,
+      reason = reason,
+      recoveryAttempted = prev?.recoveryAttempted ?: false,
+      lastProgressAtMs = nowMs,
+    )
+  }
+
+  @Synchronized
+  fun markDecryptSucceeded(
+    mediaId: String,
+    receivedChunks: Int,
+    totalChunks: Int,
+    nowMs: Long = System.currentTimeMillis(),
+  ) {
+    states[mediaId] = MediaFetchUiState(
+      mediaId = mediaId,
+      phase = MediaFetchPhase.READY,
+      receivedChunks = receivedChunks,
+      totalChunks = totalChunks,
+      lastProgressAtMs = nowMs,
+    )
+  }
+
+  @Synchronized
+  fun resetForManualRetry(
+    mediaId: String,
+    receivedChunks: Int = 0,
+    totalChunks: Int = 0,
+    nowMs: Long = System.currentTimeMillis(),
+    markRecoveryAttempted: Boolean = false,
+  ) {
+    val prev = states[mediaId]
+    val rec = maxOf(receivedChunks, prev?.receivedChunks ?: 0)
+    val tot = maxOf(totalChunks, prev?.totalChunks ?: 0)
+    states[mediaId] = MediaFetchUiState(
+      mediaId = mediaId,
+      phase = if (tot > 0 && rec >= tot) MediaFetchPhase.DECRYPTING else MediaFetchPhase.DOWNLOADING,
+      receivedChunks = rec,
+      totalChunks = tot,
+      reason = null,
+      recoveryAttempted = markRecoveryAttempted,
+      lastProgressAtMs = nowMs,
+    )
+  }
+
+  @Synchronized
+  fun markMissingChunks(
+    mediaId: String,
+    receivedChunks: Int,
+    totalChunks: Int,
+    reason: String,
+    nowMs: Long = System.currentTimeMillis(),
+  ) {
+    val prev = states[mediaId]
+    states[mediaId] = MediaFetchUiState(
+      mediaId = mediaId,
+      phase = MediaFetchPhase.MISSING_CHUNKS,
+      receivedChunks = receivedChunks,
+      totalChunks = totalChunks,
+      reason = reason,
+      recoveryAttempted = true,
+      lastProgressAtMs = prev?.lastProgressAtMs ?: nowMs,
+    )
+  }
+
+  @Synchronized
+  fun markRecoveryFinished(
+    baselineReceivedById: Map<String, Int>,
+    items: Map<String, MediaAssemblyEntry>,
+    nowMs: Long = System.currentTimeMillis(),
+    reasonOverride: String? = null,
+  ): Boolean {
+    var changed = false
+    for ((mediaId, baselineReceived) in baselineReceivedById) {
+      val entry = items[mediaId] ?: continue
+      val manifest = entry.manifest ?: continue
+      if (manifest.burned || entry.isComplete) continue
+      val prev = states[mediaId] ?: continue
+      if (prev.phase == MediaFetchPhase.READY || prev.phase == MediaFetchPhase.FAILED) continue
+      val received = entry.receivedChunks
+      if (received > baselineReceived) {
+        states[mediaId] = prev.copy(
+          phase = MediaFetchPhase.DOWNLOADING,
+          receivedChunks = received,
+          totalChunks = manifest.totalChunks,
+          reason = null,
+          lastProgressAtMs = nowMs,
+        )
+        changed = true
+      } else if (prev.recoveryAttempted) {
+        val nextReason = reasonOverride ?: "Missing ${maxOf(0, manifest.totalChunks - received)} chunk(s)"
+        val next = MediaFetchUiState(
+          mediaId = mediaId,
+          phase = MediaFetchPhase.MISSING_CHUNKS,
+          receivedChunks = received,
+          totalChunks = manifest.totalChunks,
+          reason = nextReason,
+          recoveryAttempted = true,
+          lastProgressAtMs = prev.lastProgressAtMs,
+        )
+        if (next != prev) {
+          states[mediaId] = next
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
+
+  @Synchronized
+  fun shouldSkipDecrypt(mediaId: String, receivedChunks: Int): Boolean {
+    val st = states[mediaId] ?: return false
+    return st.phase == MediaFetchPhase.FAILED && receivedChunks <= st.receivedChunks
+  }
+
+  @Synchronized
+  fun snapshot(): Map<String, MediaFetchUiState> = states.toMap()
+
+  @Synchronized
+  fun clear() {
+    states.clear()
+  }
+}
+
 object MediaAssembler {
   fun prepareEncryptedChunks(
     rawBytes: ByteArray,
@@ -244,24 +508,35 @@ object MediaAssembler {
     )
   }
 
-  fun reassembleMedia(entry: MediaAssemblyEntry, roomFp: String): ByteArray? {
-    val manifest = entry.manifest ?: return null
-    if (!entry.isComplete || manifest.burned) return null
+  fun reassembleMedia(entry: MediaAssemblyEntry, roomFp: String): ByteArray? =
+    (reassembleMediaDetailed(entry, roomFp) as? MediaReassemblyResult.Success)?.bytes
+
+  fun reassembleMediaDetailed(entry: MediaAssemblyEntry, roomFp: String): MediaReassemblyResult {
+    val manifest = entry.manifest ?: return MediaReassemblyResult.Failure("Missing media manifest")
+    if (manifest.burned) return MediaReassemblyResult.Failure("Media expired or burned")
+    if (!entry.isComplete) {
+      return MediaReassemblyResult.Failure("Missing chunks (${entry.receivedChunks}/${manifest.totalChunks})")
+    }
     val keyBytes = try {
       CryptoEngine.unb64(manifest.fileKeyB64)
     } catch (_: Exception) {
-      return null
+      return MediaReassemblyResult.Failure("Invalid media key encoding")
     }
     if (keyBytes.size != 32) {
       Arrays.fill(keyBytes, 0)
-      return null
+      return MediaReassemblyResult.Failure("Invalid media key length")
     }
     return try {
       val out = ByteArrayOutputStream(manifest.totalBytes)
       for (i in 0 until manifest.totalChunks) {
-        val ref = entry.chunks[i] ?: return null
-        if (!ref.senderPubFp.equals(manifest.senderPubFp, ignoreCase = true)) return null
-        if (ref.totalChunks != manifest.totalChunks) return null
+        val ref = entry.chunks[i]
+          ?: return MediaReassemblyResult.Failure("Missing chunk ${i + 1}/${manifest.totalChunks}")
+        if (!ref.senderPubFp.equals(manifest.senderPubFp, ignoreCase = true)) {
+          return MediaReassemblyResult.Failure("Sender mismatch on chunk ${i + 1}")
+        }
+        if (ref.totalChunks != manifest.totalChunks) {
+          return MediaReassemblyResult.Failure("Chunk count mismatch on chunk ${i + 1}")
+        }
         val plainChunk = CryptoEngine.decryptMediaChunk(
           fileKeyBytes = keyBytes,
           ctB64 = ref.ctB64,
@@ -271,15 +546,21 @@ object MediaAssembler {
           chunkIndex = i,
           totalChunks = manifest.totalChunks,
           expectedCipherSha256 = ref.cipherSha256,
-        ) ?: return null
+        ) ?: return MediaReassemblyResult.Failure("Chunk ${i + 1} failed decryption or checksum")
         out.write(plainChunk)
-        if (out.size() > manifest.totalBytes) return null
+        if (out.size() > manifest.totalBytes) {
+          return MediaReassemblyResult.Failure("Decoded size exceeds manifest")
+        }
       }
       val assembled = out.toByteArray()
-      if (assembled.size != manifest.totalBytes) return null
+      if (assembled.size != manifest.totalBytes) {
+        return MediaReassemblyResult.Failure("Decoded size mismatch (${assembled.size}/${manifest.totalBytes} B)")
+      }
       val actualSha = CryptoEngine.sha256Hex(assembled)
-      if (!actualSha.equals(manifest.plainSha256, ignoreCase = true)) return null
-      assembled
+      if (!actualSha.equals(manifest.plainSha256, ignoreCase = true)) {
+        return MediaReassemblyResult.Failure("SHA-256 mismatch")
+      }
+      MediaReassemblyResult.Success(assembled)
     } finally {
       Arrays.fill(keyBytes, 0)
     }

@@ -4835,7 +4835,7 @@ test("Phase 1 Nostr Mesh regressions: --direct strips default .onion, explicit .
     directDefaultPool.some((u) => u.endsWith(".onion")),
     false,
   );
-  assert.ok(directDefaultPool.length >= 6);
+  assert.ok(directDefaultPool.length >= 5);
 
   // 2. CLI `openbit --direct --help` prints help cleanly without failing on Tor
   const helpDirect = spawnSync(process.execPath, [cliPath, "--direct", "--help"], {

@@ -9,13 +9,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -146,6 +147,89 @@ class RelayHealthTracker(relays: List<String> = emptyList()) {
     }
 }
 
+data class LiveSubscriptionStatus(
+  val connectedRelays: Int,
+  val totalRelays: Int,
+)
+
+object FetchQuorumPolicy {
+  fun remainingWaitMs(
+    targetCount: Int,
+    completedCount: Int,
+    healthyCount: Int,
+    quorumTarget: Int,
+    firstSuccessAtMs: Long?,
+    quorumReachedAtMs: Long?,
+    nowMs: Long,
+    graceMs: Long,
+    singleRelayGraceMs: Long,
+    maxWaitMs: Long,
+    startedAtMs: Long,
+    waitForAll: Boolean,
+  ): Long {
+    if (completedCount >= targetCount) return 0L
+    val hardDeadline = startedAtMs + maxWaitMs
+    var deadline = hardDeadline
+    if (!waitForAll) {
+      if (quorumReachedAtMs != null && healthyCount >= quorumTarget) {
+        deadline = minOf(deadline, quorumReachedAtMs + graceMs)
+      } else if (firstSuccessAtMs != null && healthyCount >= 1) {
+        deadline = minOf(deadline, firstSuccessAtMs + singleRelayGraceMs)
+      }
+    }
+    return maxOf(0L, deadline - nowMs)
+  }
+}
+
+object LiveRelayMessageParser {
+  data class ParsedRelayFrame(
+    val type: String,
+    val subId: String? = null,
+    val event: JsonObject? = null,
+    val eventId: String? = null,
+    val accepted: Boolean? = null,
+    val reason: String? = null,
+  )
+
+  fun parse(raw: String, json: Json): ParsedRelayFrame? {
+    val msg = try {
+      json.parseToJsonElement(raw) as? JsonArray ?: return null
+    } catch (_: Exception) {
+      return null
+    }
+    val msgType = (msg.getOrNull(0) as? JsonPrimitive)?.contentOrNull ?: return null
+    return when (msgType) {
+      "OK" -> {
+        val evId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.lowercase(Locale.US) ?: return null
+        val accepted = (msg.getOrNull(2) as? JsonPrimitive)?.booleanOrNull == true
+        val rawReason = (msg.getOrNull(3) as? JsonPrimitive)?.contentOrNull ?: "rejected"
+        val reason = sanitizeRelayText(rawReason).ifEmpty { "rejected" }
+        ParsedRelayFrame(type = "OK", eventId = evId, accepted = accepted, reason = reason)
+      }
+      "NOTICE" -> {
+        val rawNote = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull.orEmpty()
+        ParsedRelayFrame(type = "NOTICE", reason = sanitizeRelayText(rawNote))
+      }
+      "EVENT" -> {
+        val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: return null
+        val ev = msg.getOrNull(2) as? JsonObject ?: return null
+        ParsedRelayFrame(type = "EVENT", subId = subId, event = ev)
+      }
+      "EOSE" -> {
+        val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: return null
+        ParsedRelayFrame(type = "EOSE", subId = subId)
+      }
+      "CLOSED" -> {
+        val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: return null
+        val reason = sanitizeRelayText((msg.getOrNull(2) as? JsonPrimitive)?.contentOrNull ?: "closed")
+          .ifEmpty { "closed" }
+        ParsedRelayFrame(type = "CLOSED", subId = subId, reason = reason)
+      }
+      else -> ParsedRelayFrame(type = msgType)
+    }
+  }
+}
+
 object NostrMeshProtocol {
   const val NOSTR_EVENT_KIND = 4004
   const val NOSTR_EPHEMERAL_KIND = 20004
@@ -154,16 +238,59 @@ object NostrMeshProtocol {
   const val DEFAULT_POW_BITS = 8
   const val DEFAULT_FANOUT = 8
   const val DEFAULT_MIN_ACKS = 2
+  const val MEDIA_REPLICATION_MIN_ACKS = 3
+  const val TOR_FETCH_TIMEOUT_MS = 18_000L
+  const val TOR_PUBLISH_TIMEOUT_MS = 18_000L
+  const val FETCH_QUORUM_GRACE_DIRECT_MS = 1_500L
+  const val FETCH_QUORUM_GRACE_TOR_MS = 2_500L
+  const val FETCH_SINGLE_RELAY_GRACE_DIRECT_MS = 3_000L
+  const val FETCH_SINGLE_RELAY_GRACE_TOR_MS = 4_500L
+  const val LIVE_PUSH_PING_INTERVAL_MS = 8_000L
+  const val LIVE_PUSH_STALE_DIRECT_MS = 25_000L
+  const val LIVE_PUSH_STALE_TOR_MS = 35_000L
+  const val LIVE_PUSH_JITTER_OVERLAP_SEC = 900L
+  const val LIVE_PUSH_MAX_BACKOFF_MS = 30_000L
 
   val DEFAULT_NOSTR_RELAYS = listOf(
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://relay.primal.net",
     "wss://relay.snort.social",
-    "wss://nostr.mom",
     "wss://offchain.pub",
     "ws://gpatxsm6gqqehe4i7ibqihhtannmhzxrj3zcp7vxrresj4hpeypdrdyd.onion",
   )
+
+  fun computeFetchTimeoutMs(opTimeoutMs: Long, hasProxy: Boolean): Long =
+    if (hasProxy) maxOf(opTimeoutMs, TOR_FETCH_TIMEOUT_MS) else opTimeoutMs
+
+  fun computePublishTimeoutMs(opTimeoutMs: Long, hasProxy: Boolean): Long =
+    if (hasProxy) maxOf(opTimeoutMs, TOR_PUBLISH_TIMEOUT_MS) else opTimeoutMs
+
+  fun computeFetchGraceMs(hasProxy: Boolean): Long =
+    if (hasProxy) FETCH_QUORUM_GRACE_TOR_MS else FETCH_QUORUM_GRACE_DIRECT_MS
+
+  fun computeSingleRelayGraceMs(hasProxy: Boolean): Long =
+    if (hasProxy) FETCH_SINGLE_RELAY_GRACE_TOR_MS else FETCH_SINGLE_RELAY_GRACE_DIRECT_MS
+
+  fun computeEffectiveMinAcks(
+    requestedMinAcks: Int,
+    targetCount: Int,
+    healthyCount: Int = targetCount,
+    minAcksOverride: Int? = null,
+  ): Int {
+    if (targetCount <= 0) return 0
+    val desired = if (minAcksOverride != null && healthyCount >= 4) {
+      maxOf(requestedMinAcks, minAcksOverride)
+    } else {
+      requestedMinAcks
+    }
+    return desired.coerceIn(1, targetCount)
+  }
+
+  fun computeLiveReconnectBackoffMs(attempt: Int): Long {
+    val shift = (attempt - 1).coerceIn(0, 5)
+    return minOf(LIVE_PUSH_MAX_BACKOFF_MS, 1_500L shl shift)
+  }
 
   private val random = SecureRandom()
   private val json = Json {
@@ -428,6 +555,7 @@ private class MeshWebSocket(
   private val writeLock = ReentrantLock()
   @Volatile var closed = false
   @Volatile var closeReason: String? = null
+  @Volatile var lastRxMs: Long = System.currentTimeMillis()
 
   fun setSoTimeout(timeoutMs: Int) {
     try {
@@ -438,6 +566,10 @@ private class MeshWebSocket(
 
   fun sendText(text: String) {
     sendFrame(0x1, text.toByteArray(Charsets.UTF_8))
+  }
+
+  fun sendPing(payload: ByteArray = ByteArray(0)) {
+    sendFrame(0x9, payload)
   }
 
   fun sendFrame(opcode: Int, payload: ByteArray, allowWhenClosing: Boolean = false) {
@@ -530,6 +662,7 @@ private class MeshWebSocket(
       }
 
       val payload = readExact(len.toInt())
+      lastRxMs = System.currentTimeMillis()
       when (opcode) {
         0x8 -> {
           if (payload.size >= 2) {
@@ -631,6 +764,13 @@ private class PooledRelayConnection(
     ws.sendText(text)
   }
 
+  fun sendPing() {
+    if (closed.get() || ws.closed) throw EOFException("WebSocket closed ($url)")
+    ws.sendPing()
+  }
+
+  fun lastRxMs(): Long = ws.lastRxMs
+
   fun registerOkWaiter(eventId: String): CompletableDeferred<Result<Unit>>? {
     val deferred = CompletableDeferred<Result<Unit>>()
     synchronized(stateLock) {
@@ -681,28 +821,20 @@ private class PooledRelayConnection(
           }
           break
         }
-        val msg = try {
-          json.parseToJsonElement(raw) as? JsonArray ?: continue
-        } catch (_: Exception) {
-          continue
-        }
-        val msgType = (msg.getOrNull(0) as? JsonPrimitive)?.contentOrNull ?: continue
-        when (msgType) {
+        val frame = LiveRelayMessageParser.parse(raw, json) ?: continue
+        when (frame.type) {
           "OK" -> {
-            val evId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.lowercase(Locale.US) ?: continue
+            val evId = frame.eventId ?: continue
             val waiter = synchronized(stateLock) { okWaiters.remove(evId) } ?: continue
-            val accepted = (msg.getOrNull(2) as? JsonPrimitive)?.booleanOrNull == true
-            if (accepted) {
+            if (frame.accepted == true) {
               waiter.complete(Result.success(Unit))
             } else {
-              val rawReason = (msg.getOrNull(3) as? JsonPrimitive)?.contentOrNull ?: "rejected"
-              val reason = sanitizeRelayText(rawReason).ifEmpty { "rejected" }
+              val reason = frame.reason?.ifEmpty { "rejected" } ?: "rejected"
               waiter.complete(Result.failure(IllegalStateException("Relay $url rejected event: $reason")))
             }
           }
           "NOTICE" -> {
-            val rawNote = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull.orEmpty()
-            val note = sanitizeRelayText(rawNote)
+            val note = frame.reason.orEmpty()
             if (note.isNotEmpty()) {
               lastNotice = NoticeRecord(
                 seq = noticeSeq.incrementAndGet(),
@@ -712,20 +844,19 @@ private class PooledRelayConnection(
             }
           }
           "EVENT" -> {
-            val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: continue
-            val ev = msg.getOrNull(2) as? JsonObject ?: continue
+            val subId = frame.subId ?: continue
+            val ev = frame.event ?: continue
             val ch = synchronized(stateLock) { subWaiters[subId] }
             ch?.trySend(RelaySubMessage.Event(ev))
           }
           "EOSE" -> {
-            val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: continue
+            val subId = frame.subId ?: continue
             val ch = synchronized(stateLock) { subWaiters[subId] }
             ch?.trySend(RelaySubMessage.Eose)
           }
           "CLOSED" -> {
-            val subId = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull ?: continue
-            val reason = sanitizeRelayText((msg.getOrNull(2) as? JsonPrimitive)?.contentOrNull ?: "closed")
-              .ifEmpty { "closed" }
+            val subId = frame.subId ?: continue
+            val reason = frame.reason?.ifEmpty { "closed" } ?: "closed"
             val ch = synchronized(stateLock) { subWaiters[subId] }
             ch?.trySend(RelaySubMessage.Closed(reason))
           }
@@ -793,6 +924,7 @@ class NostrMeshTransport(
   private val transportClosed = AtomicBoolean(false)
   private val connections = ConcurrentHashMap<String, PooledRelayConnection>()
   private val connecting = ConcurrentHashMap<String, CompletableDeferred<PooledRelayConnection>>()
+  private val inFlightFetchRelays = ConcurrentHashMap.newKeySet<String>()
   private val connectLock = Any()
 
   init {
@@ -1030,7 +1162,7 @@ class NostrMeshTransport(
   private suspend fun publishToSingleRelay(url: String, event: JsonObject, eventId: String): String =
     withContext(Dispatchers.IO) {
       val startedAt = System.currentTimeMillis()
-      val publishTimeoutMs = if (hasProxy) maxOf(opTimeoutMs, 15_000L) else opTimeoutMs
+      val publishTimeoutMs = NostrMeshProtocol.computePublishTimeoutMs(opTimeoutMs, hasProxy)
       var attempt = 0
       while (true) {
         attempt += 1
@@ -1097,8 +1229,10 @@ class NostrMeshTransport(
     url: String,
     blindedTags: List<String>,
     sinceSec: Long,
+    overrideTimeoutMs: Long? = null,
   ): List<Pair<NostrWrappedBlock, String>> = withContext(Dispatchers.IO) {
     val startedAt = System.currentTimeMillis()
+    val fetchTimeoutMs = overrideTimeoutMs ?: NostrMeshProtocol.computeFetchTimeoutMs(opTimeoutMs, hasProxy)
     var attempt = 0
     while (true) {
       attempt += 1
@@ -1111,7 +1245,7 @@ class NostrMeshTransport(
       var serverClosedSub = false
       try {
         wasReused = false
-        withTimeout(opTimeoutMs) {
+        withTimeout(fetchTimeoutMs) {
           val (conn, reused) = getConnection(url)
           activeConn = conn
           wasReused = reused
@@ -1224,6 +1358,7 @@ class NostrMeshTransport(
     iv: String,
     tagKeyBytes: ByteArray,
     nowMs: Long = System.currentTimeMillis(),
+    minAcksOverride: Int? = null,
   ): NostrPublishResult {
     if (transportClosed.get()) throw IllegalStateException("NostrMeshTransport closed")
     if (relays.none { NostrMeshProtocol.isLoopbackUrl(it) } && onlineCheck?.invoke() == false) {
@@ -1250,7 +1385,13 @@ class NostrMeshTransport(
 
     val targetCount = minOf(relays.size, maxOf(5, fanout))
     val targets = health.selectRelays(relays, limit = targetCount, nowMs = nowMs, hasProxy = hasProxy)
-    val required = minOf(minAcks, targets.size)
+    val healthyNow = health.healthyCount(targets, nowMs)
+    val required = NostrMeshProtocol.computeEffectiveMinAcks(
+      requestedMinAcks = minAcks,
+      targetCount = targets.size,
+      healthyCount = healthyNow,
+      minAcksOverride = minAcksOverride,
+    )
     if (targets.isEmpty()) throw IllegalStateException("No Nostr relays available")
 
     val acked = java.util.Collections.synchronizedList(ArrayList<String>())
@@ -1317,42 +1458,98 @@ class NostrMeshTransport(
     tagKeyBytes: ByteArray,
     sinceSec: Long = 0L,
     nowMs: Long = System.currentTimeMillis(),
+    waitForAll: Boolean = false,
   ): NostrFetchResult = coroutineScope {
     if (transportClosed.get()) throw IllegalStateException("NostrMeshTransport closed")
     if (relays.none { NostrMeshProtocol.isLoopbackUrl(it) } && onlineCheck?.invoke() == false) {
       throw OfflineException("Offline — no validated internet connection")
     }
     val blindedTags = NostrMeshProtocol.getSubscriptionDayTags(tagKeyBytes, nowMs)
-    val targets = health.selectRelays(
+    val selected = health.selectRelays(
       relays,
       limit = minOf(relays.size, 8),
       nowMs = nowMs,
       hasProxy = hasProxy,
     )
-    val results = targets.map { url ->
-      async {
+    val targets = if (waitForAll) {
+      selected
+    } else {
+      selected.filter { url -> inFlightFetchRelays.add(url) }
+    }
+    if (targets.isEmpty()) {
+      return@coroutineScope NostrFetchResult(
+        blocks = emptyList(),
+        queriedRelays = 0,
+        healthyRelays = 0,
+        blindedTags = blindedTags,
+      )
+    }
+
+    val fetchTimeoutMs = NostrMeshProtocol.computeFetchTimeoutMs(opTimeoutMs, hasProxy)
+    val graceMs = NostrMeshProtocol.computeFetchGraceMs(hasProxy)
+    val singleGraceMs = NostrMeshProtocol.computeSingleRelayGraceMs(hasProxy)
+    val quorumTarget = minOf(targets.size, maxOf(1, minAcks))
+    val outcomes = Channel<Result<List<Pair<NostrWrappedBlock, String>>>>(targets.size)
+
+    for (url in targets) {
+      val trackedInFlight = !waitForAll
+      bgScope.launch {
         try {
-          Result.success(fetchFromSingleRelay(url, blindedTags, sinceSec))
+          val rows = fetchFromSingleRelay(url, blindedTags, sinceSec, fetchTimeoutMs)
+          outcomes.trySend(Result.success(rows))
         } catch (e: Exception) {
-          Result.failure(e)
+          outcomes.trySend(Result.failure(e))
+        } finally {
+          if (trackedInFlight) {
+            inFlightFetchRelays.remove(url)
+          }
         }
       }
-    }.awaitAll()
+    }
 
     val dedup = LinkedHashMap<String, NostrWrappedBlock>()
     val relayLists = LinkedHashMap<String, MutableList<String>>()
     var healthy = 0
-    for (res in results) {
-      if (res.isSuccess) {
-        healthy += 1
-        for ((block, relayUrl) in res.getOrThrow()) {
-          val list = relayLists.getOrPut(block.innerHash) { ArrayList() }
-          if (!list.contains(relayUrl)) list.add(relayUrl)
-          if (!dedup.containsKey(block.innerHash)) {
-            dedup[block.innerHash] = block
+    var completed = 0
+    val startedAtMs = System.currentTimeMillis()
+    var firstSuccessAtMs: Long? = null
+    var quorumReachedAtMs: Long? = null
+
+    try {
+      while (completed < targets.size) {
+        val waitMs = FetchQuorumPolicy.remainingWaitMs(
+          targetCount = targets.size,
+          completedCount = completed,
+          healthyCount = healthy,
+          quorumTarget = quorumTarget,
+          firstSuccessAtMs = firstSuccessAtMs,
+          quorumReachedAtMs = quorumReachedAtMs,
+          nowMs = System.currentTimeMillis(),
+          graceMs = graceMs,
+          singleRelayGraceMs = singleGraceMs,
+          maxWaitMs = fetchTimeoutMs + 2_000L,
+          startedAtMs = startedAtMs,
+          waitForAll = waitForAll,
+        )
+        if (waitMs <= 0L) break
+        val res = withTimeoutOrNull(waitMs) { outcomes.receiveCatching().getOrNull() } ?: break
+        completed += 1
+        if (res.isSuccess) {
+          healthy += 1
+          val nowSuccess = System.currentTimeMillis()
+          if (firstSuccessAtMs == null) firstSuccessAtMs = nowSuccess
+          if (healthy >= quorumTarget && quorumReachedAtMs == null) quorumReachedAtMs = nowSuccess
+          for ((block, relayUrl) in res.getOrThrow()) {
+            val list = relayLists.getOrPut(block.innerHash) { ArrayList() }
+            if (!list.contains(relayUrl)) list.add(relayUrl)
+            if (!dedup.containsKey(block.innerHash)) {
+              dedup[block.innerHash] = block
+            }
           }
         }
       }
+    } finally {
+      outcomes.close()
     }
 
     val sorted = dedup.values
@@ -1365,5 +1562,245 @@ class NostrMeshTransport(
       healthyRelays = healthy,
       blindedTags = blindedTags,
     )
+  }
+
+  /**
+   * Opens persistent live NIP-01 `REQ` push subscriptions across all eligible relays for the
+   * room's daily blinded `#d` tags. Emits verified blocks immediately as they arrive without
+   * waiting for poll barriers or slower relays.
+   */
+  fun subscribeLive(
+    tagKeyBytes: ByteArray,
+    sinceSec: Long = 0L,
+    onBlock: (NostrWrappedBlock) -> Unit,
+    onStatus: (LiveSubscriptionStatus) -> Unit = {},
+  ): AutoCloseable {
+    val tagKeyCopy = tagKeyBytes.copyOf()
+    val eligible = relays.filter { !(NostrMeshProtocol.isOnionUrl(it) && !hasProxy) }
+    val active = AtomicBoolean(true)
+    val connectedSet = ConcurrentHashMap.newKeySet<String>()
+    val seenLock = Any()
+    val seenHashes = LinkedHashMap<String, Boolean>(256, 0.75f, false)
+
+    fun recordSeen(hash: String): Boolean = synchronized(seenLock) {
+      if (seenHashes.containsKey(hash)) return false
+      if (seenHashes.size >= 2048) {
+        val it = seenHashes.entries.iterator()
+        if (it.hasNext()) {
+          it.next()
+          it.remove()
+        }
+      }
+      seenHashes[hash] = true
+      true
+    }
+
+    fun emitStatus() {
+      if (!active.get()) return
+      onStatus(LiveSubscriptionStatus(connectedRelays = connectedSet.size, totalRelays = eligible.size))
+    }
+
+    val remainingJobs = AtomicInteger(eligible.size)
+    if (eligible.isEmpty()) {
+      Arrays.fill(tagKeyCopy, 0.toByte())
+    }
+    val jobs = eligible.map { url ->
+      bgScope.launch {
+        var backoffAttempt = 0
+        var resumeSinceSec = sinceSec
+        try {
+          while (active.get() && !transportClosed.get() && isActive) {
+            if (!NostrMeshProtocol.isLoopbackUrl(url) && onlineCheck?.invoke() == false) {
+              if (connectedSet.remove(url)) emitStatus()
+              delay(5_000L)
+              continue
+            }
+            var activeConn: PooledRelayConnection? = null
+            var subChannel: Channel<RelaySubMessage>? = null
+            var subId = ""
+            var sentReq = false
+            var serverClosed = false
+            var markedConnected = false
+            var receivedAnyEvent = false
+            var tagRotated = false
+            val attemptStartedAt = System.currentTimeMillis()
+            val connectTimeoutMs = NostrMeshProtocol.computeFetchTimeoutMs(opTimeoutMs, hasProxy)
+            val staleTimeoutMs = if (hasProxy) {
+              NostrMeshProtocol.LIVE_PUSH_STALE_TOR_MS
+            } else {
+              NostrMeshProtocol.LIVE_PUSH_STALE_DIRECT_MS
+            }
+            try {
+              val conn = withTimeout(connectTimeoutMs) {
+                getConnection(url).first
+              }
+              activeConn = conn
+              val tags = NostrMeshProtocol.getSubscriptionDayTags(tagKeyCopy, System.currentTimeMillis())
+              subId = "live_${CryptoEngine.randomHex(6)}"
+              val ch = conn.registerSubWaiter(subId) ?: throw EOFException("Relay $url closed")
+              subChannel = ch
+              val filter = buildJsonObject {
+                put(
+                  "kinds",
+                  buildJsonArray {
+                    add(JsonPrimitive(NostrMeshProtocol.NOSTR_EVENT_KIND))
+                    add(JsonPrimitive(NostrMeshProtocol.NOSTR_EPHEMERAL_KIND))
+                  },
+                )
+                put("#d", buildJsonArray { tags.forEach { add(JsonPrimitive(it)) } })
+                put("limit", JsonPrimitive(200))
+                if (resumeSinceSec > 0L) {
+                  put("since", JsonPrimitive(resumeSinceSec))
+                }
+              }
+              conn.sendText(
+                json.encodeToString(
+                  JsonArray.serializer(),
+                  buildJsonArray {
+                    add(JsonPrimitive("REQ"))
+                    add(JsonPrimitive(subId))
+                    add(filter)
+                  },
+                ),
+              )
+              sentReq = true
+
+              var lastActiveTags = tags
+              var lastEventMs = System.currentTimeMillis()
+              var lastPingSentAtMs = 0L
+              while (active.get() && !transportClosed.get() && conn.isOpen() && isActive) {
+                val msg = withTimeoutOrNull(NostrMeshProtocol.LIVE_PUSH_PING_INTERVAL_MS) {
+                  ch.receiveCatching()
+                }
+                if (msg == null) {
+                  val nowMs = System.currentTimeMillis()
+                  if (lastPingSentAtMs > 0L && nowMs - conn.lastRxMs() >= staleTimeoutMs) {
+                    throw EOFException("Relay $url ping timeout")
+                  }
+                  // Keep idle-aggressive relays (e.g. relay.snort.social) alive with RFC 6455 ping.
+                  conn.sendPing()
+                  lastPingSentAtMs = nowMs
+                  val currentTags = NostrMeshProtocol.getSubscriptionDayTags(tagKeyCopy, nowMs)
+                  if (currentTags != lastActiveTags) {
+                    tagRotated = true
+                    if (receivedAnyEvent || resumeSinceSec > 0L) {
+                      resumeSinceSec = maxOf(0L, (lastEventMs / 1000L) - NostrMeshProtocol.LIVE_PUSH_JITTER_OVERLAP_SEC)
+                    }
+                    break
+                  }
+                  continue
+                }
+                val item = msg.getOrNull() ?: throw EOFException("Relay $url closed")
+                when (item) {
+                  is RelaySubMessage.Event -> {
+                    if (!markedConnected) {
+                      markedConnected = true
+                      health.recordSuccess(url, System.currentTimeMillis() - attemptStartedAt)
+                      backoffAttempt = 0
+                      if (connectedSet.add(url)) emitStatus()
+                    }
+                    receivedAnyEvent = true
+                    lastEventMs = System.currentTimeMillis()
+                    val parsed = NostrMeshProtocol.parseNostrWrappedBlock(item.event) ?: continue
+                    if (recordSeen(parsed.innerHash)) {
+                      try {
+                        onBlock(parsed.copy(relays = listOf(url)))
+                      } catch (ce: CancellationException) {
+                        throw ce
+                      } catch (_: Exception) {
+                      }
+                    }
+                  }
+                  is RelaySubMessage.Eose -> {
+                    if (!markedConnected) {
+                      markedConnected = true
+                      health.recordSuccess(url, System.currentTimeMillis() - attemptStartedAt)
+                      backoffAttempt = 0
+                      if (connectedSet.add(url)) emitStatus()
+                    }
+                    val currentTags = NostrMeshProtocol.getSubscriptionDayTags(tagKeyCopy, System.currentTimeMillis())
+                    if (currentTags != lastActiveTags) {
+                      lastActiveTags = currentTags
+                      tagRotated = true
+                      if (receivedAnyEvent || resumeSinceSec > 0L) {
+                        resumeSinceSec = maxOf(0L, (lastEventMs / 1000L) - NostrMeshProtocol.LIVE_PUSH_JITTER_OVERLAP_SEC)
+                      }
+                      break
+                    }
+                  }
+                  is RelaySubMessage.Closed -> {
+                    serverClosed = true
+                    throw SubscriptionClosedException("Relay $url closed live subscription: ${item.reason}")
+                  }
+                  is RelaySubMessage.Disconnected -> {
+                    serverClosed = true
+                    throw IllegalStateException(item.reason)
+                  }
+                }
+              }
+              if (receivedAnyEvent || (markedConnected && resumeSinceSec > 0L)) {
+                resumeSinceSec = maxOf(0L, (lastEventMs / 1000L) - NostrMeshProtocol.LIVE_PUSH_JITTER_OVERLAP_SEC)
+              }
+            } catch (e: Exception) {
+              if (e is CancellationException && e !is TimeoutCancellationException) throw e
+              if (!active.get() || transportClosed.get()) break
+              if (e !is OfflineException && e !is SubscriptionClosedException) {
+                activeConn?.close(e.message ?: "Live subscription error on $url")
+              }
+              if (e !is OfflineException) {
+                health.recordFailure(url)
+              }
+              if (receivedAnyEvent || (markedConnected && resumeSinceSec > 0L)) {
+                resumeSinceSec = maxOf(
+                  0L,
+                  (System.currentTimeMillis() / 1000L) - NostrMeshProtocol.LIVE_PUSH_JITTER_OVERLAP_SEC,
+                )
+              }
+            } finally {
+              if (subChannel != null && subId.isNotEmpty()) {
+                activeConn?.unregisterSubWaiter(subId, subChannel)
+              }
+              val conn = activeConn
+              if (sentReq && !serverClosed && conn != null && conn.isOpen()) {
+                try {
+                  conn.sendText(
+                    json.encodeToString(
+                      JsonArray.serializer(),
+                      buildJsonArray {
+                        add(JsonPrimitive("CLOSE"))
+                        add(JsonPrimitive(subId))
+                      },
+                    ),
+                  )
+                } catch (_: Exception) {
+                }
+              }
+              if (connectedSet.remove(url)) emitStatus()
+            }
+
+            if (!active.get() || transportClosed.get()) break
+            if (tagRotated) {
+              backoffAttempt = 0
+              continue
+            }
+            backoffAttempt += 1
+            delay(NostrMeshProtocol.computeLiveReconnectBackoffMs(backoffAttempt))
+          }
+        } finally {
+          connectedSet.remove(url)
+          emitStatus()
+          if (remainingJobs.decrementAndGet() == 0) {
+            Arrays.fill(tagKeyCopy, 0.toByte())
+          }
+        }
+      }
+    }
+
+    return AutoCloseable {
+      if (active.compareAndSet(true, false)) {
+        jobs.forEach { it.cancel() }
+        connectedSet.clear()
+      }
+    }
   }
 }
